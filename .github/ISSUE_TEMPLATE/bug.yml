@@ -1,0 +1,40 @@
+name: Bug report
+description: Something went wrong in a game with Duomp (a crash, a freeze, something out of sync).
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for letting me know. Don't post your join code in here!
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The Duomp version both of you ran (F6 shows it, or the release you downloaded).
+      placeholder: 0.2.52
+    validations:
+      required: true
+  - type: dropdown
+    id: who
+    attributes:
+      label: Whose game had the problem?
+      options:
+        - The host's (the one who made the game)
+        - The friend's (the one who joined)
+        - Both
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What were you doing just before
+      description: For example "got off a bike about 200 m from the host", "hit a parked car", "opened the weapon wheel".
+    validations:
+      required: true

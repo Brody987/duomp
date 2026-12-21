@@ -1,0 +1,17 @@
+name: Feature request
+description: Something you'd like Duomp to do, or something from GTA Online that's missing.
+labels: [idea]
+body:
+  - type: markdown
+    attributes:
+      value: Got an idea? Tell me. If you want to make it yourself, open a pull request instead.
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why, or when would you use it

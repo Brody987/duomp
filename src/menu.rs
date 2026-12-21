@@ -1,0 +1,328 @@
+use crate::game::{self, Align};
+
+pub const F6: u32 = 0x75;
+const ENTER: u32 = 0x0D;
+const UP: u32 = 0x26;
+const DOWN: u32 = 0x28;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)]
+pub enum Act {
+    Create,
+    Join,
+    Rejoin,
+    CopyCode,
+    Leave,
+    Teleport,
+    GetIn,
+    Bring,
+    PasteName,
+    Names,
+    Emote,
+    ShareTime,
+    ShareTraffic,
+    Lights,
+    Blinkers,
+    SharePeople,
+    PeopleActs,
+    Extras,
+    Outfits,
+    Paint,
+    Exact,
+    FreeRoam,
+    Police,
+    ShareStars,
+    Keys,
+    OfferSave,
+    TakeSave,
+    RefuseSave,
+    OwnSaves,
+    KeepSaves,
+    ShareSave,
+    NewestSave,
+    JoinSave,
+    CarCheck,
+    CoverCheck,
+    Blip,
+    ShareWeather,
+    Pvp,
+    Race,
+    AllowBring,
+    Test,
+    Debug,
+}
+
+#[derive(Clone, Default)]
+#[allow(dead_code)]
+pub struct Facts {
+    pub online: bool,
+    pub hosting: bool,
+    pub has_code: bool,
+    pub can_rejoin: bool,
+    pub friend: bool,
+    pub friend_car: bool,
+    pub test: bool,
+    pub name: String,
+    pub names: bool,
+    pub emote: Option<&'static str>,
+    pub share_time: bool,
+    pub share_traffic: bool,
+    pub lamps: Option<(&'static str, &'static str)>,
+    pub share_people: bool,
+    pub people_acts: bool,
+    pub extras: bool,
+    pub outfits: bool,
+    pub paint: bool,
+    pub exact: bool,
+    pub no_police: bool,
+    pub share_stars: bool,
+    pub stars_alone: bool,
+    pub keys: bool,
+    pub free_roam: bool,
+    pub blip: bool,
+    pub share_weather: bool,
+    pub pvp: bool,
+    pub pvp_on: bool,
+    pub allow_bring: bool,
+    pub debug: bool,
+    pub racing: bool,
+    pub can_send_save: bool,
+    pub save_doing: Option<String>,
+    pub save_offer: Option<String>,
+    pub save_planned: bool,
+    pub friends_save: bool,
+    pub share_save: bool,
+    pub join_save: bool,
+}
+
+pub fn items(s: &Facts) -> Vec<(Act, String)> {
+    let on = |b| if b { "On" } else { "Off" };
+    let mut v = Vec::new();
+    if s.online {
+        if s.has_code {
+            v.push((Act::CopyCode, "Copy join code".to_string()));
+        }
+        v.push((Act::Leave, "Leave game".into()));
+    } else if !s.test {
+        if s.can_rejoin {
+            v.push((Act::Rejoin, "Rejoin last game".into()));
+        }
+        v.push((Act::Create, "Create game".into()));
+        v.push((Act::Join, "Join with copied code".into()));
+    }
+    if s.friend {
+        v.push((Act::Teleport, "Teleport to friend".into()));
+        if s.friend_car {
+            v.push((Act::GetIn, "Get in friend's car".into()));
+        }
+        if s.online {
+            v.push((Act::Bring, "Bring friend to me".into()));
+        }
+    }
+    if s.can_send_save {
+        v.push((Act::OfferSave, match &s.save_doing {
+            Some(doing) => format!("Sending my save: {doing} (Enter to stop)"),
+            None => "Send my save to friend".into(),
+        }));
+    } else if let Some(doing) = &s.save_doing {
+        v.push((Act::OfferSave, format!("Getting friend's save: {doing}")));
+    }
+    if s.save_planned {
+        v.push((Act::KeepSaves, "Saves change at next start (Enter to stop that)".into()));
+    } else if s.friends_save {
+        v.push((Act::OwnSaves, "Put my own saves back".into()));
+    }
+    if !s.online || s.hosting {
+        if s.hosting && s.share_save {
+            v.push((Act::NewestSave, "Share my newest save instead (friend restarts again)".into()));
+        }
+    }
+    if let Some(emote) = s.emote {
+        v.push((Act::Emote, format!("Emote: {emote} (Enter for the next)")));
+    }
+    v.push((Act::PasteName, format!("My name: {} (paste a new one)", s.name)));
+    v.push((Act::Names, format!("Name tag: {}", on(s.names))));
+    if let Some((lights, blinkers)) = s.lamps {
+        v.push((Act::Lights, format!("Car lights: {lights}")));
+        v.push((Act::Blinkers, format!("Indicators: {blinkers}")));
+    }
+    v.push((Act::Race, if s.racing { "Stop the race".into() } else { "Start a race: 3 laps, everyone in your car's model".into() }));
+    v.push((Act::Police, format!("No police or attackers: {}", on(s.no_police))));
+    if !s.no_police {
+        let how = if s.share_stars && s.stars_alone { "waiting for your friend" } else { on(s.share_stars) };
+        v.push((Act::ShareStars, format!("Shared stars: {how}")));
+    }
+    let pvp = match (s.pvp, s.pvp_on) {
+        (true, true) => "on",
+        (true, false) => "waiting for your friend",
+        _ => "off",
+    };
+    v.push((Act::Pvp, format!("PvP (both must turn it on): {pvp}")));
+    v.push((Act::AllowBring, format!("Friend can bring me: {}", on(s.allow_bring))));
+    v.push((Act::Keys, format!("Quick keys (F2 mark a spot, F3 go to friend): {}", on(s.keys))));
+    if !s.online {
+        v.push((Act::Test, format!("Test friend (copies you): {}", on(s.test))));
+    }
+    v.push((Act::Debug, format!("Debug info: {}", on(s.debug))));
+    if s.debug && !s.online {
+        if s.test {
+            v.push((Act::Blip, format!("Map blip test, may freeze the game: {}", on(s.blip))));
+        }
+        v.push((Act::CarCheck, "Car check: save your game first".into()));
+        v.push((Act::CoverCheck, "Cover check: stand beside a wall first".into()));
+    }
+    if let Some(offer) = &s.save_offer {
+        v.push((Act::TakeSave, format!("Take friend's save: {offer}")));
+        v.push((Act::RefuseSave, "Don't take friend's save".into()));
+    }
+    v
+}
+
+#[derive(Default)]
+pub struct Menu {
+    pub open: bool,
+    at: usize,
+}
+
+impl Menu {
+    pub fn key(&mut self, vk: u32, items: &[(Act, String)]) -> Option<Act> {
+        if vk == F6 {
+            self.open = !self.open;
+            return None;
+        }
+        if !self.open {
+            return None;
+        }
+        self.at = self.at.min(items.len() - 1);
+        match vk {
+            UP => self.at = (self.at + items.len() - 1) % items.len(),
+            DOWN => self.at = (self.at + 1) % items.len(),
+            ENTER => return Some(items[self.at].0),
+            _ => {}
+        }
+        None
+    }
+
+    pub fn draw(&self, items: &[(Act, String)], status: &str, hint: &str) {
+        const X: f32 = 0.03;
+        const W: f32 = 0.27;
+        const ROW: f32 = 0.034;
+        const MOST: usize = 16;
+        let at = self.at.min(items.len().saturating_sub(1));
+        let first = at.saturating_sub(MOST / 2).min(items.len().saturating_sub(MOST));
+        let shown = items.len().min(MOST);
+        let mut y = 0.12;
+        let height = 0.16 + ROW * (shown + 2) as f32;
+        game::rect(X, y, W, height, 0x1210_18E6);
+        game::rect(X, y, W, 0.004, 0xFF5F_A2FF);
+        game::text("DUOMP", X + 0.012, y + 0.014, 0.5, 0xFFFF_FFFF, Align::Left);
+        y += 0.056;
+        game::text(status, X + 0.012, y, 0.32, 0xFFB3_D1FF, Align::Left);
+        y += 0.038;
+        let more = |n: usize, y: f32, what: &str| {
+            if n > 0 {
+                game::text(&format!("{n} more {what}"), X + 0.014, y + 0.007, 0.28, 0x9A96_A2FF, Align::Left);
+            }
+        };
+        more(first, y, "above");
+        y += ROW;
+        for (i, (_, label)) in items.iter().enumerate().skip(first).take(shown) {
+            if i == at {
+                game::rect(X + 0.006, y, W - 0.012, ROW, 0xFF5F_A2B0);
+            }
+            game::text(label, X + 0.014, y + 0.005, 0.34, 0xFFFF_FFFF, Align::Left);
+            y += ROW;
+        }
+        more(items.len() - first - shown, y, "below");
+        y += ROW;
+        game::text(hint, X + 0.012, y + 0.014, 0.28, 0xC8C4_D0FF, Align::Left);
+        game::text("Arrows, Enter, F6 to close", X + 0.012, y + 0.038, 0.26, 0x9A96_A2FF, Align::Left);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emotes_are_listed_where_they_work() {
+        assert!(!acts(&Facts::default()).contains(&Act::Emote));
+        let list = items(&Facts { emote: Some("sit"), ..Facts::default() });
+        assert!(list.contains(&(Act::Emote, "Emote: sit (Enter for the next)".into())));
+    }
+
+    #[test]
+    fn the_cover_check_is_only_for_debugging_alone() {
+        let has = |debug, online| acts(&Facts { debug, online, ..Facts::default() }).contains(&Act::CoverCheck);
+        assert_eq!([has(true, false), has(true, true), has(false, false)], [true, false, false]);
+    }
+
+    #[test]
+    fn switches_that_are_always_on_or_off_are_not_offered() {
+        let list = acts(&Facts { online: true, hosting: true, friend: true, ..Facts::default() });
+        for a in [Act::Outfits, Act::Paint, Act::Exact, Act::ShareTraffic, Act::ShareWeather, Act::FreeRoam, Act::Extras, Act::ShareSave, Act::JoinSave] {
+            assert!(!list.contains(&a), "{a:?}");
+        }
+        assert!(list.contains(&Act::Pvp) && list.contains(&Act::Police) && list.contains(&Act::ShareStars));
+        assert!(!acts(&Facts { no_police: true, ..Facts::default() }).contains(&Act::ShareStars), "no stars to share then");
+    }
+
+    fn acts(s: &Facts) -> Vec<Act> {
+        items(s).into_iter().map(|i| i.0).collect()
+    }
+
+    #[test]
+    fn saves_are_offered_taken_and_put_back_only_when_that_can_be_done() {
+        let save = |a: &Act| matches!(a, Act::OfferSave | Act::TakeSave | Act::RefuseSave | Act::OwnSaves | Act::KeepSaves);
+        let only = |f: Facts| acts(&f).into_iter().filter(save).collect::<Vec<_>>();
+        assert!(only(Facts { online: true, ..Facts::default() }).is_empty());
+        assert_eq!(only(Facts { online: true, can_send_save: true, ..Facts::default() }), [Act::OfferSave]);
+        let offered = Facts { online: true, save_offer: Some("SARC0015".into()), ..Facts::default() };
+        let without = items(&Facts { save_offer: None, ..offered.clone() });
+        assert!(items(&offered).starts_with(&without) && only(offered) == [Act::TakeSave, Act::RefuseSave]);
+        assert_eq!(only(Facts { friends_save: true, ..Facts::default() }), [Act::OwnSaves]);
+        assert_eq!(only(Facts { friends_save: true, save_planned: true, ..Facts::default() }), [Act::KeepSaves]);
+    }
+
+    #[test]
+    fn the_host_shares_its_save_and_the_friend_joins_in_it() {
+        let newest = |f: Facts| acts(&f).contains(&Act::NewestSave);
+        assert!(newest(Facts { online: true, hosting: true, share_save: true, ..Facts::default() }));
+        assert!(!newest(Facts { online: true, ..Facts::default() }));
+    }
+
+    #[test]
+    fn rejoining_comes_first_and_only_while_alone() {
+        assert_eq!(acts(&Facts { can_rejoin: true, ..Facts::default() })[0], Act::Rejoin);
+        assert!(!acts(&Facts { can_rejoin: true, online: true, ..Facts::default() }).contains(&Act::Rejoin));
+        assert!(!acts(&Facts::default()).contains(&Act::Rejoin));
+    }
+
+    #[test]
+    fn the_menu_offers_only_what_makes_sense() {
+        let alone = acts(&Facts::default());
+        assert!(alone.starts_with(&[Act::Create, Act::Join]));
+        assert!(!alone.contains(&Act::Teleport) && !alone.contains(&Act::Leave));
+        let hosting = acts(&Facts { online: true, has_code: true, friend: true, ..Facts::default() });
+        assert!(hosting.starts_with(&[Act::CopyCode, Act::Leave, Act::Teleport, Act::Bring]));
+        assert!(!hosting.contains(&Act::Create) && !hosting.contains(&Act::Test));
+        let driving = acts(&Facts { online: true, friend: true, friend_car: true, ..Facts::default() });
+        assert!(driving.contains(&Act::GetIn) && !hosting.contains(&Act::GetIn));
+        let test = acts(&Facts { test: true, friend: true, ..Facts::default() });
+        assert!(test.contains(&Act::Teleport) && !test.contains(&Act::Bring) && !test.contains(&Act::Create));
+    }
+
+    #[test]
+    fn keys_do_nothing_until_f6_opens_it_and_the_cursor_wraps() {
+        let list = items(&Facts::default());
+        let mut m = Menu::default();
+        assert_eq!(m.key(ENTER, &list), None);
+        m.key(F6, &list);
+        assert_eq!(m.key(ENTER, &list), Some(Act::Create));
+        m.key(UP, &list);
+        assert_eq!(m.key(ENTER, &list), Some(Act::Debug));
+        assert_eq!(m.key(ENTER, &list[..2]), Some(Act::Join));
+        m.key(F6, &list);
+        assert!(!m.open);
+    }
+}
