@@ -861,6 +861,7 @@ impl Shown {
 
 #[derive(Default)]
 struct Own {
+    aside: crate::cars::Every,
     hidden: HashSet<Entity>,
     known: HashSet<Entity>,
     seen: HashSet<Entity>,
@@ -901,8 +902,10 @@ impl Own {
             self.seen.insert(e);
             if self.hidden.contains(&e) {
                 game::visible(e, false);
-            } else if self.known.contains(&e) && distance(game::position(e), here) < 2.0 * AROUND && game::human(e) && !game::in_story(e) {
+            } else if self.known.contains(&e) && distance(game::position(e), here) < 2.0 * AROUND && game::human(e) && !game::in_story(e)
+                && game::still(e) && self.aside.may(now, 10.0) {
                 game::set_aside(e, true);
+                crate::arms::told("own person put aside", &format!("{} aside", self.hidden.len() + 1));
                 self.hidden.insert(e);
             }
         }

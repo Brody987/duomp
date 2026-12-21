@@ -792,10 +792,28 @@ pub struct Own {
     next_at: f64,
     since: Option<f64>,
     removed: u32,
+    put: Every,
+    cleared: Every,
 }
 
 const OWN_AROUND: f32 = 200.0;
 const KNOWN_MS: f64 = 3000.0;
+
+const AWAY_MS: f64 = 100.0;
+const CLEAR_MS: f64 = 250.0;
+
+#[derive(Default)]
+pub struct Every(f64);
+
+impl Every {
+    pub fn may(&mut self, now: f64, ms: f64) -> bool {
+        let yes = now >= self.0;
+        if yes {
+            self.0 = now + ms;
+        }
+        yes
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fate {
@@ -864,10 +882,16 @@ impl Own {
             }
             match fate(far, driven, game::in_story(e), !driven && fleet.stands_for(e, pos), known, cover) {
                 Fate::Goes if HIDE.load(Relaxed) == 0 => {}
-                Fate::Goes if self.away.insert(e) => game::put_away(e, true),
+                Fate::Goes if !self.away.contains(&e) => {
+                    if game::still(e) && self.put.may(now, AWAY_MS) {
+                        self.away.insert(e);
+                        game::put_away(e, true);
+                        crate::arms::told("own car put away", &format!("{far:.0} m, driven {driven}, {} away", self.away.len()));
+                    }
+                }
                 Fate::Goes => {
                     game::unseen(e);
-                    if CLEAR.load(Relaxed) != 0 {
+                    if CLEAR.load(Relaxed) != 0 && game::still(e) && self.cleared.may(now, CLEAR_MS) {
                         game::clear(pos, 1.0);
                         self.removed += 1;
                     }
@@ -1390,6 +1414,14 @@ impl Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_street_is_put_away_one_car_at_a_time() {
+        let mut e = Every::default();
+        let went: Vec<f64> = (0..300).map(|i| f64::from(i) * 16.0).flat_map(|t| [t; 50]).filter(|t| e.may(*t, AWAY_MS)).collect();
+        assert!((40..=48).contains(&went.len()), "{}", went.len());
+        assert!(went.windows(2).all(|w| w[1] - w[0] >= AWAY_MS));
+    }
 
     #[test]
     fn waiting_counts_the_frames_that_ran() {
