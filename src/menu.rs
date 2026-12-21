@@ -50,6 +50,7 @@ pub enum Act {
     Test,
     Debug,
     Look,
+    AutoUpdate,
 }
 
 #[derive(Clone, Default)]
@@ -94,9 +95,10 @@ pub struct Facts {
     pub share_save: bool,
     pub join_save: bool,
     pub look: u8,
+    pub auto_update: Option<bool>,
 }
 
-pub const LOOKS: [(&str, u64); 3] = [("Myself", 0), ("Jason", 0xFBF1_DAE4_1545_B75D), ("Lucia", 0x6B13_B6B4_3F95_9856)];
+pub const LOOKS: [(&str, u64); 3] = [("Myself", 0), ("Jason", game::JASON), ("Lucia", game::LUCIA)];
 
 pub fn shown_model(look: u8, own: u64) -> u64 {
     match LOOKS.get(usize::from(look)) {
@@ -164,6 +166,9 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
         _ => "off",
     };
     v.push((Act::Pvp, format!("PvP (both must turn it on): {pvp}")));
+    if let Some(update) = s.auto_update {
+        v.push((Act::AutoUpdate, format!("Update by itself when the game starts: {}", on(update))));
+    }
     let dev = cfg!(feature = "dev");
     if dev && !s.online {
         v.push((Act::Test, format!("Test friend (copies you): {}", on(s.test))));
@@ -249,6 +254,13 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updating_is_offered_only_where_it_works() {
+        let label = |auto_update| items(&Facts { auto_update, ..Facts::default() }).into_iter().find(|i| i.0 == Act::AutoUpdate).map(|i| i.1);
+        assert_eq!(label(None), None);
+        assert!(label(Some(true)).unwrap().ends_with("On") && label(Some(false)).unwrap().ends_with("Off"));
+    }
 
     #[test]
     fn the_friend_sees_the_look_chosen_and_nothing_odd() {

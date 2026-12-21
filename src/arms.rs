@@ -462,7 +462,7 @@ impl Theirs {
         let Some((spot, since)) = self.asked else {
             let near = me.is_some_and(|me| distance(game::position(me), self.is.pos) < 150.0);
             let can = || ["VI_CREATE_OBJECT_ASYNC", "GET_CLOSEST_OBJECT_OF_TYPE", "DELETE_OBJECT"].iter().all(|n| exists(n));
-            if !self.over && near && owns && can() && game::model_ready(self.is.model) {
+            if !self.over && near && owns && can() && game::object_model(self.is.model) && game::model_ready(self.is.model) {
                 let p = self.is.pos;
                 call("VI_CREATE_OBJECT_ASYNC", &[self.is.model, xy(p), f(p[2]), 0, 0, 0, 0, 0, 0, 0, ID_BOX]);
                 self.asked = Some((p, now));

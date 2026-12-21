@@ -23,11 +23,11 @@ const SLOTS: usize = 6;
 static DATA: AtomicUsize = AtomicUsize::new(0);
 static GUARDS: AtomicU32 = AtomicU32::new(0);
 
-const NAMES: [&str; 27] = [
+const NAMES: [&str; 28] = [
     "no object to ask", "part update", "part place", "list walk", "menu opens", "menu eases", "scripts", "focus", "camera",
     "aim without a gun", "entering", "health", "part link", "part kind", "part near", "held object", "vehicle piece", "missing list",
     "model part", "linked object", "component pool", "seating", "crash camera", "wheel rim", "gone owner",
-    "guns shown", "friend's rounds",
+    "guns shown", "friend's rounds", "freed helper",
 ];
 const SCRIPTS: usize = 6;
 const SHOW_GUNS: usize = 25;
@@ -438,6 +438,24 @@ fn rounds(data: usize, n: usize, back: usize) -> Vec<u8> {
     c.0
 }
 
+const HELPER: [u8; 14] = [0x48, 0x8B, 0x07, 0x48, 0x8D, 0x0D, 0xBC, 9, 0, 0, 0x48, 0x8B, 0x40, 0x10];
+fn helper(data: usize, n: usize, game: usize, size: u32, usual: usize, back: usize, none: usize) -> Vec<u8> {
+    let mut c = Code(Vec::new());
+    let mut gone = Vec::new();
+    c.put(&HELPER[..3]).put(&[0x48, 0xB9]).put(&game.to_le_bytes()); // mov rax, [rdi]; mov rcx, game
+    for last in [false, true] {
+        c.put(&[0x48, 0x89, 0xC2, 0x48, 0x29, 0xCA, 0x48, 0x81, 0xFA]).put(&size.to_le_bytes());
+        gone.push(c.hop(0x73));
+        if !last {
+            c.put(&HELPER[10..]); // mov rax, [rax+10h]
+        }
+    }
+    c.put(&[0x48, 0xB9]).put(&usual.to_le_bytes()).put(&jump(back)); // mov rcx, usual
+    gone.into_iter().for_each(|g| c.land(g));
+    c.count(data, n).put(&jump(none));
+    c.0
+}
+
 const AIM: [u8; 15] = [0x8B, 0x80, 0xFC, 0, 0, 0, 0x40, 0x8A, 0x6E, 0x70, 0xC1, 0xE8, 0x0E, 0x24, 0x10];
 const ENTERING: [u8; 17] = [0x48, 0x8B, 0x88, 0x50, 0x06, 0, 0, 0xBA, 0x9D, 0, 0, 0, 0xE8, 0xB9, 0x83, 0xDF, 0x02];
 const HEALTH: [u8; 17] = [0x48, 0x8B, 0x40, 0x20, 0x48, 0x8B, 0x48, 0x68, 0x48, 0x85, 0xC9, 0x74, 0x14, 0xC5, 0xF8, 0x28, 0xCE];
@@ -500,6 +518,8 @@ fn sites(b: usize, data: usize) -> [Site; NAMES.len()] {
         site(0x443_32A8, &OWNER, &|back| owner(data, 24, b + 0x117_74D0, back, b + 0x443_3367)).out(b + 0x443_3367, &[0x31, 0xED, 0x41, 0x80, 0xBE, 0x56, 1, 0, 0, 1]),
         site(0x255_FD10, &SHOWN, &|back| shown(data, SHOW_GUNS, back)),
         site(0x50A_AFB0, &ROUNDS, &|back| rounds(data, HAS_ROUNDS, back)),
+        site(0x4EC_F8CA, &HELPER, &|back| helper(data, 27, b, crate::world::SIZE, b + 0x4ED_0290, back, b + 0x4EC_F928))
+            .out(b + 0x4EC_F928, &[0xE8, 0x83, 0, 0, 0, 0xB0, 1]),
     ]
 }
 
@@ -915,6 +935,30 @@ mod tests {
     }
     const NONE: *const u64 = std::ptr::null();
     const RAX_IS_FIRST: &[u8] = &[0x48, 0x89, 0xC8];
+
+    #[test]
+    fn a_freed_helper_is_as_none() {
+        let game = thing(&[]);
+        let base = game.as_ptr() as usize;
+        let list = |third: usize| {
+            // SAFETY: ours; only this test looks at it.
+            unsafe { ((base + 0x100 + 0x10) as *mut usize).write_volatile(third) };
+        };
+        let back = end(&[0x48, 0x29, 0xC8]);
+        let (f, data) = go(&[0x48, 0x89, 0xCF], |d| helper(d, 27, base, 0x800, base + 0x200, back, way(9)));
+        let ask = |of: usize| f(thing(&[(0, of as u64)]).as_ptr(), NONE);
+        list(base + 0x240);
+        assert_eq!((ask(base + 0x100), counted(data, 27)), (0x40, 0));
+        list(base + 0x200);
+        assert_eq!((ask(base + 0x100), counted(data, 27)), (0, 0));
+        for third in [0, base - 8, base + 0x800] {
+            list(third);
+            assert_eq!(ask(base + 0x100), 9, "{third:x}");
+        }
+        list(base + 0x240);
+        assert_eq!([0, base - 8, base + 0x800, usize::MAX].map(ask), [9; 4]);
+        assert_eq!(counted(data, 27), 7);
+    }
 
     #[test]
     fn aiming_without_a_gun_is_aiming_with_nothing() {

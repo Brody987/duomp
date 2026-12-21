@@ -289,7 +289,7 @@ fn in_cover(e: Entity) -> bool {
 const IN_COVER: &str = "_0x9F0E5AAAC37EC2B4";
 
 fn limp(e: Entity) -> bool {
-    game::limp(e) || is("IS_PED_GETTING_UP", e)
+    game::down(e)
 }
 
 /// Lets the stand-in fall over: the game's own limp fall, as LuzLink asks for it (reconcile.h). For at least
@@ -785,7 +785,7 @@ impl Player {
                 order_to("TASK_VEHICLE_AIM_AT_COORD", e, &[xy(at), float(at[2])]);
             }
         } else if self.leaning.take().is_some() {
-            order_to("CLEAR_PED_TASKS", e, &[0, 0]);
+            game::finish(e);
         }
         self.shoot(now, e, here, friend, m, shots);
     }
@@ -801,7 +801,7 @@ impl Player {
     }
 
     pub fn rest(&mut self, e: Entity) {
-        if self.show.act != A::None || self.show.leaving.is_some() {
+        if (self.show.act != A::None || self.show.leaving.is_some()) && !limp(e) {
             game::finish(e);
         }
         self.show = Show { way: self.show.way, ..Show::default() };
@@ -872,7 +872,7 @@ impl Player {
             A::Crouch | A::Dive | A::Melee => pose(e, name("motionstate_idle")),
             _ => {}
         }
-        order_to("CLEAR_PED_TASKS", e, &[0, 0]);
+        game::finish(e);
     }
 
     fn keep_near(&mut self, now: f64, dt: f32, e: Entity, friend: &State, off: f32, ok: bool) {
@@ -989,6 +989,7 @@ const LABELS: [&str; 16] = ["on foot", "crouching", "swimming", "diving", "climb
 
 fn order_to(what: &'static str, e: Entity, rest: &[u64]) {
     if exists(what) {
+        game::ordered(e);
         call(what, &[&[e.lo, e.hi], rest].concat());
     }
 }

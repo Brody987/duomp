@@ -17,6 +17,7 @@ pub struct Body {
     pub jumps: u32,
     last_at: f64,
     creating: Option<Creating>,
+    making_for: crate::cars::Wait,
     retry_at: f64,
     hidden: bool,
     walking: bool,
@@ -59,6 +60,10 @@ impl Body {
         }
         if let Some(c) = self.creating.take() {
             match c.poll() {
+                Created::Waiting if self.making_for.over(now) => {
+                    crate::cars::too_late(c, 0);
+                    (self.doing, self.retry_at) = ("it never came, trying again", now + 5000.0);
+                }
                 Created::Waiting => self.creating = Some(c),
                 Created::Failed => (self.doing, self.retry_at) = ("the game said no", now + 1000.0),
                 Created::Done(e) => {
@@ -76,7 +81,15 @@ impl Body {
                 self.sat = None;
                 self.let_go(e);
                 self.moves.rest(e);
-                if game::in_vehicle(e) { game::get_out_now(e) } else { game::stand(e) }
+                if game::in_vehicle(e) {
+                    if now >= self.moved_at + 1000.0 {
+                        self.moved_at = now;
+                        game::get_out_now(e);
+                    }
+                    self.doing = "no friend, getting out";
+                    return;
+                }
+                game::stand(e);
                 unseen(e, true);
                 (self.hidden, self.walking, self.settled) = (true, false, false);
             }
@@ -90,7 +103,7 @@ impl Body {
         let near = range < NEAR;
         match self.entity {
             Some(e) if f.model != 0 && !self.hidden && !down && f.flags & state::IN_VEHICLE == 0 && !game::in_vehicle(e)
-                && game::model(e) != f.model && REMADE_FOR.swap(f.model, std::sync::atomic::Ordering::Relaxed) != f.model =>
+                && game::model(e) != f.model && game::person_model(f.model) && REMADE_FOR.swap(f.model, std::sync::atomic::Ordering::Relaxed) != f.model =>
             {
                 game::note(&format!("body: friend's look is now {:016X}, making it again", f.model));
                 (self.lost, self.doing) = (true, "new look, making it again");
@@ -112,20 +125,31 @@ impl Body {
         self.creating.is_some()
     }
 
+    pub fn drop_making(&mut self) {
+        if let Some(c) = self.creating.take() {
+            crate::cars::no_longer_wanted(c);
+        }
+    }
+
     pub fn shown(&self) -> bool {
         self.entity.is_some() && !self.hidden
     }
 
     pub fn stray(&self, friend: Option<&State>) -> bool {
         let Some(f) = friend.filter(|f| f.flags & state::IN_VEHICLE == 0) else { return false };
-        self.hidden && self.entity.is_some_and(|e| distance(game::position(e), f.pos) > SEAT_NEAR)
+        self.hidden && self.entity.is_some_and(|e| game::alive(e) && distance(game::position(e), f.pos) > SEAT_NEAR)
     }
 
     fn create(&mut self, now: f64, f: &State) {
-        game::load_model(f.model);
+        let model = if game::person_model(f.model) { f.model } else {
+            crate::arms::told("friend's look isn't in this game", &format!("{:016X}", f.model));
+            game::JASON
+        };
+        game::load_model(model);
+        self.making_for = Default::default();
         self.tries += 1;
         self.retry_at = now + if self.tries < 100 { 100.0 } else { 2000.0 };
-        self.creating = game::create(f.model, f.pos, f.heading);
+        self.creating = game::create(model, f.pos, f.heading);
         self.doing = "creating";
     }
 
@@ -151,6 +175,9 @@ impl Body {
                         self.evict_at = now + 3000.0;
                     }
                     return false;
+                }
+                if self.boarding.0 != seat && !game::in_vehicle(e) && game::down(e) {
+                    return true;
                 }
                 if self.boarding.0 != seat {
                     self.boarding = (seat, 0, now + REST_MS);
@@ -322,6 +349,11 @@ impl Body {
                 x.want(e, to, vel, here, &mut b.feedback);
             }
         };
+        if game::down(e) {
+            crate::exact::unwant();
+            (self.walking, self.settled, self.doing, self.go) = (false, false, "knocked over here", None);
+            return;
+        }
         if control != Control::Free {
             if self.moves.hands_off { crate::exact::unwant() } else { place(self, f.pos, f.vel) }
             (self.walking, self.settled, self.doing, self.go) = (false, false, self.moves.doing, None);

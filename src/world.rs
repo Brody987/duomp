@@ -22,12 +22,43 @@ pub fn bytes(at: usize, n: usize) -> Option<Vec<u8>> {
     (ok != 0 && got == n).then_some(v)
 }
 
+const SCRIPTS_LOCK: usize = 0xAAD_44E0;
+const GIVE_BACK: usize = 0x4D9_DAB0;
+const GIVE_BACK_IS: [u8; 24] = [
+    0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x44, 0x8D, 0x48, 0xFF, 0x48, 0x89,
+];
+
+fn held(words: [u32; 5]) -> Option<(u32, u32)> {
+    (words[1] != u32::MAX && (1..100).contains(&words[4])).then_some((words[1], words[4]))
+}
+
+pub fn free_scripts_lock() -> String {
+    let Some(b) = base() else { return "another build of the game".into() };
+    let look = || read::<5>(b + SCRIPTS_LOCK).and_then(held);
+    let Some(first) = look() else { return "the scripts' lock is free".into() };
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        if look() != Some(first) {
+            return "the scripts' lock is in use by others".into();
+        }
+    }
+    if bytes(b + GIVE_BACK, GIVE_BACK_IS.len()).is_none_or(|now| now != GIVE_BACK_IS) {
+        return "the scripts' lock is stuck, and what frees it isn't as expected".into();
+    }
+    // SAFETY: the game's own function, checked to be there; it takes the lock's address and nothing else.
+    let give_back: extern "win64" fn(usize) = unsafe { std::mem::transmute(b + GIVE_BACK) };
+    (0..first.1).for_each(|_| give_back(b + SCRIPTS_LOCK));
+    format!("the scripts' lock was stuck {} deep, given back", first.1)
+}
+
 const PHYSICS: usize = 0xA95_DEE0;
 const AT_WORK: usize = 0x2_0C34;
 
+pub const SIZE: u32 = 0x0B06_D000;
+
 pub fn base() -> Option<usize> {
     static BASE: OnceLock<Option<usize>> = OnceLock::new();
-    *BASE.get_or_init(|| crate::boot::game().filter(|g| g.1 == 0x0B06_D000).map(|g| g.0 as usize))
+    *BASE.get_or_init(|| crate::boot::game().filter(|g| g.1 == SIZE as _).map(|g| g.0 as usize))
 }
 
 fn pointer(at: usize) -> Option<usize> {
@@ -245,6 +276,14 @@ pub fn line() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_nobody_has_is_free() {
+        assert_eq!(held([0, u32::MAX, 0, 0, 0]), None);
+        assert_eq!(held([3, 7, 0, 0, 1]), Some((7, 1)));
+        assert_eq!([0, 5000].map(|n| held([1, 7, 0, 0, n])), [None; 2]);
+        assert_eq!(free_scripts_lock(), "another build of the game");
+    }
 
     #[test]
     fn names_are_found_among_bytes() {

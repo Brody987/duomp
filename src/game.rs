@@ -138,8 +138,11 @@ pub fn broke(name: &'static str) -> bool {
     let Some(free) = all.iter_mut().find(|n| n.is_empty()) else { return false };
     *free = name;
     ANY_BROKE.store(true, std::sync::atomic::Ordering::Relaxed);
+    JUST_BROKE.store(true, std::sync::atomic::Ordering::Relaxed);
     true
 }
+static JUST_BROKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn is_broken(name: &str) -> bool {
     ANY_BROKE.load(std::sync::atomic::Ordering::Relaxed) && BROKE.lock().unwrap_or_else(|e| e.into_inner()).contains(&name)
 }
@@ -154,6 +157,9 @@ fn call_it(name: &'static str, args: &[u64]) -> [u64; 2] {
     }
     *LAST.lock().unwrap_or_else(|e| e.into_inner()) = (name, true);
     let r = run(name, args);
+    if JUST_BROKE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        note(&format!("{name} broke: {}", crate::world::free_scripts_lock()));
+    }
     LAST.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
     r
 }
@@ -243,6 +249,9 @@ pub fn switching() -> bool {
 }
 
 pub fn place(e: Entity, p: [f32; 3]) {
+    if entering(e).is_some() {
+        return;
+    }
     static LATELY: std::sync::Mutex<Vec<(Entity, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
     {
         let mut lately = LATELY.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,11 +319,16 @@ pub fn held_calls() {
             return true;
         }
         blocked.push(h.of);
-        go.push((h.name, h.with.clone()));
+        go.push((h.of, h.name, h.with.clone()));
         false
     });
     drop(held);
-    go.into_iter().for_each(|(name, with)| { call(name, &with); });
+    for (of, name, with) in go {
+        if INTO.contains(&name) && !(can_sit(of, Entity { lo: with[2], hi: with[3] }, with[4] as i32) && !down(of)) {
+            continue;
+        }
+        call(name, &with);
+    }
 }
 pub fn face(e: Entity, heading: f32) {
     static LATELY: Seldom = Seldom(std::sync::Mutex::new(Vec::new()), 100);
@@ -358,10 +372,11 @@ pub fn gait(e: Entity) -> u8 {
 /// never reached it never slows down or turns round (FasterMP's walk.rs, go_straight; GPL-3.0-or-later).
 /// The argument block as FasterMP packs it: the point, the gait, no time limit, a 0.25 m slide, no heading.
 pub fn go_straight(e: Entity, to: [f32; 3], gait: f32) -> bool {
-    if !still(e) || in_vehicle(e) || !to.iter().all(|v| v.is_finite()) {
+    if !still(e) || in_vehicle(e) || down(e) || !to.iter().all(|v| v.is_finite()) {
         return false;
     }
     let pair = |lo: f32, hi: u32| u64::from(lo.to_bits()) | u64::from(hi) << 32;
+    ordered(e);
     call("TASK_GO_STRAIGHT_TO_COORD", &[e.lo, e.hi, xy(to), f(to[2]), pair(gait.clamp(1.0, 3.0), u32::MAX), u64::from(0.25f32.to_bits()) << 32, f(40000.0), 0, 0, 0, 0, 0]);
     true
 }
@@ -421,6 +436,7 @@ pub fn achieve_heading(e: Entity, heading: f32) {
 }
 pub fn walk(e: Entity, to: [f32; 3], pace: f32) -> bool {
     if !still(e) || in_vehicle(e) || !steady(e) { return false }
+    ordered(e);
     call("TASK_GO_TO_COORD_ANY_MEANS", &[e.lo, e.hi, xy(to), f(to[2]), f(pace), 0, 0, 0, 0, 0]);
     true
 }
@@ -429,10 +445,15 @@ pub fn steer(e: Entity, heading: f32, pace: f32, rate: f32) {
     call("SET_PED_DESIRED_MOVE_BLEND_RATIO", &[e.lo, e.hi, f(pace)]);
     call("SET_PED_MOVE_RATE_OVERRIDE", &[e.lo, e.hi, f(rate)]);
 }
+pub fn ordered(e: Entity) {
+    forget(e, &["CLEAR_PED_TASKS"]);
+}
 pub fn stand(e: Entity) {
+    ordered(e);
     call("TASK_STAND_STILL", &[e.lo, e.hi, -1i64 as u64]);
 }
 pub fn jump(e: Entity) {
+    ordered(e);
     call("TASK_JUMP", &[e.lo, e.hi, 0]);
 }
 
@@ -572,13 +593,13 @@ pub fn get_out(e: Entity, car: Entity) {
         return get_out_now(e);
     }
     forget(e, INTO);
-    call("TASK_LEAVE_VEHICLE", &[e.lo, e.hi, car.lo, car.hi, 0, 0, 0, 0, 0]);
+    when_still(e, "TASK_LEAVE_VEHICLE", &[e.lo, e.hi, car.lo, car.hi, 0, 0, 0, 0, 0]);
 }
 pub fn get_out_now(e: Entity) {
     forget(e, INTO);
     match ride(e) {
         Some((car, _)) => when_still(e, "TASK_LEAVE_VEHICLE", &[e.lo, e.hi, car.lo, car.hi, 16, 0, 0, 0, 0]),
-        None => { call("CLEAR_PED_TASKS", &[e.lo, e.hi, 0, 0]); }
+        None => finish(e),
     };
 }
 pub fn holds_on(e: Entity, on: bool) {
@@ -705,11 +726,9 @@ pub fn let_go(car: Entity, driver: Option<Entity>, speed: f32) {
     }
 }
 pub fn hold(car: Entity, driver: Option<Entity>) {
-    tell("SET_ENTITY_AS_MISSION_ENTITY", &[car.lo, car.hi, 1, 1]);
     whole(car);
     if let Some(d) = driver {
-        tell("SET_ENTITY_AS_MISSION_ENTITY", &[d.lo, d.hi, 1, 1]);
-        call("CLEAR_PED_TASKS", &[d.lo, d.hi]);
+        finish(d);
         call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &[d.lo, d.hi, 1]);
         call("SET_PED_KEEP_TASK", &[d.lo, d.hi, 1]);
     }
@@ -765,7 +784,7 @@ pub fn delete(e: Entity, vehicle: bool) -> bool {
     !alive(e)
 }
 pub fn steady(e: Entity) -> bool {
-    !dead(e) && !in_scene(e) && !["IS_PED_RAGDOLL", "IS_PED_IN_MELEE_COMBAT", "IS_PED_CLIMBING", "IS_PED_VAULTING", "IS_PED_JUMPING"].into_iter().any(|n| ask(n, e, false))
+    !dead(e) && !in_scene(e) && !["IS_PED_RAGDOLL", "IS_PED_IN_MELEE_COMBAT", "IS_PED_CLIMBING", "IS_PED_VAULTING", "IS_PED_JUMPING", "IS_PED_GETTING_UP"].into_iter().any(|n| ask(n, e, false))
 }
 
 pub fn clock() -> [u8; 3] {
@@ -840,6 +859,17 @@ pub fn hold_controls() {
 pub fn vehicle_model(model: u64) -> bool {
     let ask = |name: &'static str| !exists(name) || yes(call(name, &[model]));
     model != 0 && ask("IS_MODEL_IN_CDIMAGE") && ask("IS_MODEL_A_VEHICLE")
+}
+
+pub const LUCIA: u64 = 0x6B13_B6B4_3F95_9856;
+pub const JASON: u64 = 0xFBF1_DAE4_1545_B75D;
+
+pub fn person_model(model: u64) -> bool {
+    let ask = |name: &'static str, unknown: bool| if exists(name) { yes(call(name, &[model])) } else { unknown };
+    model == LUCIA || model == JASON || model != 0 && ask("IS_MODEL_IN_CDIMAGE", true) && !ask("IS_MODEL_A_VEHICLE", false)
+}
+pub fn object_model(model: u64) -> bool {
+    model != LUCIA && model != JASON && person_model(model) && !(exists("IS_MODEL_A_PED") && yes(call("IS_MODEL_A_PED", &[model])))
 }
 
 pub fn model_ready(model: u64) -> bool {
@@ -1086,6 +1116,9 @@ pub fn in_story(e: Entity) -> bool {
 pub fn limp(e: Entity) -> bool {
     ask("IS_PED_RAGDOLL", e, false)
 }
+pub fn down(e: Entity) -> bool {
+    limp(e) || ask("IS_PED_GETTING_UP", e, false)
+}
 pub fn knocked_out(e: Entity) -> bool {
     ask("WAS_PED_KNOCKED_OUT", e, false)
 }
@@ -1156,7 +1189,7 @@ pub fn use_spot(e: Entity, kind: u32, at: [f32; 3]) {
     }
 }
 pub fn finish(e: Entity) {
-    tell("CLEAR_PED_TASKS", &[e.lo, e.hi, 0, 0]);
+    when_still(e, "CLEAR_PED_TASKS", &[e.lo, e.hi, 0, 0]);
 }
 pub fn cower(e: Entity, ms: u32) {
     tell("TASK_COWER", &[e.lo, e.hi, ms.into(), 0, 0, 0]);

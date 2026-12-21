@@ -543,9 +543,7 @@ fn set_health(e: Entity, health: u16) {
 }
 
 fn drop_tasks(e: Entity) {
-    if exists("CLEAR_PED_TASKS") {
-        call("CLEAR_PED_TASKS", &[e.lo, e.hi, 0, 0]);
-    }
+    game::finish(e);
 }
 
 fn fallen(e: Entity) -> bool {

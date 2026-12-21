@@ -105,7 +105,7 @@ impl Lobby {
     }
 
     pub fn primary(&self) -> Option<Id> {
-        (1..MOST_PLAYERS).find(|&i| self.seats[i].is_some()).map(|i| i as Id)
+        (1..MOST_PLAYERS).filter_map(|i| self.seats[i].map(|s| (s.0, i as Id))).min().map(|s| s.1)
     }
 
     pub fn relay_to(&self, from: Id, packet: &[u8]) -> Vec<Id> {
@@ -512,7 +512,10 @@ mod tests {
         assert_ne!(again.serial, seats[1].serial);
         assert!(!l.holds(seats[1]) && l.holds(again));
         assert!(l.leave(seats[0]));
-        assert_eq!(l.primary(), Some(2));
+        assert_eq!(l.primary(), Some(4), "the one longest in, not the lowest number");
+        let (back, _) = l.take(who(1)).unwrap();
+        assert_eq!((back.id, l.primary()), (1, Some(4)));
+        assert!(l.leave(back));
         assert!(!l.leave(Seat::default()) && !l.leave(Seat { id: 9, serial: 1 }));
     }
 
@@ -661,8 +664,8 @@ mod tests {
         let _again = tokio::spawn(join(local().await, to.clone(), [3; 8], p));
         until(|| { let s = state.status.lock().unwrap(); (s.connected && s.me == 2).then_some(()) }).await;
         players.remove(0).3.abort();
-        until(|| (h_state.status.lock().unwrap().primary == Some(2)).then_some(())).await;
-        until(|| (state.status.lock().unwrap().primary == Some(2)).then_some(())).await;
+        until(|| (h_state.status.lock().unwrap().primary == Some(3)).then_some(())).await;
+        until(|| (state.status.lock().unwrap().primary == Some(3)).then_some(())).await;
         assert!(h_state.status.lock().unwrap().refused == 0);
     }
 

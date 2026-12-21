@@ -711,7 +711,8 @@ impl Damage {
                 }
                 (g.number, g.at, g.flight) = (number, now, flight);
             }
-            Say::No(key) => self.refused.push(key),
+            Say::No(key) if self.refused.len() < 64 => self.refused.push(key),
+            Say::No(_) => {}
         }
         true
     }

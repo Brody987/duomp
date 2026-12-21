@@ -27,7 +27,7 @@ pub fn made() -> u32 {
     MADE.load(Relaxed)
 }
 
-static LATE: std::sync::Mutex<Vec<(Creating, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+static LATE: std::sync::Mutex<Vec<(Creating, std::time::Instant, bool)>> = std::sync::Mutex::new(Vec::new());
 const MAKING_MS: f64 = 1500.0;
 const LATE_S: u64 = 30;
 const MOST_LATE: usize = 40;
@@ -77,7 +77,28 @@ const LET_GO_MS: f64 = 600.0;
 static TAKEN: AtomicU32 = AtomicU32::new(0);
 static REFUSED: AtomicU32 = AtomicU32::new(0);
 
-fn late() -> std::sync::MutexGuard<'static, Vec<(Creating, std::time::Instant)>> {
+pub fn too_late(who: Creating, model: u64) {
+    crate::arms::told("character never came", &format!("{model:016X}, asked for {:.0} s ago", TOO_LONG_MS / 1000.0));
+    late().push((who, std::time::Instant::now(), false));
+}
+pub fn no_longer_wanted(who: Creating) {
+    late().push((who, std::time::Instant::now(), false));
+}
+pub const TOO_LONG_MS: f64 = 10_000.0;
+
+#[derive(Default)]
+pub struct Wait {
+    ms: f64,
+    at: f64,
+}
+impl Wait {
+    pub fn over(&mut self, now: f64) -> bool {
+        self.ms += (now - std::mem::replace(&mut self.at, now)).clamp(0.0, 100.0);
+        self.ms > TOO_LONG_MS
+    }
+}
+
+fn late() -> std::sync::MutexGuard<'static, Vec<(Creating, std::time::Instant, bool)>> {
     LATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -134,12 +155,12 @@ impl Bin {
     }
 
     pub fn empty(&mut self, now: f64) {
-        late().retain(|(c, since)| since.elapsed().as_secs() < LATE_S && match c.poll() {
+        late().retain(|(c, since, vehicle)| since.elapsed().as_secs() < LATE_S && match c.poll() {
             Created::Waiting => true,
             Created::Failed => false,
             Created::Done(e) => {
-                game::note("a car came after all, and goes away");
-                self.add(e, true);
+                game::note(if *vehicle { "a car came after all, and goes away" } else { "a character came after all, and goes away" });
+                self.add(e, *vehicle);
                 false
             }
         });
@@ -162,11 +183,16 @@ impl Bin {
                 }
                 continue;
             }
-            if !t.vehicle && !game::still(e) {
+            if !game::still(e) {
                 continue;
             }
             let seated = || (DRIVER..8).filter_map(|s| game::in_seat(e, s)).collect::<Vec<_>>();
-            if t.vehicle && (in_use(e) || Some(seated()).is_some_and(|s| s.iter().any(|p| game::is_player(*p)) || !s.is_empty() && waited < GIVE_UP_MS)) {
+            if t.vehicle && (in_use(e) || Some(seated()).is_some_and(|s| !s.is_empty())) {
+                if waited > GIVE_UP_MS {
+                    game::note("a car made here stays: someone still sits in it");
+                    self.0.remove(i);
+                    continue;
+                }
                 t.next = now + 100.0;
                 continue;
             }
@@ -267,7 +293,7 @@ impl Wheels {
                     tried("stuck", model, pos, now - self.began);
                     self.stuck += 1;
                     game::note(&format!("car {model:016X} stuck, time {}; {} unfinished", self.stuck, late().len() + 1));
-                    late().push((c, std::time::Instant::now()));
+                    late().push((c, std::time::Instant::now(), true));
                     self.retry_at = now + 500.0 * f64::from(self.stuck.min(10));
                 }
                 Created::Waiting => self.making = Some(c),
@@ -750,6 +776,7 @@ struct Shown {
     wheels: Wheels,
     driver: Option<Entity>,
     making: Option<Creating>,
+    making_for: Wait,
     driver_retry: f64,
     seen: bool,
     sit_at: Option<f64>,
@@ -995,7 +1022,7 @@ impl Fleet {
                 }
                 Some(_) => {}
                 None => {
-                    let shown = Shown { car, correction: [0.0; 3], stamp: t.time, heard: now, wheels: Wheels::default(), driver: None, making: None, driver_retry: 0.0, seen: false, sit_at: None, twin: None, beside: None };
+                    let shown = Shown { car, correction: [0.0; 3], stamp: t.time, heard: now, wheels: Wheels::default(), driver: None, making: None, making_for: Wait::default(), driver_retry: 0.0, seen: false, sit_at: None, twin: None, beside: None };
                     self.cars.insert(shown.car.id, shown);
                 }
             }
@@ -1285,6 +1312,10 @@ impl Shown {
         let pos = self.due(now);
         if let Some(m) = self.making.take() {
             match m.poll() {
+                Created::Waiting if self.making_for.over(now) => {
+                    too_late(m, c.driver);
+                    self.driver_retry = now + 10_000.0;
+                }
                 Created::Waiting => self.making = Some(m),
                 Created::Failed => self.driver_retry = now + 3000.0,
                 Created::Done(d) => {
@@ -1326,7 +1357,7 @@ impl Shown {
         if self.driver.is_some_and(|d| !game::alive(d)) {
             (self.driver, self.driver_retry) = (None, now + 5000.0);
         }
-        if let Some(d) = self.driver.filter(|_| self.sit_at.is_some_and(|at| now >= at)) {
+        if let Some(d) = self.driver.filter(|d| self.sit_at.is_some_and(|at| now >= at) && !in_use(e) && game::steady(*d)) {
             self.sit_at = Some(now + 500.0);
             if game::in_seat(e, DRIVER) == Some(d) {
                 self.sit_at = None;
@@ -1344,6 +1375,11 @@ impl Shown {
             (self.seen, self.sit_at) = (false, Some(now));
         }
         if start && DRIVERS.load(Relaxed) != 0 && c.driver != 0 && self.driver.is_none() && self.making.is_none() {
+            if !game::person_model(c.driver) {
+                self.driver_retry = now + 60_000.0;
+                return;
+            }
+            self.making_for = Wait::default();
             game::load_model(c.driver);
             self.driver_retry = now + 300.0;
             self.making = game::create(c.driver, [pos[0], pos[1], pos[2] + 2.5], 0.0);
@@ -1354,6 +1390,17 @@ impl Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_counts_the_frames_that_ran() {
+        let mut w = Wait::default();
+        assert!(!w.over(500_000.0) && !w.over(560_000.0));
+        let mut t = 560_000.0;
+        while !w.over(t) {
+            t += 16.0;
+        }
+        assert!((569_000.0..571_000.0).contains(&t), "{t}");
+    }
 
     #[test]
     fn a_whole_street_comes_over_half_a_minute_and_driving_about_isnt_held_up() {

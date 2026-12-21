@@ -155,6 +155,7 @@ fn run(root: &Path) -> Result<&'static str, String> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    crate::update::close_gate();
     // SAFETY: the hook reads this once as it loads, below; nothing else uses the name.
     unsafe { std::env::set_var("SHVI_EXPERIMENTAL_VEHICLE", "1") };
     const DLL_DIR_AND_DEFAULT_DIRS: u32 = 0x1100;
@@ -195,8 +196,13 @@ fn saves(root: &Path) {
 
 fn main(file: &Path) {
     let root = file.with_file_name("duomp");
+    let other = other_copy(file);
+    if !other {
+        let file = file.to_owned();
+        std::thread::spawn(move || crate::update::at_start(&file));
+    }
     saves(&root);
-    if !other_copy(file) {
+    if !other {
         let _ = run(&root);
     }
 }

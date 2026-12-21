@@ -65,7 +65,8 @@ backed up first, and **Put my own saves back** in F6 brings them back.
 ## What it does with your stuff
 
 - **No logs.** It doesn't write any and doesn't send any, to me or anyone.
-- **No tracking, no accounts, no update checks.**
+- **No tracking, no accounts.**
+- **It updates itself.** When the game starts it asks this GitHub page for a newer version, and if there is one it installs it before the mod loads. It only takes updates signed by me. Don't want that? F6, Update by itself: Off.
 - The only thing going over the internet is the game you're playing together: where you are, cars, chat, clothes, and the
   host's save when someone joins. It's encrypted and goes straight between your two PCs. If that can't work it goes through a
   public [iroh](https://github.com/n0-computer/iroh) relay, still encrypted. That's the networking library I use, and its servers also help your PCs find each other.

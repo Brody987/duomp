@@ -34,7 +34,8 @@ impl Others {
         let wanted: Vec<Seat> = seats.iter().copied().filter(|s| s.id != me && Some(s.id) != friend).collect();
         let stale: Vec<Id> = self.players.iter().filter(|(id, o)| !wanted.iter().any(|s| s.id == **id && s.serial == o.serial)).map(|p| *p.0).collect();
         for id in stale {
-            let o = self.players.remove(&id).expect("listed");
+            let mut o = self.players.remove(&id).expect("listed");
+            o.body.drop_making();
             log(&format!("others: player {id} ({}) taken away{}", o.name.as_deref().unwrap_or("no name yet"), if Some(id) == friend { ": the friend now" } else { "" }));
             o.body.entity.into_iter().for_each(|e| bin.add(e, false));
         }
@@ -47,7 +48,8 @@ impl Others {
     }
 
     pub fn clear(&mut self, bin: &mut Bin) {
-        for (_, o) in std::mem::take(&mut self.players) {
+        for (_, mut o) in std::mem::take(&mut self.players) {
+            o.body.drop_making();
             o.body.entity.into_iter().for_each(|e| bin.add(e, false));
         }
         crate::patch::others(&[]);
@@ -94,7 +96,8 @@ impl Others {
             let them = o.track.now(now).filter(|_| now - o.heard_at < 4000.0);
             if o.body.stray(them.as_ref()) || o.body.lost {
                 log(&format!("others: player {id}'s character made again (lost {})", o.body.lost));
-                let old = std::mem::take(&mut o.body);
+                let mut old = std::mem::take(&mut o.body);
+                old.drop_making();
                 o.body.jumps = old.jumps + u32::from(old.lost);
                 old.entity.into_iter().for_each(|e| bin.add(e, false));
                 self.remade += 1;

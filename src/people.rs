@@ -301,7 +301,7 @@ impl Sender {
                 game::kill(*e);
             } else if more > 0 {
                 game::hurt(*e, more);
-                let gap = self.friend.map(|f| distance(game::position(f), game::position(*e)));
+                let gap = self.friend.filter(|f| game::alive(*f)).map(|f| distance(game::position(f), game::position(*e)));
                 if let Some(f) = self.friend.filter(|_| gap.is_some_and(|g| g < 6.0)).filter(|f| !game::brawling(*e, *f)) {
                     game::brawl(*e, f);
                     set_on = Some(true);
@@ -603,6 +603,11 @@ impl Walkers {
 
     fn collect(&mut self, now: f64, bin: &mut Bin) {
         let people = &mut self.people;
+        while let Some(i) = self.making.iter().position(|m| now - m.since > crate::cars::TOO_LONG_MS && matches!(m.what.poll(), Created::Waiting)) {
+            let m = self.making.remove(i);
+            people.get_mut(&m.id).into_iter().for_each(|s| s.retry_at = now + 10_000.0);
+            crate::cars::too_late(m.what, m.model);
+        }
         self.making.retain(|m| {
             let who = people.get_mut(&m.id).filter(|s| s.who.model == m.model && s.entity.is_none());
             match m.what.poll() {
@@ -632,6 +637,10 @@ impl Walkers {
         let making = &self.making;
         let wanting = self.people.values_mut().filter(|s| s.entity.is_none() && now >= s.retry_at && !making.iter().any(|m| m.id == s.who.id));
         let Some(s) = wanting.min_by(|a, b| far(a).total_cmp(&far(b))) else { return };
+        if !game::person_model(s.who.model) {
+            s.retry_at = now + 60_000.0;
+            return;
+        }
         game::load_model(s.who.model);
         s.refused(now);
         if let Some(what) = game::create(s.who.model, s.who.pos, s.who.heading) {

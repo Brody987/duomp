@@ -183,7 +183,7 @@ impl Race {
         if p.first() != Some(&TAG) {
             return false;
         }
-        if let Some(h) = decode(p) {
+        if let Some(h) = decode(p).filter(|_| self.inbox.len() < 32) {
             self.inbox.push(h);
         }
         true
@@ -282,6 +282,21 @@ impl Race {
         (self.track, self.starter, self.slot, self.go_at) = (Some(t), starter, slot, go_at);
     }
 
+    pub fn world_gone(&mut self) {
+        (self.blip, self.beam) = (None, None);
+        self.old_blips.clear();
+        self.old_beams.clear();
+        if self.on() {
+            self.end("the game loaded");
+        }
+    }
+
+    pub fn leave(&mut self) {
+        if self.on() {
+            self.end("left the game");
+        }
+    }
+
     fn end(&mut self, why: &str) {
         if let Some((b, _)) = self.blip.take() {
             self.old_blips.push(b);
@@ -335,7 +350,7 @@ impl Race {
                     (self.car, self.seated) = (Some(c), now - 1000.0);
                 }
             }
-            Some(c) if now - self.seated > 2000.0 => {
+            Some(c) if now - self.seated > 2000.0 && game::steady(me) => {
                 self.seated = now;
                 game::sit(me, c, DRIVER);
             }

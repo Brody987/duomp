@@ -119,7 +119,7 @@ pub fn place_wanted() {
         *w = None;
         return;
     }
-    if !crate::game::still(want.who) {
+    if !crate::game::still(want.who) || crate::game::down(want.who) {
         return;
     }
     want.done = true;

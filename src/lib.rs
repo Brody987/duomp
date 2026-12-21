@@ -58,6 +58,8 @@ mod plugin;
 #[cfg(windows)]
 mod story;
 #[cfg(windows)]
+pub mod update;
+#[cfg(windows)]
 mod vitals;
 #[cfg(windows)]
 mod weather;
