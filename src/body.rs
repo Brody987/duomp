@@ -49,6 +49,8 @@ pub struct Body {
     pub moves: Player,
 }
 
+static REMADE_FOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Body {
     pub fn drive(&mut self, now: f64, me: Entity, friend: Option<&State>, seat: Option<(Entity, i32)>, down: bool, m: &Moves, newest: Option<&State>) {
         if self.entity.is_some_and(|e| !game::alive(e)) {
@@ -87,6 +89,12 @@ impl Body {
         let range = distance(f.pos, game::position(me));
         let near = range < NEAR;
         match self.entity {
+            Some(e) if f.model != 0 && !self.hidden && !down && f.flags & state::IN_VEHICLE == 0 && !game::in_vehicle(e)
+                && game::model(e) != f.model && REMADE_FOR.swap(f.model, std::sync::atomic::Ordering::Relaxed) != f.model =>
+            {
+                game::note(&format!("body: friend's look is now {:016X}, making it again", f.model));
+                (self.lost, self.doing) = (true, "new look, making it again");
+            }
             Some(e) => {
                 if down && !self.hidden && near {
                     (self.walking, self.settled, self.doing) = (false, false, "down");

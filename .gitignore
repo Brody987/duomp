@@ -2,3 +2,4 @@ target/
 *.log
 host-identity.bin
 join-code.txt
+target-*/

@@ -17,8 +17,9 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcess
 const PAGE: usize = 0x1000;
 const ONE: u8 = 0x7C;
 const KEEP: usize = 0x800;
-const FRIEND: usize = 0x810;
-const GUN: usize = 0x818;
+const FRIEND: usize = 0x840;
+const GUN: usize = 0x870;
+const SLOTS: usize = 6;
 static DATA: AtomicUsize = AtomicUsize::new(0);
 static GUARDS: AtomicU32 = AtomicU32::new(0);
 
@@ -75,6 +76,19 @@ impl Code {
         let far = self.0.len() - (at + 1);
         assert!(far < 0x80);
         self.0[at] = far as u8;
+    }
+    fn any_of(&mut self, table: usize) -> usize {
+        self.put(&[0x48, 0xB8]).put(&table.to_le_bytes());
+        let hits: Vec<usize> = (0..SLOTS).map(|i| {
+            match i {
+                0 => self.put(&[0x48, 0x3B, 0x08]), // cmp rcx, [rax]
+                _ => self.put(&[0x48, 0x3B, 0x48, i as u8 * 8]), // cmp rcx, [rax + 8i]
+            };
+            self.hop(0x74)
+        }).collect();
+        let other = self.hop(0xEB);
+        hits.into_iter().for_each(|h| self.land(h));
+        other
     }
     fn call(&mut self, to: usize) -> &mut Code {
         self.put(&[0xFF, 0x15, 2, 0, 0, 0, 0xEB, 8]).put(&to.to_le_bytes())
@@ -400,8 +414,7 @@ fn crash_camera(data: usize, n: usize, shows: usize, before: usize, next: usize)
 const SHOWN: [u8; 14] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x31, 0xC0, 0x83, 0xFA, 0xFF];
 fn shown(data: usize, n: usize, back: usize) -> Vec<u8> {
     let mut c = Code(Vec::new());
-    c.put(&[0x48, 0xB8]).put(&(data + FRIEND).to_le_bytes()).put(&[0x48, 0x3B, 0x08]); // mov rax, friend; cmp rcx, [rax]
-    let other = c.hop(0x75);
+    let other = c.any_of(data + FRIEND);
     c.put(&[0x48, 0x85, 0xC9]); // test rcx, rcx
     let none = c.hop(0x74);
     c.put(&[0x44, 0x8D, 0x4A, 0xFE, 0x41, 0x83, 0xF9, 12]); // lea r9d, [rdx-2]; cmp r9d, 12
@@ -415,8 +428,7 @@ fn shown(data: usize, n: usize, back: usize) -> Vec<u8> {
 const ROUNDS: [u8; 15] = [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x28, 0x48, 0x89, 0xD6];
 fn rounds(data: usize, n: usize, back: usize) -> Vec<u8> {
     let mut c = Code(Vec::new());
-    c.put(&[0x48, 0xB8]).put(&(data + GUN).to_le_bytes()).put(&[0x48, 0x3B, 0x08]); // mov rax, gun; cmp rcx, [rax]
-    let other = c.hop(0x75);
+    let other = c.any_of(data + GUN);
     c.put(&[0x48, 0x85, 0xC9]); // test rcx, rcx
     let none = c.hop(0x74);
     c.count(data, n).put(&[0xB8, 1, 0, 0, 0, 0xC3]); // mov eax, 1; ret
@@ -681,11 +693,26 @@ pub fn friend(body: Option<usize>, gun: Option<usize>) -> bool {
     if data == 0 {
         return false;
     }
+    write_slot(data, 0, body, gun);
+    GUARDS.load(Relaxed) & (1 << SHOW_GUNS | 1 << HAS_ROUNDS) == 1 << SHOW_GUNS | 1 << HAS_ROUNDS
+}
+
+pub fn others(bodies: &[usize]) {
+    let data = DATA.load(Relaxed);
+    if data == 0 {
+        return;
+    }
+    for slot in 1..SLOTS {
+        write_slot(data, slot, bodies.get(slot - 1).copied(), None);
+    }
+}
+
+fn write_slot(data: usize, slot: usize, body: Option<usize>, gun: Option<usize>) {
     for (at, is) in [(FRIEND, body), (GUN, gun)] {
+        let at = at + slot * 8;
         // SAFETY: our own page, on borders of eight; the code only compares with these.
         unsafe { ((data + at) as *mut usize).write_volatile(is.unwrap_or(0)) };
     }
-    GUARDS.load(Relaxed) & (1 << SHOW_GUNS | 1 << HAS_ROUNDS) == 1 << SHOW_GUNS | 1 << HAS_ROUNDS
 }
 
 pub fn line() -> String {
@@ -747,6 +774,10 @@ mod tests {
         assert_eq!([2, 3, 9, 13].map(|p| ask(0x5000, p, 1)), [1; 4]);
         assert_eq!([0, 1, 14, 17, u32::MAX].map(|p| ask(0x5000, p, 1)), [7; 5]);
         assert_eq!((ask(0x5010, 9, 1), counted(data, SHOW_GUNS)), (7, 4));
+        set(data, FRIEND + 5 * 8, 0x5010);
+        set(data, FRIEND + 2 * 8, 0x5020);
+        assert_eq!([0x5000, 0x5010, 0x5020].map(|e| ask(e, 9, 1)), [1; 3]);
+        assert_eq!((ask(0x5030, 9, 1), ask(0, 9, 1), counted(data, SHOW_GUNS)), (7, 7, 7));
 
         let own = made(|_| vec![0xB8, 7, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5D, 0x5F, 0x5E, 0xC3]).0;
         let (at, data) = made(|d| rounds(d, HAS_ROUNDS, own));
@@ -756,6 +787,9 @@ mod tests {
         assert_eq!(ask(gun.as_ptr(), 0), 7);
         set(data, GUN, gun.as_ptr() as usize);
         assert_eq!((ask(gun.as_ptr(), 0), ask(thing(&[]).as_ptr(), 0), counted(data, HAS_ROUNDS)), (1, 7, 1));
+        let theirs = thing(&[]);
+        set(data, GUN + 4 * 8, theirs.as_ptr() as usize);
+        assert_eq!((ask(theirs.as_ptr(), 0), ask(thing(&[]).as_ptr(), 0), counted(data, HAS_ROUNDS)), (1, 7, 2));
     }
 
     #[test]

@@ -39,6 +39,29 @@ fn room(unfinished: Option<u32>, late: usize) -> bool {
 pub static AT_A_TIME: AtomicU32 = AtomicU32::new(4);
 pub static DRIVERS: AtomicU32 = AtomicU32::new(1);
 pub static PAUSE_MS: AtomicU32 = AtomicU32::new(30);
+
+const PACE_CARS: usize = 12;
+
+#[derive(Default)]
+struct Pace {
+    begun: std::collections::VecDeque<f64>,
+    held: u32,
+}
+
+impl Pace {
+    const WINDOW_MS: f64 = 5000.0;
+
+    fn may(&mut self, now: f64) -> bool {
+        while self.begun.front().is_some_and(|t| now - t >= Self::WINDOW_MS) {
+            self.begun.pop_front();
+        }
+        self.begun.len() < PACE_CARS
+    }
+
+    fn begin(&mut self, now: f64) {
+        self.begun.push_back(now);
+    }
+}
 pub static UP: AtomicU32 = AtomicU32::new(0);
 pub static STEER: AtomicU32 = AtomicU32::new(1);
 pub static HIDE: AtomicU32 = AtomicU32::new(1);
@@ -935,6 +958,7 @@ pub struct Fleet {
     heard: f64,
     next_at: f64,
     apart_at: f64,
+    pace: Pace,
     pub gone: Vec<Entity>,
 }
 
@@ -1115,7 +1139,15 @@ impl Fleet {
             false
         });
         let mut next = None;
-        if !wait && !self.busy() && now >= self.next_at {
+        let paced = !self.pace.may(now);
+        if paced && !wait && !self.busy() && now >= self.next_at {
+            self.pace.held += 1;
+            if self.pace.held.is_power_of_two() {
+                game::note(&format!("traffic: held back by the pace {} times, {} in the last 5 s", self.pace.held, PACE_CARS));
+            }
+            self.next_at = now + 100.0;
+        }
+        if !paced && !wait && !self.busy() && now >= self.next_at {
             let far = |s: &Shown| distance(s.car.pos, ahead);
             let wanting = self.cars.values().filter(|s| s.car.id != held && !s.making() && s.wants(now) && (s.wheels.entity.is_some() || made() < most)
                 && now - s.heard < FORGET_MS && (s.wheels.entity.is_some() || distance(s.car.pos, ahead) < MAKE_FAR));
@@ -1172,6 +1204,9 @@ impl Fleet {
         if APART.load(Relaxed) != 0 && now >= self.apart_at {
             self.apart_at = now + 250.0;
             self.keep_apart();
+        }
+        if next.and_then(|id| self.cars.get(&id)).is_some_and(|s| s.wheels.entity.is_none()) {
+            self.pace.begin(now);
         }
         let player_pos = here;
         for s in self.cars.values_mut() {
@@ -1319,6 +1354,27 @@ impl Shown {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_street_comes_over_half_a_minute_and_driving_about_isnt_held_up() {
+        let (mut p, mut made, mut t) = (Pace::default(), vec![], 0.0);
+        while made.len() < 70 {
+            if p.may(t) {
+                p.begin(t);
+                made.push(t);
+            }
+            t += 16.0;
+        }
+        assert!((25_000.0..31_000.0).contains(&t), "{t}");
+        assert!(made.windows(PACE_CARS + 1).all(|w| w[PACE_CARS] - w[0] >= Pace::WINDOW_MS));
+        let mut p = Pace::default();
+        assert!((0..120).all(|i| {
+            let t = f64::from(i) * 500.0;
+            let ok = p.may(t);
+            p.begin(t);
+            ok
+        }));
+    }
 
     #[test]
     fn a_car_is_in_use_while_getting_in_and_a_while_after() {
