@@ -1,6 +1,6 @@
 [package]
 name = "duomp"
-version = "0.2.53"
+version = "0.2.55"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false

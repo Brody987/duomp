@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, INVALID_HANDLE_VALUE, LocalFree};
@@ -57,7 +58,7 @@ pub(crate) fn game() -> Option<(HMODULE, u64)> {
         all.into_iter().find_map(|m| {
             let mut name = [0u16; 64];
             let n = GetModuleBaseNameW(me, m, name.as_mut_ptr(), 64) as usize;
-            if !String::from_utf16_lossy(&name[..n]).to_lowercase().starts_with("larp-image-") {
+            if !is_image(&String::from_utf16_lossy(&name[..n])) {
                 return None;
             }
             let base = m as *const u8;
@@ -68,6 +69,35 @@ pub(crate) fn game() -> Option<(HMODULE, u64)> {
             (sized && stamp == crate::game::BUILD).then_some((m, u64::from(info.SizeOfImage)))
         })
     }
+}
+
+/// The names ports map the game under: LarpCity, larp-amd and VODKA as larp-image-, the others with a name
+/// of their own before "-image-" (seen by FasterMP, Kerosene, vicerpf and ReVIved-MP: victory-, darner-,
+/// foxhound-, leonida-), or as the game's own file. Which build it is, is checked in the image itself.
+fn is_image(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains("-image-") || name == "game_scarlett_master.exe"
+}
+
+static MAPPED: AtomicBool = AtomicBool::new(false);
+
+#[unsafe(no_mangle)]
+extern "C" fn victory_on_title_mapped(_: *const TitleInfo) -> i32 {
+    MAPPED.store(true, Relaxed);
+    1
+}
+
+const NO_SIGN: Duration = Duration::from_secs(5);
+
+fn may_start(named: bool, mapped: bool, larp: bool, since: Duration) -> bool {
+    named || mapped || !larp && since >= NO_SIGN
+}
+
+fn is_larp(image: HMODULE) -> bool {
+    let mut name = [0u16; 64];
+    // SAFETY: a loaded module and our buffer with its length.
+    let n = unsafe { GetModuleBaseNameW(GetCurrentProcess(), image, name.as_mut_ptr(), 64) } as usize;
+    String::from_utf16_lossy(&name[..n]).to_lowercase().starts_with("larp-image-")
 }
 
 fn has_thread(wanted: &str) -> bool {
@@ -118,7 +148,8 @@ fn run(root: &Path) -> Result<&'static str, String> {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    while !has_thread("title-main") {
+    let (larp, seen) = (is_larp(base), Instant::now());
+    while !may_start(has_thread("title-main"), MAPPED.load(Relaxed), larp, seen.elapsed()) {
         if began.elapsed() > Duration::from_secs(900) {
             return Err("the game was loaded but never ran".into());
         }
@@ -185,6 +216,22 @@ extern "system" fn DllMain(_: HMODULE, reason: u32, _: *mut c_void) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_game_is_known_under_every_ports_name() {
+        for name in ["larp-image-b99f876b74d4a77f.dll", "victory-image-b99f876b74d4a77f.dll", "Darner-Image-1.dll", "foxhound-image-1.dll", "game_scarlett_master.exe"] {
+            assert!(is_image(name), "{name}");
+        }
+        assert!(!is_image("vodka.exe") && !is_image("imagehlp.dll") && !is_image("duomp.dll"));
+    }
+
+    #[test]
+    fn the_hook_waits_for_a_sign_and_only_unknown_ports_go_without_one() {
+        let (soon, late) = (Duration::from_secs(1), Duration::from_secs(300));
+        assert!(may_start(true, false, true, soon) && may_start(false, true, false, soon));
+        assert!(!may_start(false, false, true, late), "VODKA may prepare for minutes");
+        assert!(!may_start(false, false, false, soon) && may_start(false, false, false, late));
+    }
 
     #[test]
     fn named_threads_are_found_and_no_game_is_seen_where_there_is_none() {

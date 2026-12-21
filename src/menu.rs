@@ -141,30 +141,26 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
         v.push((Act::Emote, format!("Emote: {emote} (Enter for the next)")));
     }
     v.push((Act::PasteName, format!("My name: {} (paste a new one)", s.name)));
-    v.push((Act::Names, format!("Name tag: {}", on(s.names))));
     if let Some((lights, blinkers)) = s.lamps {
         v.push((Act::Lights, format!("Car lights: {lights}")));
         v.push((Act::Blinkers, format!("Indicators: {blinkers}")));
     }
     v.push((Act::Race, if s.racing { "Stop the race".into() } else { "Start a race: 3 laps, everyone in your car's model".into() }));
     v.push((Act::Police, format!("No police or attackers: {}", on(s.no_police))));
-    if !s.no_police {
-        let how = if s.share_stars && s.stars_alone { "waiting for your friend" } else { on(s.share_stars) };
-        v.push((Act::ShareStars, format!("Shared stars: {how}")));
-    }
     let pvp = match (s.pvp, s.pvp_on) {
         (true, true) => "on",
         (true, false) => "waiting for your friend",
         _ => "off",
     };
     v.push((Act::Pvp, format!("PvP (both must turn it on): {pvp}")));
-    v.push((Act::AllowBring, format!("Friend can bring me: {}", on(s.allow_bring))));
-    v.push((Act::Keys, format!("Quick keys (F2 mark a spot, F3 go to friend): {}", on(s.keys))));
-    if !s.online {
+    let dev = cfg!(feature = "dev");
+    if dev && !s.online {
         v.push((Act::Test, format!("Test friend (copies you): {}", on(s.test))));
     }
-    v.push((Act::Debug, format!("Debug info: {}", on(s.debug))));
-    if s.debug && !s.online {
+    if dev {
+        v.push((Act::Debug, format!("Debug info: {}", on(s.debug))));
+    }
+    if dev && s.debug && !s.online {
         if s.test {
             v.push((Act::Blip, format!("Map blip test, may freeze the game: {}", on(s.blip))));
         }
@@ -254,17 +250,18 @@ mod tests {
     #[test]
     fn the_cover_check_is_only_for_debugging_alone() {
         let has = |debug, online| acts(&Facts { debug, online, ..Facts::default() }).contains(&Act::CoverCheck);
-        assert_eq!([has(true, false), has(true, true), has(false, false)], [true, false, false]);
+        assert_eq!([has(true, false), has(true, true), has(false, false)], [cfg!(feature = "dev"), false, false]);
     }
 
     #[test]
     fn switches_that_are_always_on_or_off_are_not_offered() {
         let list = acts(&Facts { online: true, hosting: true, friend: true, ..Facts::default() });
-        for a in [Act::Outfits, Act::Paint, Act::Exact, Act::ShareTraffic, Act::ShareWeather, Act::FreeRoam, Act::Extras, Act::ShareSave, Act::JoinSave] {
+        for a in [Act::Outfits, Act::Paint, Act::Exact, Act::ShareTraffic, Act::ShareWeather, Act::FreeRoam, Act::Extras, Act::ShareSave, Act::JoinSave, Act::Names, Act::ShareStars, Act::AllowBring, Act::Keys] {
             assert!(!list.contains(&a), "{a:?}");
         }
-        assert!(list.contains(&Act::Pvp) && list.contains(&Act::Police) && list.contains(&Act::ShareStars));
-        assert!(!acts(&Facts { no_police: true, ..Facts::default() }).contains(&Act::ShareStars), "no stars to share then");
+        assert!(list.contains(&Act::Pvp) && list.contains(&Act::Police));
+        let alone = acts(&Facts { debug: true, test: true, ..Facts::default() });
+        assert!([Act::Test, Act::Debug, Act::Blip, Act::CarCheck].iter().all(|a| alone.contains(a) == cfg!(feature = "dev")));
     }
 
     fn acts(s: &Facts) -> Vec<Act> {
@@ -320,7 +317,7 @@ mod tests {
         m.key(F6, &list);
         assert_eq!(m.key(ENTER, &list), Some(Act::Create));
         m.key(UP, &list);
-        assert_eq!(m.key(ENTER, &list), Some(Act::Debug));
+        assert_eq!(m.key(ENTER, &list), Some(if cfg!(feature = "dev") { Act::Debug } else { Act::Pvp }));
         assert_eq!(m.key(ENTER, &list[..2]), Some(Act::Join));
         m.key(F6, &list);
         assert!(!m.open);

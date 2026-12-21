@@ -13,10 +13,33 @@ Anyone can download it and play. If you want something changed, open an issue or
 
 ## What you both need
 
-- Your own copy of the game (Xbox build 1.0.2.1) already running in VODKA 0.8.1
+- Your own copy of the game (Xbox build 1.0.2.1) already running on a PC port. I use VODKA 0.8.1, the others are below
 - The same version of this mod
 
+## Playing on different ports
+
+You and your friend don't have to be on the same port. **Everything except VODKA is unconfirmed and still being tested.** I only play on VODKA, so I haven't run it on the others myself.
+
+| Port | Status | Where the mod goes |
+| --- | --- | --- |
+| VODKA | Works, it's what I use | `mods` next to `vodka.exe` |
+| LarpCity | Unconfirmed, testing | `mods` next to the `bin` folder (or next to `larp.exe`) |
+| VIctory-NVIDIA | Unconfirmed, testing | `%LOCALAPPDATA%\victory\mods` |
+| Darner | Unconfirmed, testing | `%LOCALAPPDATA%\darner\mods`, and put `DARNER_MODS=1` in `darner-settings.txt` |
+| larp-amd | Unconfirmed, testing | `mods` next to the `bin` folder |
+| foxhound | Unconfirmed, testing | `%LOCALAPPDATA%\victory\mods` |
+| VIctory Bogdy | Unconfirmed, testing | probably `%LOCALAPPDATA%\victory\mods` |
+| VODKA RDNA | Unconfirmed, testing | `mods` next to `vodka.exe` |
+
+- Your friend needs the same game build (1.0.2.1), and 0.2.55 or newer if they're on VIctory, Darner or foxhound.
+- On VIctory, Darner and foxhound the host's save doesn't get shared, so you each stay in your own story save. The mod doesn't touch your saves there.
+- Some ports already use F2, F3 or F6 for their own things. `quick_keys=0` in `mods\duomp\online.ini` turns F2 and F3 off.
+
+Tried one? [Tell me if it worked](https://github.com/Brody987/duomp/issues/new/choose) and which port you were both on.
+
 ## How to install or update
+
+These steps are for VODKA. On another port, use the folder from the table.
 
 1. Close the game and unzip the download.
 2. Press Windows+R, paste `%LOCALAPPDATA%\VODKA` and hit Enter.
@@ -33,7 +56,7 @@ Only keep one copy of the mod in there. If you've got an older one with a differ
 - Joining: copy the whole code, then **Join with copied code**.
 - **Enter** opens the chat.
 - **F2** marks a spot you both can see.
-- **F3** twice takes you to your friend. If they're driving it puts you in their car. You can turn F2 and F3 off with **Quick keys** in the menu.
+- **F3** twice takes you to your friend. If they're driving it puts you in their car.
 - **Start a race** in the menu does three laps, both in the same car.
 
 When you join, you go into the host's story. Their save gets sent over, you restart the game and load it. Your own saves get

@@ -233,7 +233,17 @@ fn homes(saves: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+fn keeps_saves_like_vodka(program: &str) -> bool {
+    let name = program.to_lowercase();
+    name.starts_with("larp") || name.starts_with("vodka")
+}
+
+pub fn known_here() -> bool {
+    std::env::current_exe().ok().and_then(|p| Some(keeps_saves_like_vodka(p.file_stem()?.to_str()?))).unwrap_or(false)
+}
+
 pub fn title_dir() -> Result<PathBuf> {
+    ensure!(known_here(), "sharing saves only works on VODKA and LARP ports so far");
     let env = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let beside = || std::env::current_exe().ok()?.parent().map(|d| d.join("data")).filter(|d| d.is_dir());
     let data = env("LARP_DATA_DIR").or_else(beside).or_else(|| env("LOCALAPPDATA").map(|d| d.join("larp").join("data")));
@@ -553,6 +563,13 @@ pub mod tests {
 
     fn next_second() {
         std::thread::sleep(Duration::from_millis(1100));
+    }
+
+    #[test]
+    fn saves_are_left_alone_on_ports_that_may_keep_them_elsewhere() {
+        assert!(["vodka", "Vodka-rdna", "larp"].iter().all(|p| keeps_saves_like_vodka(p)));
+        assert!(!["victory", "darner", "foxhound", "duomp"].iter().any(|p| keeps_saves_like_vodka(p)));
+        assert!(title_dir().is_err());
     }
 
     #[test]

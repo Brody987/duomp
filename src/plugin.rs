@@ -81,14 +81,14 @@ impl Settings {
         let always = |_: &str, _: bool| true;
         Settings {
             name: clean_name(get("name").unwrap_or_default()),
-            names: on("names", true),
+            names: always("names", true),
             share_time: always("share_time", true),
             share_traffic: always("share_traffic", true),
             share_people: always("share_people", true),
             people_acts: always("people_acts", true),
             extras: always("extras_on", false),
-            no_police: on("police_off", false),
-            share_stars: on("share_stars", true),
+            no_police: on("no_police", false),
+            share_stars: always("share_stars", true),
             keys: on("quick_keys", true),
             flinch: on("flinch", true),
             free_roam: always("free_roam", false),
@@ -97,10 +97,10 @@ impl Settings {
             outfits: always("share_outfits", true),
             cars_proven: on("cars_proven", true),
             pvp: on("pvp", false),
-            allow_bring: on("allow_bring", true),
-            debug: on("debug", false),
-            share_save: always("share_save_on_join", true),
-            join_save: always("join_host_save", true),
+            allow_bring: always("allow_bring", true),
+            debug: cfg!(feature = "dev") && on("debug", false),
+            share_save: saves::known_here(),
+            join_save: saves::known_here(),
             cover: cover::parse(get("cover_tasks").unwrap_or_default()),
         }
     }
@@ -108,8 +108,8 @@ impl Settings {
     fn save(&self, dir: &Path) {
         let mut text = format!("name={}\ncover_tasks={}\n", self.name, cover::write(&self.cover));
         for (k, v) in [("names", self.names), ("share_time", self.share_time), ("share_traffic", self.share_traffic),
-            ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("police_off", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp),
-            ("allow_bring", self.allow_bring), ("debug", self.debug), ("share_save_on_join", self.share_save), ("join_host_save", self.join_save)] {
+            ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("no_police", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp),
+            ("allow_bring", self.allow_bring), ("debug", self.debug)] {
             text += &format!("{k}={}\n", v as u8);
         }
         let _ = fs::write(dir.join("online.ini"), text);
@@ -350,7 +350,7 @@ impl App {
             allow_bring: self.set.allow_bring,
             debug: self.set.debug,
             racing: self.race.on(),
-            can_send_save: self.hosting && status.connected,
+            can_send_save: self.hosting && status.connected && self.set.share_save,
             save_doing: self.link.as_ref().and_then(|l| l.desk.doing()),
             save_offer: self.link.as_ref().and_then(|l| l.desk.offer()),
             save_planned: self.saves_planned,
