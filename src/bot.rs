@@ -25,11 +25,12 @@ fn main() {
     let (role, hosting) = match args[..] {
         ["host", file] => (Role::Host { identity: file.into() }, true),
         ["join", code] => (Role::Join { code: code.into() }, false),
-        _ => return eprintln!("use: duomp-bot join CODE | duomp-bot host IDENTITY-FILE"),
+        _ => return eprintln!("use: duomp-bot join CODE | duomp-bot host IDENTITY-FILE  (BOT_NAME=name; several joins make a lobby of up to six)"),
     };
     let link = Link::start_with(role, std::sync::Arc::new(|l| println!("{l}")), folder);
     let (start, mut shown, mut heard, mut cars, mut told) = (Instant::now(), false, 0u32, 0u32, 0);
     let mut police = [0u32; 2];
+    let mut players = std::collections::BTreeMap::<u8, (u32, String)>::new();
     let (mut angle, mut last) = (0.0f32, 0.0f32);
     let (mut showing, mut shots) = (usize::MAX, 0u8);
     let mut stand = None::<([f32; 3], f32)>;
@@ -40,14 +41,19 @@ fn main() {
             println!("CODE {code}");
             shown = true;
         }
-        while let Some(m) = link.receive() {
+        while let Some((from, m)) = link.receive_from() {
             match duomp::police::Police::decode(&m) {
                 Some(duomp::police::Police::OnFoot(c)) => police[0] += c.people.len() as u32,
                 Some(duomp::police::Police::Cars(t)) => police[1] += t.cars.len() as u32,
                 None => {}
             }
             match Message::decode(&m) {
-                Some(Message::Player(s)) => (heard, near) = (heard + 1, s),
+                Some(Message::Player(s)) => {
+                    heard += 1;
+                    let e = players.entry(from).or_insert((0, String::new()));
+                    (e.0, e.1) = (e.0 + 1, s.name.clone());
+                    if from == duomp::link::HOST_ID || players.len() == 1 || near.name == s.name { near = s }
+                }
                 Some(Message::Traffic(t)) => cars += t.cars.len() as u32,
                 None => {}
             }
@@ -73,7 +79,7 @@ fn main() {
             heading: (angle + std::f32::consts::FRAC_PI_2) % std::f32::consts::TAU,
             summon: 0,
             wanted: std::env::var("BOT_WANTED").ok().and_then(|w| w.parse().ok()).unwrap_or(0),
-            name: "Bot".into(),
+            name: std::env::var("BOT_NAME").unwrap_or_else(|_| format!("Bot {}", link.status().me)),
             ..near.clone()
         };
         if let Some(gun) = std::env::var("BOT_GUN").ok().and_then(|g| u32::from_str_radix(&g, 16).ok()) {
@@ -128,6 +134,7 @@ fn main() {
             told = t as u32 / 5;
             let s = link.status();
             println!("{t:4.0}s connected {} {} ping {:?} ms, heard {heard} and {cars} cars, police {police:?} (on foot, cars) from {:?} at {} stars", s.connected, s.route, s.ping_ms, near.name, near.wanted);
+            println!("LOBBY me {} players {:?} first friend {:?} passed on {} refused {} heard {players:?}", s.me, s.players.iter().map(|p| p.id).collect::<Vec<_>>(), s.primary, s.relayed, s.refused);
         }
         std::thread::sleep(Duration::from_millis(16));
     }

@@ -29,7 +29,8 @@ use crate::weather::Weather;
 use crate::saves;
 use crate::story::Story;
 use crate::joinsave::{Loading, Step};
-use crate::link::{Link, Log, Role, Status, parse_code};
+use crate::link::{HOST_ID, Id, Link, Log, Role, Seat, Status, parse_code};
+use crate::others::Others;
 use crate::menu::{Act, Facts, Menu, items};
 use crate::motion::{Track, distance, wrap};
 use crate::state::{self, Message, Ride, State, clean_name};
@@ -69,6 +70,7 @@ struct Settings {
     debug: bool,
     share_save: bool,
     join_save: bool,
+    look: u8,
 }
 
 impl Settings {
@@ -99,11 +101,12 @@ impl Settings {
             debug: cfg!(feature = "dev") && on("debug", false),
             share_save: saves::known_here(),
             join_save: saves::known_here(),
+            look: get("look").and_then(|v| v.parse().ok()).filter(|l: &u8| usize::from(*l) < crate::menu::LOOKS.len()).unwrap_or(0),
         }
     }
 
     fn save(&self, dir: &Path) {
-        let mut text = format!("name={}\n", self.name);
+        let mut text = format!("name={}\nlook={}\n", self.name, self.look);
         for (k, v) in [("names", self.names), ("share_time", self.share_time), ("share_traffic", self.share_traffic),
             ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("no_police", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp),
             ("allow_bring", self.allow_bring), ("debug", self.debug)] {
@@ -241,6 +244,9 @@ struct App {
     loading_step: Option<Step>,
     tick_us: f32,
     report_at: f64,
+    others: Others,
+    seats: Vec<Seat>,
+    partner: Option<Id>,
 }
 
 impl App {
@@ -278,6 +284,7 @@ impl App {
             traffic_at: 0.0,
             sent_at: 0.0, heard_at: f64::MIN, here_since: None, stage: 0, last: None, vel: [0.0; 3], summon: 0, summoned: None, clock_at: 0.0, hold: None,
             note: (0.0, String::new()), tick_us: 0.0, report_at: 0.0,
+            others: Others::default(), seats: Vec::new(), partner: None,
         }
     }
 
@@ -343,6 +350,7 @@ impl App {
             }),
             share_weather: self.set.share_weather,
             pvp: self.set.pvp,
+            look: self.set.look,
             pvp_on: self.vitals.pvp_on(),
             allow_bring: self.set.allow_bring,
             debug: self.set.debug,
@@ -484,6 +492,7 @@ impl App {
             }
             Act::Leave => {
                 (self.link, self.hosting) = (None, false);
+                self.others.clear(&mut self.bin);
                 self.chat.start_over();
                 self.forget_friend();
                 self.say("You left the game");
@@ -607,6 +616,10 @@ impl App {
             }
             Act::ShareWeather => self.set.share_weather ^= true,
             Act::Pvp => self.set.pvp ^= true,
+            Act::Look => {
+                self.set.look = (self.set.look + 1) % crate::menu::LOOKS.len() as u8;
+                game::note(&format!("look for the friend: {}", crate::menu::LOOKS[usize::from(self.set.look)].0));
+            }
             Act::Race => {
                 if self.race.on() { self.race.stop_asked = true } else { self.race.start_asked = true }
                 self.menu.open = false;
@@ -1060,7 +1073,7 @@ impl App {
             pos,
             vel: self.vel,
             heading: wrap(game::heading(me)),
-            model: game::model(me),
+            model: crate::menu::shown_model(self.set.look, game::model(me)),
             clock: game::clock(),
             health: game::health(me),
             summon: self.summon,
@@ -1085,6 +1098,80 @@ impl App {
         if !self.hosting && s.flags & state::HOST != 0 {
             self.together = s.flags & state::SHARED != 0;
         }
+        let s = s.clone();
+        self.follow_clock(now, &s);
+        match (called, self.set.allow_bring) {
+            (true, true) => self.go_to_friend(me),
+            (true, false) => self.say("Your friend wanted to bring you over"),
+            _ => {}
+        }
+    }
+
+    fn partner(&self, status: &Status) -> Option<Id> {
+        match (status.connected, self.hosting) {
+            (false, _) => None,
+            (true, true) => status.primary,
+            (true, false) => (status.primary == Some(status.me)).then_some(HOST_ID),
+        }
+    }
+
+    fn lobby(&mut self, now: f64, status: &Status) -> Option<Id> {
+        let partner = self.partner(status);
+        let test = self.test && self.link.is_none();
+        let seats: Vec<Seat> = if test { [4, 5].map(|id| Seat { id, serial: 1 }).to_vec() } else { status.players.clone() };
+        if partner != self.partner {
+            (self.log)(&format!("lobby: the friend is player {partner:?} now, was {:?}; me {}", self.partner, status.me));
+            if let (Some(was), Some(new)) = (self.partner, partner) {
+                if !seats.iter().any(|s| s.id == was) && let Some(name) = self.joined.clone() {
+                    self.chat.say(&format!("{name} left"), now);
+                }
+                self.joined = self.others.name_of(new);
+                self.forget_friend();
+                let mut old = std::mem::take(&mut self.body);
+                self.body.exact = old.exact.take();
+                old.entity.into_iter().for_each(|e| self.bin.add(e, false));
+            }
+            self.partner = partner;
+        }
+        if seats != self.seats {
+            let count = seats.len();
+            for s in seats.iter().filter(|s| s.id != status.me && !self.seats.iter().any(|o| o.id == s.id && o.serial == s.serial)) {
+                (self.log)(&format!("lobby: player {} came (serial {}), {count} in the game", s.id, s.serial));
+            }
+            for s in self.seats.iter().filter(|s| s.id != status.me && !seats.iter().any(|n| n.id == s.id && n.serial == s.serial)) {
+                let name = if Some(s.id) == partner { self.joined.clone() } else { self.others.name_of(s.id) };
+                (self.log)(&format!("lobby: player {} ({}) went, {count} in the game", s.id, name.as_deref().unwrap_or("no name yet")));
+                if let Some(name) = name.filter(|_| Some(s.id) != partner && !test) {
+                    self.chat.say(&format!("{name} left ({count} in the game)"), now);
+                }
+            }
+            self.seats = seats.clone();
+        }
+        let log = self.log.clone();
+        self.others.sync(&seats, if test { HOST_ID } else { status.me }, partner, &mut self.bin, &*log);
+        for name in self.others.news.drain(..) {
+            self.chat.say(&format!("{name} joined ({} in the game)", seats.len().max(2)), now);
+        }
+        partner
+    }
+
+    fn from_other(&mut self, now: f64, from: Id, p: &[u8]) {
+        if p.first() == Some(&chat::TAG) {
+            self.chat.hear(p, now);
+            return;
+        }
+        if from == HOST_ID && self.weather.hear(now, p) {
+            return;
+        }
+        if let Some(s) = self.others.hear(from, p, now, self.set.extras)
+            && from == HOST_ID
+            && s.flags & state::HOST != 0
+        {
+            self.follow_clock(now, &s);
+        }
+    }
+
+    fn follow_clock(&mut self, now: f64, s: &State) {
         if self.set.share_time && s.flags & state::HOST != 0 && now - self.clock_at > 1000.0 {
             self.clock_at = now;
             let mins = |c: [u8; 3]| i32::from(c[0]) * 60 + i32::from(c[1]);
@@ -1092,11 +1179,6 @@ impl App {
             if (3..=1437).contains(&off) {
                 game::set_clock(s.clock);
             }
-        }
-        match (called, self.set.allow_bring) {
-            (true, true) => self.go_to_friend(me),
-            (true, false) => self.say("Your friend wanted to bring you over"),
-            _ => {}
         }
     }
 
@@ -1118,6 +1200,7 @@ impl App {
         let status = self.link.as_ref().map(Link::status).unwrap_or_default();
         if status.failed {
             (self.link, self.hosting) = (None, false);
+            self.others.clear(&mut self.bin);
             self.forget_friend();
             self.say(&status.text);
         }
@@ -1191,8 +1274,14 @@ impl App {
             self.chat.say(&format!("The connection is slow right now ({} ms): your friend may jump about", status.ping_ms.unwrap_or(0)), now);
         }
         self.rejoin_host(now, me.is_some());
-        let heard: Vec<Vec<u8>> = self.link.iter().flat_map(|l| std::iter::from_fn(|| l.receive())).collect();
-        for p in heard {
+        let partner = self.lobby(now, &status);
+        self.chat.expect(status.players.len().saturating_sub(1));
+        let heard: Vec<(Id, Vec<u8>)> = self.link.iter().flat_map(|l| std::iter::from_fn(|| l.receive_from())).collect();
+        for (from, p) in heard {
+            if Some(from) != partner {
+                self.from_other(now, from, &p);
+                continue;
+            }
             if p.first() == Some(&crate::outfits::TAG) {
                 if self.share_outfits && status.connected {
                     self.outfits.receive(now, &p);
@@ -1286,6 +1375,7 @@ impl App {
             let at = self.track.at(now).filter(|_| self.blip && self.test && self.friend_here()).map(|f| f.pos);
             let ready = self.body.shown() && !self.body.busy() && !self.fleet.busy();
             self.map.blip(now, at, ready);
+            self.others.blips(now, self.blip && self.test, ready && !self.others.busy());
         }
         self.chat.hold_controls(now);
         self.draw(&status);
@@ -1347,6 +1437,11 @@ impl App {
                 let beside = |p: [f32; 3], d: f32| [p[0] + c * d, p[1] + s * d, p[2]];
                 let ride = state.ride.clone().filter(|r| !r.yours).map(|r| Ride { pos: beside(r.pos, 4.5), id: 0, ..r });
                 let flags = if ride.is_none() { state.flags & !state::IN_VEHICLE } else { state.flags };
+                for (id, gap) in [(4, -2.0), (5, -4.0)] {
+                    let other = State { pos: beside(pos, gap), ride: None, flags: state.flags & !state::IN_VEHICLE, name: format!("Test player {id}"), ..state.clone() };
+                    self.others.hear(id, &Message::Player(other).encode(), now, self.set.extras);
+                    self.others.hear(id, &doing.encode(), now, self.set.extras);
+                }
                 self.hear(State { pos: beside(pos, 2.0), ride, flags, name: "Test friend".into(), ..state }, Some(me));
             }
         }
@@ -1360,6 +1455,8 @@ impl App {
             }
         }
         let friend = self.track.now(now).filter(|_| self.stage > 0);
+        let log = self.log.clone();
+        self.others.run(now, me, still, &mut self.bin, &*log);
         if still {
             return self.wait(now, me, friend.is_some(), status);
         }
@@ -1437,7 +1534,7 @@ impl App {
             if let Some(f) = friend.as_ref().filter(|f| distance(f.pos, pos) < cars::SHARE_FAR) {
                 let copies = self.fleet.here().into_iter().map(|c| c.1).chain(self.own_cars.away().iter().copied());
                 let not: Vec<Entity> = mine.map(|m| m.0).into_iter().chain(self.friend_car.theirs(f.ride.is_some())).chain(copies).chain(self.cop_fleet.here().into_iter().map(|c| c.1)).collect();
-                let people: Vec<Entity> = self.body.entity.into_iter().chain([me]).collect();
+                let people: Vec<Entity> = self.body.entity.into_iter().chain([me]).chain(self.others.entities()).collect();
                 let traffic = self.sender.look(now, pos, f.pos, !self.together, &not, &people);
                 if let Some(link) = &self.link {
                     traffic.into_iter().for_each(|t| link.send(Message::Traffic(t).encode()));
@@ -1451,7 +1548,7 @@ impl App {
         if self.hosting && self.set.share_people && status.connected && now - self.crowd_at >= 90.0 && now - self.traffic_at > 20.0 {
             self.crowd_at = now;
             if let Some(f) = friend.as_ref().filter(|_| self.together) {
-                let not: Vec<Entity> = self.body.entity.into_iter().chain(self.cop_walkers.made()).chain(self.bin.people()).collect();
+                let not: Vec<Entity> = self.body.entity.into_iter().chain(self.cop_walkers.made()).chain(self.bin.people()).chain(self.others.entities()).collect();
                 self.crowd.friend = self.body.entity;
                 let crowd = self.crowd.look(now, me, f.pos, &not, self.set.extras || self.set.people_acts);
                 if let Some(link) = &self.link {
@@ -1495,6 +1592,9 @@ impl App {
         if let Some(f) = friend.filter(|_| self.set.names) {
             name_tag(&f, pos);
             self.vitals.draw_bar(f.pos);
+        }
+        if self.set.names {
+            self.others.shown(now).iter().for_each(|o| name_tag(o, pos));
         }
     }
 
@@ -1753,6 +1853,7 @@ impl App {
         let mut v = vec![
             format!("Duomp {}  link version {}", env!("CARGO_PKG_VERSION"), state::VERSION),
             format!("link: {link} {} ping {ping}", s.route),
+            format!("lobby: me {} of {} {:?}, friend {:?}, passed on {} refused {}; {}", s.me, s.players.len(), s.players.iter().map(|p| p.id).collect::<Vec<_>>(), self.partner, s.relayed, s.refused, self.others.line()),
             format!("mod time {:.0} us a frame, frames {} in {} rounds, {} in the physics, {} ran into it", self.tick_us, FRAMES.load(Relaxed), ROUNDS.load(Relaxed), game::BUSY.load(Relaxed), OVERLAPS.load(Relaxed)),
         ];
         if self.share_outfits { v.push(self.outfits.status(now)); }
@@ -1810,7 +1911,8 @@ impl App {
         if self.menu.open {
             game::hold_controls();
             let line = match &self.link {
-                Some(_) if status.connected => format!("{} ({}{})", status.text, status.route, status.ping_ms.map(|p| format!(", {p} ms")).unwrap_or_default()),
+                Some(_) if status.connected => format!("{} ({}{}){}", status.text, status.route, status.ping_ms.map(|p| format!(", {p} ms")).unwrap_or_default(),
+                    if status.players.len() > 2 { format!(", {} of 6 playing", status.players.len()) } else { String::new() }),
                 Some(_) => status.text.clone(),
                 None if self.test => "Test friend is on".into(),
                 None => "Not online".into(),

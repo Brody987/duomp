@@ -45,6 +45,11 @@ pub struct Status {
     pub route: &'static str,
     pub ping_ms: Option<u32>,
     pub failed: bool,
+    pub me: Id,
+    pub players: Vec<Seat>,
+    pub primary: Option<Id>,
+    pub relayed: u64,
+    pub refused: u64,
 }
 
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
@@ -59,22 +64,110 @@ impl Shared {
     }
 }
 
-pub struct Link { pub desk: Arc<Desk>, shared: Shared, out: mpsc::Sender<Vec<u8>>, inbox: std_mpsc::Receiver<Vec<u8>>, stop: Arc<Notify> }
+pub const MOST_PLAYERS: usize = 6;
+pub type Id = u8;
+pub const HOST_ID: Id = 0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seat { pub id: Id, pub serial: u16 }
+
+#[derive(Default)]
+pub struct Lobby {
+    seats: [Option<(u16, u64)>; MOST_PLAYERS],
+    serial: u16,
+}
+
+impl Lobby {
+    pub fn take(&mut self, who: u64) -> Option<(Seat, Option<Seat>)> {
+        let old = (1..MOST_PLAYERS).find(|&i| self.seats[i].is_some_and(|s| s.1 == who));
+        let old = old.map(|i| Seat { id: i as Id, serial: self.seats[i].take().expect("found").0 });
+        let Some(id) = (1..MOST_PLAYERS).find(|&i| self.seats[i].is_none()) else { return None };
+        self.serial = self.serial.wrapping_add(1).max(1);
+        self.seats[id] = Some((self.serial, who));
+        Some((Seat { id: id as Id, serial: self.serial }, old))
+    }
+
+    pub fn leave(&mut self, seat: Seat) -> bool {
+        let at = self.seats.get_mut(usize::from(seat.id)).filter(|_| seat.id != HOST_ID);
+        match at {
+            Some(s) if s.is_some_and(|s| s.0 == seat.serial) => { *s = None; true }
+            _ => false,
+        }
+    }
+
+    pub fn holds(&self, seat: Seat) -> bool {
+        self.seats.get(usize::from(seat.id)).is_some_and(|s| s.is_some_and(|s| s.0 == seat.serial))
+    }
+
+    pub fn seats(&self) -> Vec<Seat> {
+        let others = self.seats.iter().enumerate().filter_map(|(i, s)| s.map(|s| Seat { id: i as Id, serial: s.0 }));
+        std::iter::once(Seat::default()).chain(others).collect()
+    }
+
+    pub fn primary(&self) -> Option<Id> {
+        (1..MOST_PLAYERS).find(|&i| self.seats[i].is_some()).map(|i| i as Id)
+    }
+
+    pub fn relay_to(&self, from: Id, packet: &[u8]) -> Vec<Id> {
+        if !crate::state::kind::relayed(packet) { return Vec::new() }
+        self.seats().into_iter().map(|s| s.id).filter(|&id| id != from && id != HOST_ID).collect()
+    }
+}
+
+pub fn stamp(from: Id, packet: &[u8]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(packet.len() + 1);
+    b.push(from);
+    b.extend_from_slice(packet);
+    b
+}
+
+pub fn from_client(seat: Id, datagram: &[u8]) -> Option<&[u8]> {
+    let (&from, rest) = datagram.split_first()?;
+    (from == seat && !rest.is_empty()).then_some(rest)
+}
+
+pub fn from_host(me: Id, datagram: &[u8]) -> Option<(Id, &[u8])> {
+    let (&from, rest) = datagram.split_first()?;
+    let fine = usize::from(from) < MOST_PLAYERS && from != me && !rest.is_empty()
+        && (from == HOST_ID || crate::state::kind::relayed(rest));
+    fine.then_some((from, rest))
+}
+
+pub fn roster(seats: &[Seat], primary: Option<Id>) -> Vec<u8> {
+    let mut b = vec![crate::state::kind::LOBBY, primary.unwrap_or(HOST_ID)];
+    for s in seats {
+        b.push(s.id);
+        b.extend(s.serial.to_le_bytes());
+    }
+    b
+}
+
+pub fn read_roster(p: &[u8]) -> Option<(Vec<Seat>, Option<Id>)> {
+    let (&[tag, primary], rest) = p.split_first_chunk::<2>()?;
+    if tag != crate::state::kind::LOBBY || rest.len() % 3 != 0 || rest.len() / 3 > MOST_PLAYERS || usize::from(primary) >= MOST_PLAYERS {
+        return None;
+    }
+    let seats: Vec<Seat> = rest.chunks(3).map(|c| Seat { id: c[0], serial: u16::from_le_bytes([c[1], c[2]]) }).collect();
+    let fine = seats.iter().all(|s| usize::from(s.id) < MOST_PLAYERS) && seats.iter().enumerate().all(|(i, s)| seats[..i].iter().all(|o| o.id != s.id));
+    fine.then(|| (seats, Some(primary).filter(|&p| p != HOST_ID)))
+}
+
+pub struct Link { pub desk: Arc<Desk>, shared: Shared, out: mpsc::Sender<Vec<u8>>, inbox: std_mpsc::Receiver<(Id, Vec<u8>)>, stop: Arc<Notify> }
 
 impl Link {
     pub fn start(role: Role, log: Log) -> Link { Link::start_with(role, log, None) }
 
     pub fn start_with(role: Role, log: Log, folder: Option<PathBuf>) -> Link {
         let shared = Shared { status: Arc::default(), log };
-        let (out, outbox) = mpsc::channel(32);
-        let (inlet, inbox) = std_mpsc::sync_channel(256);
+        let (out, outbox) = mpsc::channel(64);
+        let (inlet, inbox) = std_mpsc::sync_channel(512);
         let stop = Arc::new(Notify::new());
         let desk = Arc::new(Desk::new(folder));
-        let (hosting, parcels) = (matches!(role, Role::Host { .. }), desk.clone());
+        let parcels = desk.clone();
         let (s, halt) = (shared.clone(), stop.clone());
         std::thread::spawn(move || {
             let run = async {
-                let pipe = Pipe { outbox, inlet, shared: s.clone(), hosting, desk: parcels };
+                let pipe = Pipe { outbox, inlet, shared: s.clone(), desk: parcels, token: game_token() };
                 tokio::select! { r = go(role, pipe) => r, _ = halt.notified() => Ok(()) }
             };
             let done = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
@@ -96,45 +189,83 @@ impl Link {
 
     pub fn status(&self) -> Status { self.shared.status.lock().unwrap().clone() }
     pub fn send(&self, packet: Vec<u8>) { let _ = self.out.try_send(packet); }
-    pub fn receive(&self) -> Option<Vec<u8>> { self.inbox.try_recv().ok() }
+    pub fn receive(&self) -> Option<Vec<u8>> { self.receive_from().map(|p| p.1) }
+    pub fn receive_from(&self) -> Option<(Id, Vec<u8>)> { self.inbox.try_recv().ok() }
 }
 
 impl Drop for Link { fn drop(&mut self) { self.stop.notify_one() } }
 
-struct Pipe { outbox: mpsc::Receiver<Vec<u8>>, inlet: std_mpsc::SyncSender<Vec<u8>>, shared: Shared, hosting: bool, desk: Arc<Desk> }
+struct Pipe { outbox: mpsc::Receiver<Vec<u8>>, inlet: std_mpsc::SyncSender<(Id, Vec<u8>)>, shared: Shared, desk: Arc<Desk>, token: u64 }
+
+fn route(conn: &Connection, shared: &Shared) {
+    let paths = conn.paths();
+    let path = paths.iter().find(|p| p.is_selected());
+    let mut s = shared.status.lock().unwrap();
+    let route = path.as_ref().map_or("", |p| if p.is_ip() { "direct" } else { "through a relay" });
+    if route != s.route { (shared.log)(&format!("link: route {route}")); s.route = route; }
+    s.ping_ms = path.map(|p| p.rtt().as_millis() as u32);
+}
 
 impl Pipe {
-    async fn carry(&mut self, conn: &Connection) {
+    async fn carry(&mut self, conn: &Connection, me: Id) {
+        let _bye = Bye(conn.clone());
         while self.outbox.try_recv().is_ok() {}
-        self.shared.status.lock().unwrap().connected = true;
+        {
+            let mut s = self.shared.status.lock().unwrap();
+            (s.connected, s.me, s.players, s.primary) = (true, me, vec![Seat::default()], None);
+        }
         self.shared.say("Connected");
+        (self.shared.log)(&format!("lobby: in as player {me}"));
         let mut tick = tokio::time::interval(Duration::from_secs(1));
-        let saves = self.desk.clone().serve(conn.clone(), self.hosting, self.shared.log.clone());
+        let saves = self.desk.clone().serve(conn.clone(), false, self.shared.log.clone());
         tokio::pin!(saves);
+        let (mut primary, mut dropped) = (false, 0u32);
         loop {
             tokio::select! {
                 () = &mut saves => {}
-                Some(packet) = self.outbox.recv() => { let _ = conn.send_datagram(packet.into()); }
+                Some(packet) = self.outbox.recv() => {
+                    if primary || crate::state::kind::from_anyone(&packet) {
+                        let _ = conn.send_datagram(stamp(me, &packet).into());
+                    }
+                }
                 got = conn.read_datagram() => match got {
-                    Ok(packet) => { let _ = self.inlet.try_send(packet.to_vec()); }
+                    Ok(d) => match from_host(me, &d) {
+                        Some((HOST_ID, p)) if p.first() == Some(&crate::state::kind::LOBBY) => {
+                            if let Some((players, first)) = read_roster(p) {
+                                primary = first == Some(me);
+                                let mut s = self.shared.status.lock().unwrap();
+                                if s.players != players || s.primary != first {
+                                    (self.shared.log)(&format!("lobby: {} in, first friend {:?}, me {me}", players.len(), first));
+                                }
+                                (s.players, s.primary) = (players, first);
+                            }
+                        }
+                        Some((from, p)) => { let _ = self.inlet.try_send((from, p.to_vec())); }
+                        None => {
+                            dropped += 1;
+                            if dropped.is_power_of_two() { (self.shared.log)(&format!("lobby: refused {dropped} packets with a wrong number")) }
+                        }
+                    },
                     Err(_) => break,
                 },
-                _ = tick.tick() => {
-                    let paths = conn.paths();
-                    let path = paths.iter().find(|p| p.is_selected());
-                    let mut s = self.shared.status.lock().unwrap();
-                    let route = path.as_ref().map_or("", |p| if p.is_ip() { "direct" } else { "through a relay" });
-                    if route != s.route { (self.shared.log)(&format!("link: route {route}")); s.route = route; }
-                    s.ping_ms = path.map(|p| p.rtt().as_millis() as u32);
-                }
+                _ = tick.tick() => route(conn, &self.shared),
             }
         }
         let why = conn.closed().await;
         (self.shared.log)(&format!("link: ended: {why}"));
         let mut s = self.shared.status.lock().unwrap();
-        (s.connected, s.ping_ms, s.route) = (false, None, "");
+        (s.connected, s.ping_ms, s.route, s.players, s.primary) = (false, None, "", Vec::new(), None);
     }
 }
+
+pub fn game_token() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static TOKEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TOKEN.get_or_init(|| RandomState::new().hash_one(std::time::Instant::now()))
+}
+
+struct Bye(Connection);
+impl Drop for Bye { fn drop(&mut self) { self.0.close(0u32.into(), b"bye") } }
 
 async fn go(role: Role, pipe: Pipe) -> Result<()> {
     pipe.shared.say("Going online...");
@@ -159,56 +290,165 @@ async fn go(role: Role, pipe: Pipe) -> Result<()> {
 const OK: u8 = 1;
 const WRONG_CODE: u8 = 0;
 const WRONG_VERSION: u8 = 2;
+const FULL: u8 = 3;
 
-async fn check_friend(conn: &Connection, secret: &Secret) -> Result<()> {
+async fn let_in(conn: &Connection, secret: &Secret, hub: &Mutex<Hub>) -> Result<Seat> {
     let (mut send, mut recv) = conn.accept_bi().await?;
-    let mut got = [0; 10];
-    recv.read_exact(&mut got).await?;
-    let same = got[2..].iter().zip(secret).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
-    let answer = if !same { WRONG_CODE } else if got[..2] != VERSION.to_le_bytes() { WRONG_VERSION } else { OK };
-    send.write_all(&[answer]).await?;
-    send.finish()?;
-    if answer != OK {
-        let _ = timeout(Duration::from_secs(2), conn.closed()).await;
-        bail!(if answer == WRONG_CODE { "wrong code" } else { "a different Duomp version" })
+    let mut got = [0; 18];
+    recv.read_exact(&mut got[..10]).await?;
+    let same = got[2..10].iter().zip(secret).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
+    let mut answer = if !same { WRONG_CODE } else if got[..2] != VERSION.to_le_bytes() { WRONG_VERSION } else { OK };
+    if answer == OK {
+        recv.read_exact(&mut got[10..]).await?;
     }
-    Ok(())
+    let mut seat = None;
+    if answer == OK {
+        let mut h = hub.lock().unwrap();
+        match h.lobby.take(u64::from_le_bytes(got[10..].try_into().expect("eight"))) {
+            Some((s, old)) => {
+                if let Some(old) = old.and_then(|o| h.players.remove(&o.id)) {
+                    old.1.close(1u32.into(), b"joined again");
+                }
+                seat = Some(s);
+            }
+            None => answer = FULL,
+        }
+    }
+    send.write_all(&[answer, seat.map_or(0, |s| s.id)]).await?;
+    send.finish()?;
+    if let Some(s) = seat { return Ok(s) }
+    let _ = timeout(Duration::from_secs(2), conn.closed()).await;
+    bail!(match answer { WRONG_CODE => "wrong code", FULL => "the lobby is full (6 players)", _ => "a different Duomp version" })
 }
 
-async fn host(ep: Endpoint, secret: Secret, mut pipe: Pipe) -> Result<()> {
-    let (tx, mut rx) = mpsc::channel::<Connection>(4);
-    let shared = pipe.shared.clone();
+#[derive(Default)]
+struct Hub {
+    lobby: Lobby,
+    players: std::collections::BTreeMap<Id, (u16, Connection)>,
+    desk: Option<Seat>,
+    relayed: u64,
+    refused: u64,
+}
+
+impl Hub {
+    fn publish(&self, shared: &Shared) {
+        let mut s = shared.status.lock().unwrap();
+        (s.connected, s.me, s.players, s.primary) = (!self.players.is_empty(), HOST_ID, self.lobby.seats(), self.lobby.primary());
+        (s.relayed, s.refused) = (self.relayed, self.refused);
+    }
+    fn tell_all(&self) {
+        let r = roster(&self.lobby.seats(), self.lobby.primary());
+        for (_, c) in self.players.values() {
+            let _ = c.send_datagram(stamp(HOST_ID, &r).into());
+        }
+    }
+}
+
+async fn host(ep: Endpoint, secret: Secret, pipe: Pipe) -> Result<()> {
+    let hub = Arc::new(Mutex::new(Hub::default()));
+    let Pipe { mut outbox, inlet, shared, desk, .. } = pipe;
+    shared.say("Waiting for your friends");
     let door = ep.clone();
+    let (h, s) = (hub.clone(), shared.clone());
     let accepting = async move {
         while let Some(incoming) = door.accept().await {
-            let (tx, log) = (tx.clone(), shared.log.clone());
+            let (hub, shared, inlet, desk) = (h.clone(), s.clone(), inlet.clone(), desk.clone());
             tokio::spawn(async move {
+                let log = shared.log.clone();
                 let joined = timeout(Duration::from_secs(15), async {
                     let conn = incoming.await?;
-                    check_friend(&conn, &secret).await?;
-                    anyhow::Ok(conn)
+                    let seat = let_in(&conn, &secret, &hub).await?;
+                    anyhow::Ok((conn, seat))
                 }).await;
                 match joined {
-                    Ok(Ok(conn)) => { let _ = tx.send(conn).await; }
-                    Ok(Err(e)) => log(&format!("link: turned someone away: {e:#}")),
-                    Err(_) => log("link: turned someone away: too slow"),
+                    Ok(Ok((conn, seat))) => serve(conn, seat, hub, shared, inlet, desk).await,
+                    Ok(Err(e)) => log(&format!("lobby: turned someone away: {e:#}")),
+                    Err(_) => log("lobby: turned someone away: too slow"),
                 }
             });
         }
     };
-    let serving = async {
-        let mut waiting = None;
+    let sending = async {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
-            if waiting.is_none() { pipe.shared.say("Waiting for your friend"); }
-            let conn = match waiting.take() { Some(c) => c, None => match rx.recv().await { Some(c) => c, None => return } };
             tokio::select! {
-                _ = pipe.carry(&conn) => {}
-                Some(newer) = rx.recv() => { conn.close(1u32.into(), b"joined again"); waiting = Some(newer); }
+                Some(packet) = outbox.recv() => {
+                    let h = hub.lock().unwrap();
+                    let first = h.lobby.primary();
+                    let everyone = crate::state::kind::for_everyone(&packet);
+                    let d = stamp(HOST_ID, &packet);
+                    for (&id, (_, c)) in &h.players {
+                        if everyone || Some(id) == first { let _ = c.send_datagram(d.clone().into()); }
+                    }
+                }
+                _ = tick.tick() => {
+                    let h = hub.lock().unwrap();
+                    h.tell_all();
+                    h.publish(&shared);
+                    if let Some((_, c)) = h.lobby.primary().and_then(|p| h.players.get(&p)) { route(c, &shared) }
+                }
             }
         }
     };
-    tokio::select! { _ = accepting => {}, _ = serving => {} }
+    tokio::select! { _ = accepting => {}, _ = sending => {} }
     Ok(())
+}
+
+async fn serve(conn: Connection, seat: Seat, hub: Arc<Mutex<Hub>>, shared: Shared, inlet: std_mpsc::SyncSender<(Id, Vec<u8>)>, desk: Arc<Desk>) {
+    let log = shared.log.clone();
+    let has_desk = {
+        let mut h = hub.lock().unwrap();
+        h.players.insert(seat.id, (seat.serial, conn.clone()));
+        let free = h.desk.is_none_or(|d| !h.lobby.holds(d));
+        if free { h.desk = Some(seat) }
+        log(&format!("lobby: player {} joined (serial {}), {} in now, first friend {:?}{}", seat.id, seat.serial, h.players.len() + 1,
+            h.lobby.primary(), if free { ", saves and logs go to them" } else { "" }));
+        h.tell_all();
+        h.publish(&shared);
+        free
+    };
+    if has_desk {
+        shared.say("Connected");
+    }
+    let extras = async {
+        if !has_desk { return std::future::pending().await }
+        desk.clone().serve(conn.clone(), true, log.clone()).await;
+    };
+    tokio::pin!(extras);
+    let reading = async {
+        while let Ok(d) = conn.read_datagram().await {
+            let mut h = hub.lock().unwrap();
+            if !h.lobby.holds(seat) { break }
+            let Some(p) = from_client(seat.id, &d) else {
+                h.refused += 1;
+                if h.refused.is_power_of_two() { log(&format!("lobby: refused {} packets with a wrong number (last from player {})", h.refused, seat.id)) }
+                continue;
+            };
+            let first = h.lobby.primary() == Some(seat.id);
+            if first || crate::state::kind::from_anyone(p) {
+                let _ = inlet.try_send((seat.id, p.to_vec()));
+            }
+            let to = h.lobby.relay_to(seat.id, p);
+            if !to.is_empty() {
+                for id in to {
+                    if let Some((_, c)) = h.players.get(&id) { let _ = c.send_datagram(d.clone()); h.relayed += 1; }
+                }
+                if h.relayed % 10_000 < 5 { log(&format!("lobby: {} packets passed on so far", h.relayed)) }
+            }
+        }
+    };
+    tokio::select! { () = reading => {}, () = &mut extras => {} }
+    conn.close(0u32.into(), b"bye");
+    let why = conn.closed().await;
+    let mut h = hub.lock().unwrap();
+    if h.lobby.leave(seat) {
+        h.players.remove(&seat.id);
+    }
+    if h.desk == Some(seat) { h.desk = None }
+    log(&format!("lobby: player {} left ({why}), {} in now, first friend {:?}", seat.id, h.players.len() + 1, h.lobby.primary()));
+    h.tell_all();
+    h.publish(&shared);
+    if h.players.is_empty() { shared.say("Waiting for your friends") }
 }
 
 async fn join(ep: Endpoint, to: EndpointAddr, secret: Secret, mut pipe: Pipe) -> Result<()> {
@@ -219,16 +459,24 @@ async fn join(ep: Endpoint, to: EndpointAddr, secret: Secret, mut pipe: Pipe) ->
             let (mut send, mut recv) = conn.open_bi().await?;
             send.write_all(&VERSION.to_le_bytes()).await?;
             send.write_all(&secret).await?;
+            send.write_all(&pipe.token.to_le_bytes()).await?;
             send.finish()?;
             let mut answer = [0];
             recv.read_exact(&mut answer).await?;
-            anyhow::Ok((conn, answer[0]))
+            let mut id = [0];
+            if answer[0] == OK { recv.read_exact(&mut id).await?; }
+            anyhow::Ok((conn, answer[0], id[0]))
         }).await;
         match linked {
-            Ok(Ok((conn, OK))) => pipe.carry(&conn).await,
-            Ok(Ok((conn, answer))) => {
+            Ok(Ok((conn, OK, me))) if (1..MOST_PLAYERS as u8).contains(&me) => pipe.carry(&conn, me).await,
+            Ok(Ok((conn, answer, _))) => {
                 conn.close(0u32.into(), b"refused");
-                bail!(if answer == WRONG_CODE { "That code is wrong: ask for it again" } else { "You two have different Duomp versions" });
+                (pipe.shared.log)(&format!("lobby: the host said no ({answer})"));
+                bail!(match answer {
+                    WRONG_CODE => "That code is wrong: ask for it again",
+                    FULL => "That game is full: six are playing",
+                    _ => "You have different Duomp versions",
+                });
             }
             Ok(Err(e)) => pipe.shared.say(&format!("Can't reach the host yet ({e:#})")),
             Err(_) => pipe.shared.say("Can't reach the host yet (no answer)"),
@@ -240,6 +488,62 @@ async fn join(ep: Endpoint, to: EndpointAddr, secret: Secret, mut pipe: Pipe) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lobby_hands_out_numbers_up_to_six_and_frees_them() {
+        let who = |n: u8| u64::from(n);
+        let mut l = Lobby::default();
+        assert_eq!((l.seats(), l.primary()), (vec![Seat::default()], None));
+        let seats: Vec<Seat> = (1..=5).map(|n| l.take(who(n)).unwrap().0).collect();
+        assert_eq!(seats.iter().map(|s| s.id).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+        assert!(seats.windows(2).all(|w| w[0].serial != w[1].serial));
+        assert_eq!(l.primary(), Some(1));
+        assert!(l.take(who(6)).is_none());
+        assert_eq!(l.seats().len(), MOST_PLAYERS);
+        assert!(l.leave(seats[2]));
+        assert!(!l.leave(seats[2]), "only once");
+        let (s, old) = l.take(who(6)).unwrap();
+        assert_eq!((s.id, old), (3, None));
+        assert_ne!(s.serial, seats[2].serial);
+        assert!(!l.leave(seats[2]) && l.holds(s));
+        let (again, old) = l.take(who(2)).unwrap();
+        assert_eq!(old, Some(seats[1]));
+        assert_eq!(again.id, 2);
+        assert_ne!(again.serial, seats[1].serial);
+        assert!(!l.holds(seats[1]) && l.holds(again));
+        assert!(l.leave(seats[0]));
+        assert_eq!(l.primary(), Some(2));
+        assert!(!l.leave(Seat::default()) && !l.leave(Seat { id: 9, serial: 1 }));
+    }
+
+    #[test]
+    fn nothing_is_passed_back_to_its_sender_and_wrong_numbers_are_refused() {
+        let mut l = Lobby::default();
+        for n in 1..=4 { l.take(n); }
+        let player = [crate::state::kind::PLAYER, 1, 2, 3];
+        assert_eq!(l.relay_to(2, &player), [1, 3, 4]);
+        assert_eq!(l.relay_to(1, &player), [2, 3, 4]);
+        assert!(l.relay_to(2, &[2, 0, 0]).is_empty());
+        assert_eq!(from_client(2, &stamp(2, &player)), Some(&player[..]));
+        for forged in [stamp(1, &player), stamp(0, &player), stamp(9, &player), vec![2], vec![]] {
+            assert_eq!(from_client(2, &forged), None, "{forged:?}");
+        }
+        assert_eq!(from_host(3, &stamp(0, &[2, 5])), Some((0, &[2u8, 5][..])));
+        assert_eq!(from_host(3, &stamp(1, &player)), Some((1, &player[..])));
+        for wrong in [stamp(3, &player), stamp(6, &player), stamp(200, &player), stamp(1, &[2, 5]), vec![0], vec![]] {
+            assert_eq!(from_host(3, &wrong), None, "{wrong:?}");
+        }
+        let r = roster(&l.seats(), l.primary());
+        assert_eq!(read_roster(&r), Some((l.seats(), Some(1))));
+        assert_eq!(read_roster(&roster(&[Seat::default()], None)), Some((vec![Seat::default()], None)));
+        let mut twice = r.clone();
+        twice.extend([1, 0, 0]);
+        let mut far = r.clone();
+        far[2] = 7;
+        for bad in [r[..r.len() - 1].to_vec(), twice, far, vec![crate::state::kind::LOBBY, 8], vec![]] {
+            assert!(read_roster(&bad).is_none(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn codes_survive_spaces_and_case_and_reject_mistakes() {
@@ -254,20 +558,23 @@ mod tests {
         Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap()
     }
 
-    fn pipe() -> (Pipe, mpsc::Sender<Vec<u8>>, std_mpsc::Receiver<Vec<u8>>, Shared) { pipe_for(false, None) }
+    type Inbox = std_mpsc::Receiver<(Id, Vec<u8>)>;
 
-    fn pipe_for(hosting: bool, folder: Option<PathBuf>) -> (Pipe, mpsc::Sender<Vec<u8>>, std_mpsc::Receiver<Vec<u8>>, Shared) {
+    fn pipe() -> (Pipe, mpsc::Sender<Vec<u8>>, Inbox, Shared) { pipe_for(false, None) }
+
+    fn pipe_for(_hosting: bool, folder: Option<PathBuf>) -> (Pipe, mpsc::Sender<Vec<u8>>, Inbox, Shared) {
         let shared = Shared { status: Arc::default(), log: Arc::new(|_| {}) };
         let (out, outbox) = mpsc::channel(4);
-        let (inlet, inbox) = std_mpsc::sync_channel(64);
-        (Pipe { outbox, inlet, shared: shared.clone(), hosting, desk: Arc::new(Desk::new(folder)) }, out, inbox, shared)
+        let (inlet, inbox) = std_mpsc::sync_channel(512);
+        let token = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 1);
+        (Pipe { outbox, inlet, shared: shared.clone(), desk: Arc::new(Desk::new(folder)), token }, out, inbox, shared)
     }
 
-    async fn until_heard(out: &mpsc::Sender<Vec<u8>>, inbox: &std_mpsc::Receiver<Vec<u8>>, what: &[u8]) {
+    async fn until_heard(out: &mpsc::Sender<Vec<u8>>, inbox: &Inbox, what: &[u8]) {
         for _ in 0..200 {
             let _ = out.try_send(what.to_vec());
             sleep(Duration::from_millis(50)).await;
-            if inbox.try_iter().any(|p| p == what) { return }
+            if inbox.try_iter().any(|p| p.1 == what) { return }
         }
         panic!("{what:?} never arrived");
     }
@@ -298,7 +605,65 @@ mod tests {
                 until_heard(&h_out, &f_in, &outfit).await;
             }
             friend.abort();
+            until(|| (!h_state.status.lock().unwrap().connected).then_some(())).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn six_play_together_and_a_seventh_is_turned_away() {
+        use crate::state::kind;
+        let h = local().await;
+        let to = loopback(&h);
+        let (p, h_out, h_in, h_state) = pipe();
+        tokio::spawn(host(h, [3; 8], p));
+        let mut players = Vec::new();
+        for n in 1..=5u8 {
+            let (p, out, inbox, state) = pipe();
+            let task = tokio::spawn(join(local().await, to.clone(), [3; 8], p));
+            until(|| { let s = state.status.lock().unwrap(); (s.connected && s.me == n).then_some(()) }).await;
+            players.push((out, inbox, state, task));
+        }
+        until(|| (h_state.status.lock().unwrap().players.len() == 6).then_some(())).await;
+        until(|| players.iter().all(|p| p.2.status.lock().unwrap().players.len() == 6).then_some(())).await;
+        assert!(players.iter().all(|p| p.2.status.lock().unwrap().primary == Some(1)));
+        let full = timeout(Duration::from_secs(15), join(local().await, to.clone(), [3; 8], pipe().0)).await.unwrap();
+        assert!(full.unwrap_err().to_string().contains("full"));
+        assert_eq!(h_state.status.lock().unwrap().players.len(), 6);
+
+        let walk = [kind::PLAYER, 33, 33];
+        for _ in 0..40 {
+            let _ = players[2].0.try_send(walk.to_vec());
+            sleep(Duration::from_millis(50)).await;
+        }
+        let heard = |inbox: &Inbox| inbox.try_iter().filter(|p| p.1 == walk).map(|p| p.0).collect::<Vec<_>>();
+        let host_heard = heard(&h_in);
+        assert!(!host_heard.is_empty() && host_heard.iter().all(|&f| f == 3), "{host_heard:?}");
+        for (i, p) in players.iter().enumerate() {
+            let got = heard(&p.1);
+            if i == 2 { assert!(got.is_empty(), "never back to the sender") } else { assert!(!got.is_empty() && got.iter().all(|&f| f == 3), "player {}: {got:?}", i + 1) }
+        }
+        let cars = [2u8, 7, 7];
+        for _ in 0..20 {
+            let _ = players[2].0.try_send(cars.to_vec());
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(h_in.try_iter().all(|p| p.1 != cars));
+        until_heard(&players[0].0, &h_in, &cars).await;
+        until_heard(&h_out, &players[0].1, &cars).await;
+        assert!(players[1].1.try_iter().all(|p| p.1 != cars));
+        until_heard(&h_out, &players[4].1, &walk).await;
+
+        let gone = players.remove(1);
+        gone.3.abort();
+        until(|| (h_state.status.lock().unwrap().players.len() == 5).then_some(())).await;
+        until(|| players.iter().all(|p| p.2.status.lock().unwrap().players.iter().all(|s| s.id != 2)).then_some(())).await;
+        let (p, _, _, state) = pipe();
+        let _again = tokio::spawn(join(local().await, to.clone(), [3; 8], p));
+        until(|| { let s = state.status.lock().unwrap(); (s.connected && s.me == 2).then_some(()) }).await;
+        players.remove(0).3.abort();
+        until(|| (h_state.status.lock().unwrap().primary == Some(2)).then_some(())).await;
+        until(|| (state.status.lock().unwrap().primary == Some(2)).then_some(())).await;
+        assert!(h_state.status.lock().unwrap().refused == 0);
     }
 
     #[track_caller]
@@ -389,7 +754,8 @@ mod tests {
         host_desk.share(Some(packed.clone()), "Sam");
         tokio::spawn(host(h, [3; 8], p));
         let friend = |on: bool| {
-            let (p, _, _, state) = pipe_for(false, Some(f_mod.0.clone()));
+            let (mut p, _, _, state) = pipe_for(false, Some(f_mod.0.clone()));
+            p.token = 77;
             p.desk.set_join_save(on);
             (p, state)
         };

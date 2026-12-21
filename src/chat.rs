@@ -182,18 +182,25 @@ pub struct Chat {
     waiting: VecDeque<String>,
     first: u32,
     sent_at: f64,
-    peer: u64,
-    got: u32,
-    owe: bool,
-    gone: VecDeque<(u64, f64)>,
+    peers: Vec<Peer>,
+    expected: usize,
 }
+
+struct Peer {
+    from: u64,
+    got: u32,
+    acked: u32,
+    owe: bool,
+    heard_at: f64,
+}
+
+const MOST_PEERS: usize = 12;
 
 impl Chat {
     pub fn new(name: &str, paste: fn() -> Option<String>) -> Chat {
         Chat {
             name: clean_name(name), paste, draft: None, accent: None, lines: VecDeque::new(), shown_at: f64::MIN,
-            hold_until: f64::MIN, me: session(), waiting: VecDeque::new(), first: 1, sent_at: f64::MIN, peer: 0, got: 0,
-            owe: false, gone: VecDeque::new(),
+            hold_until: f64::MIN, me: session(), waiting: VecDeque::new(), first: 1, sent_at: f64::MIN, peers: Vec::new(), expected: 1,
         }
     }
 
@@ -202,9 +209,13 @@ impl Chat {
     }
 
     pub fn start_over(&mut self) {
-        (self.me, self.first, self.peer, self.got, self.owe) = (session(), 1, 0, 0, false);
+        (self.me, self.first) = (session(), 1);
         self.waiting.clear();
-        self.gone.clear();
+        self.peers.clear();
+    }
+
+    pub fn expect(&mut self, others: usize) {
+        self.expected = others.max(1);
     }
 
     pub fn typing(&self) -> bool {
@@ -316,33 +327,42 @@ impl Chat {
 
     pub fn hear(&mut self, packet: &[u8], now: f64) -> bool {
         let Some(p) = Packet::decode(packet) else { return false };
-        self.gone.retain(|g| now - g.1 < LATE_MS);
-        if self.gone.iter().any(|g| g.0 == p.from) {
-            return true;
+        let at = match self.peers.iter().position(|q| q.from == p.from) {
+            Some(i) => i,
+            None => {
+                if self.peers.len() >= MOST_PEERS {
+                    let oldest = (0..self.peers.len()).min_by(|&a, &b| self.peers[a].heard_at.total_cmp(&self.peers[b].heard_at)).expect("full");
+                    self.peers.remove(oldest);
+                }
+                self.peers.push(Peer { from: p.from, got: 0, acked: 0, owe: false, heard_at: now });
+                self.peers.len() - 1
+            }
+        };
+        let peer = &mut self.peers[at];
+        peer.heard_at = now;
+        if p.to == self.me {
+            peer.acked = peer.acked.max(p.ack);
         }
-        if p.from != self.peer {
-            if self.peer != 0 {
-                self.gone.push_back((self.peer, now));
-                if self.gone.len() > 8 {
-                    self.gone.pop_front();
+        peer.owe |= !p.lines.is_empty();
+        peer.got = peer.got.max(p.first - 1);
+        let mut new = Vec::new();
+        for (text, number) in p.lines.into_iter().zip(p.first..) {
+            if number == peer.got + 1 {
+                peer.got = number;
+                if !text.trim().is_empty() {
+                    new.push(text);
                 }
             }
-            (self.peer, self.got) = (p.from, 0);
         }
-        if p.to == self.me {
-            while self.first <= p.ack && self.waiting.pop_front().is_some() {
+        for text in new {
+            self.add(Line { name: Some(p.name.clone()), mine: false, text }, now);
+        }
+        let mut heard: Vec<u32> = self.peers.iter().filter(|q| now - q.heard_at < LATE_MS).map(|q| q.acked).collect();
+        heard.sort_unstable_by(|a, b| b.cmp(a));
+        if let Some(&all) = heard.get(self.expected - 1) {
+            while self.first <= all && self.waiting.pop_front().is_some() {
                 self.first += 1;
                 self.sent_at = f64::MIN;
-            }
-        }
-        self.owe |= !p.lines.is_empty();
-        self.got = self.got.max(p.first - 1);
-        for (text, number) in p.lines.into_iter().zip(p.first..) {
-            if number == self.got + 1 {
-                self.got = number;
-                if !text.trim().is_empty() {
-                    self.add(Line { name: Some(p.name.clone()), mine: false, text }, now);
-                }
             }
         }
         true
@@ -350,18 +370,25 @@ impl Chat {
 
     pub fn outgoing(&mut self, now: f64) -> Vec<Vec<u8>> {
         let due = !self.waiting.is_empty() && now - self.sent_at >= RESEND_MS;
-        if !due && !self.owe {
+        if !due && !self.peers.iter().any(|q| q.owe) {
             return Vec::new();
         }
-        (self.sent_at, self.owe) = (now, false);
+        self.sent_at = now;
         let mut size = 64;
         let fits = self.waiting.iter().take_while(|l| {
             size += l.len() + 2;
             size <= MOST_BYTES
         });
-        let lines = fits.cloned().collect();
-        let name = self.name.clone();
-        vec![Packet { from: self.me, to: self.peer, first: self.first, ack: self.got, name, lines }.encode()]
+        let lines: Vec<String> = fits.cloned().collect();
+        let (me, first, name) = (self.me, self.first, self.name.clone());
+        let recent: Vec<&mut Peer> = self.peers.iter_mut().filter(|q| now - q.heard_at < LATE_MS || q.owe).collect();
+        if recent.is_empty() {
+            return vec![Packet { from: me, to: 0, first, ack: 0, name, lines }.encode()];
+        }
+        recent.into_iter().map(|q| {
+            q.owe = false;
+            Packet { from: me, to: q.from, first, ack: q.got, name: name.clone(), lines: lines.clone() }.encode()
+        }).collect()
     }
 
     pub fn hold_controls(&mut self, now: f64) {
@@ -729,6 +756,37 @@ mod tests {
     }
 
     #[test]
+    fn in_a_lobby_everyone_hears_everyone_once_and_lines_wait_for_all() {
+        let mut c: Vec<Chat> = ["H", "A", "B", "C"].map(chat).into_iter().collect();
+        c.iter_mut().for_each(|c| c.expect(3));
+        let mut now = 0.0;
+        let round = |c: &mut Vec<Chat>, now: &mut f64, deaf: Option<usize>| {
+            *now += 400.0;
+            for from in 0..c.len() {
+                for p in c[from].outgoing(*now) {
+                    for to in (0..c.len()).filter(|&t| t != from && Some(t) != deaf) {
+                        assert!(c[to].hear(&p, *now));
+                    }
+                }
+            }
+        };
+        for (i, who) in [(0, "h1"), (1, "a1"), (2, "b1"), (3, "c1")] {
+            write(&mut c[i], who, now);
+        }
+        round(&mut c, &mut now, Some(3));
+        for _ in 0..10 {
+            round(&mut c, &mut now, None);
+        }
+        let mut got: Vec<Vec<&str>> = c.iter().map(|c| { let mut h = heard(c); h.sort(); h }).collect();
+        got.iter_mut().for_each(|h| h.dedup());
+        assert_eq!(got[0], ["a1", "b1", "c1"]);
+        assert_eq!(got[1], ["b1", "c1", "h1"]);
+        assert_eq!(got[3], ["a1", "b1", "h1"]);
+        assert!(c.iter().all(|c| heard(c).len() == 3), "each line once");
+        assert!(c.iter().all(|c| c.waiting.is_empty()), "everyone said they have them");
+    }
+
+    #[test]
     fn lines_for_nobody_are_kept_within_bounds_and_fit_a_packet() {
         let (mut a, mut b, mut now) = (chat(&"A".repeat(20)), chat("B"), 0.0);
         for i in 0..MOST_WAITING + 8 {
@@ -738,7 +796,7 @@ mod tests {
         assert!(a.outgoing(now)[0].len() <= MOST_BYTES);
         settle(&mut a, &mut b, &mut now);
         assert!(a.waiting.is_empty());
-        assert_eq!(b.got as usize, MOST_WAITING + 8);
+        assert_eq!(b.peers[0].got as usize, MOST_WAITING + 8);
         assert!(heard(&b)[SHOWN - 1].starts_with("039"));
     }
 

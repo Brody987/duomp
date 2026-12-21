@@ -49,6 +49,7 @@ pub enum Act {
     AllowBring,
     Test,
     Debug,
+    Look,
 }
 
 #[derive(Clone, Default)]
@@ -92,6 +93,16 @@ pub struct Facts {
     pub friends_save: bool,
     pub share_save: bool,
     pub join_save: bool,
+    pub look: u8,
+}
+
+pub const LOOKS: [(&str, u64); 3] = [("Myself", 0), ("Jason", 0xFBF1_DAE4_1545_B75D), ("Lucia", 0x6B13_B6B4_3F95_9856)];
+
+pub fn shown_model(look: u8, own: u64) -> u64 {
+    match LOOKS.get(usize::from(look)) {
+        Some((_, m)) if *m != 0 => *m,
+        _ => own,
+    }
 }
 
 pub fn items(s: &Facts) -> Vec<(Act, String)> {
@@ -140,6 +151,7 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
         v.push((Act::Emote, format!("Emote: {emote} (Enter for the next)")));
     }
     v.push((Act::PasteName, format!("My name: {} (paste a new one)", s.name)));
+    v.push((Act::Look, format!("My friend sees me as: {}", LOOKS[usize::from(s.look) % LOOKS.len()].0)));
     if let Some((lights, blinkers)) = s.lamps {
         v.push((Act::Lights, format!("Car lights: {lights}")));
         v.push((Act::Blinkers, format!("Indicators: {blinkers}")));
@@ -237,6 +249,13 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_friend_sees_the_look_chosen_and_nothing_odd() {
+        let label = |look| items(&Facts { look, ..Facts::default() }).into_iter().find(|i| i.0 == Act::Look).map(|i| i.1);
+        assert_eq!([0, 1, 2].map(label), ["Myself", "Jason", "Lucia"].map(|n| Some(format!("My friend sees me as: {n}"))));
+        assert_eq!([0, 1, 2, 3, 200].map(|l| shown_model(l, 7)), [7, 0xFBF1_DAE4_1545_B75D, 0x6B13_B6B4_3F95_9856, 7, 7]);
+    }
 
     #[test]
     fn emotes_are_listed_where_they_work() {

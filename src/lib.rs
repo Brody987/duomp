@@ -50,6 +50,8 @@ pub mod police;
 #[cfg(windows)]
 pub mod moves;
 #[cfg(windows)]
+mod others;
+#[cfg(windows)]
 mod pause;
 #[cfg(windows)]
 mod plugin;

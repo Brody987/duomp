@@ -1,4 +1,23 @@
-pub const VERSION: u16 = 10;
+pub const VERSION: u16 = 11;
+
+pub mod kind {
+    pub const PLAYER: u8 = 1;
+    pub const CHAT: u8 = 3;
+    pub const FOUR: u8 = 4;
+    pub const WEATHER: [u8; 2] = [4, 2];
+    pub const MOVES: u8 = 6;
+    pub const LOBBY: u8 = 30;
+
+    pub fn relayed(p: &[u8]) -> bool {
+        matches!(p.first(), Some(&(PLAYER | CHAT | MOVES)))
+    }
+    pub fn for_everyone(p: &[u8]) -> bool {
+        relayed(p) || p.starts_with(&WEATHER)
+    }
+    pub fn from_anyone(p: &[u8]) -> bool {
+        relayed(p)
+    }
+}
 pub const IN_VEHICLE: u8 = 1;
 pub const DEAD: u8 = 2;
 pub const JUMPING: u8 = 4;
