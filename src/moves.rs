@@ -203,7 +203,9 @@ pub struct Reader {
     tall: Option<f32>,
     tasks: Vec<u16>,
     looked_at: f64,
-    pub cover: Vec<u16>,
+    down: Option<f64>,
+    cover: Option<f64>,
+    told: Action,
 }
 
 impl Reader {
@@ -228,7 +230,7 @@ impl Reader {
         let scenario = scenario(me);
         self.tall = tall(me);
         let seen = Seen {
-            ragdoll: is("IS_PED_RAGDOLL", me),
+            ragdoll: lasts(&mut self.down, is("IS_PED_RAGDOLL", me), now, 100.0),
             parachute: chute(me),
             sky: is("IS_PED_IN_PARACHUTE_FREE_FALL", me),
             ladder: is("_IS_PED_CLIMBING_LADDER", me),
@@ -237,14 +239,19 @@ impl Reader {
             swim: is("IS_PED_SWIMMING", me),
             fall: lasts(&mut self.fall, !jumping && is("IS_PED_FALLING", me), now, 250.0),
             aim: aiming() || weapon != 0 && self.shots.lately(now),
-            cover: !self.cover.is_empty() && self.cover.iter().all(|t| task(me, (*t).into())),
+            cover: lasts(&mut self.cover, in_cover(me), now, 120.0),
             hands: is("_IS_PED_INTIMIDATED", me) || is("IS_PED_CUFFED", me),
             scenario: scenario != 0,
             phone: is_now("IS_PED_RUNNING_MOBILE_PHONE_TASK", me),
             melee: is("IS_PED_IN_MELEE_COMBAT", me) || task(me, MELEE_TASK),
             low: lasts(&mut self.low, !jumping && self.tall.is_some_and(|t| t < LOW), now, 120.0),
         };
-        Moves { action: choose(&seen), scenario, ..same }
+        let action = choose(&seen);
+        let low = self.tall.is_some_and(|t| t < LOW);
+        if action != std::mem::replace(&mut self.told, action) && matches!(action, A::Cover | A::Ragdoll) {
+            crate::arms::told(if action == A::Cover { "own cover" } else { "own fall" }, if low { "low" } else { "standing" });
+        }
+        Moves { action, scenario: if action == A::Cover { low.into() } else { scenario }, ..same }
     }
 
     pub fn tall(&self) -> f32 {
@@ -274,8 +281,28 @@ fn is_now(what: &'static str, e: Entity) -> bool {
     exists(what) && yes(call(what, &[e.lo, e.hi, 0]))
 }
 
-pub fn all_tasks(e: Entity) -> Vec<u16> {
-    (0..512).filter(|t| task(e, (*t).into())).collect()
+/// In cover, moving along it or firing from it. The two questions with cover in their name always answer no;
+/// this one has no name in our list and is IS_PED_IN_COVER (larp-coop, native.rs; read in the game's code).
+fn in_cover(e: Entity) -> bool {
+    exists(IN_COVER) && yes(call(IN_COVER, &[e.lo, e.hi, 0, 0]))
+}
+const IN_COVER: &str = "_0x9F0E5AAAC37EC2B4";
+
+fn limp(e: Entity) -> bool {
+    game::limp(e) || is("IS_PED_GETTING_UP", e)
+}
+
+/// Lets the stand-in fall over: the game's own limp fall, as LuzLink asks for it (reconcile.h). For at least
+/// 1.5 s and at most 3 s, then it gets up by itself. `other`: the kind FasterMP asks for (takeoff.rs).
+fn fall_over(e: Entity, other: bool) {
+    const ASK: &str = "_0x54B629567F80CD9A";
+    #[repr(C, align(16))]
+    struct Fall([u64; 32]);
+    let mut fall = Fall([0; 32]);
+    (fall.0[0], fall.0[1]) = (u64::from(if other { 0x1D38_1118 } else { name("relax") }) | 1500 << 32, 3000);
+    order_to("SET_PED_CAN_RAGDOLL", e, &[1]);
+    let taken = exists(ASK) && yes(call(ASK, &[e.lo, e.hi, &raw mut fall.0 as u64]));
+    crate::arms::told("fall", &format!("taken {taken}, other kind {other}"));
 }
 
 fn task(e: Entity, number: u64) -> bool {
@@ -373,20 +400,22 @@ impl Action {
     fn ways(self) -> u8 {
         match self {
             A::Crouch => 3,
-            A::Scenario | A::Parachute => 2,
+            A::Scenario | A::Parachute | A::Ragdoll => 2,
             _ => 1,
         }
     }
     fn tries(self) -> u8 {
         match self {
             A::Crouch => 6,
-            A::Scenario | A::Parachute | A::Dive => 2,
+            A::Ragdoll => 3,
+            A::Scenario | A::Parachute | A::Dive | A::Cover => 2,
             _ => 1,
         }
     }
     fn retry_ms(self) -> f64 {
         match self {
             A::Scenario | A::Phone => 2500.0,
+            A::Cover => 1500.0,
             _ => 700.0,
         }
     }
@@ -400,14 +429,15 @@ impl Action {
     }
     fn leave_ms(self) -> f64 {
         match self {
-            A::Scenario | A::Ragdoll => 2500.0,
+            A::Scenario => 2500.0,
+            A::Ragdoll => 6000.0,
             A::Phone => 1200.0,
             _ => 0.0,
         }
     }
     fn plain(self) -> Action {
         match self {
-            A::Cover | A::Ragdoll | A::Scenario | A::Phone => A::None,
+            A::Scenario | A::Phone => A::None,
             A::Ladder | A::SkyDive | A::Parachute => A::Fall,
             a => a,
         }
@@ -426,6 +456,8 @@ struct Show {
     worked: bool,
     way: [u8; 16],
     leaving: Option<f64>,
+    fell: bool,
+    limp: bool,
 }
 
 impl Show {
@@ -433,16 +465,25 @@ impl Show {
         if want != self.act {
             let old = std::mem::replace(&mut self.act, want);
             self.restart(now);
+            if want != A::Ragdoll && (old == A::Ragdoll || self.fell) {
+                self.leaving = self.leaving.filter(|_| self.fell).or(Some(now + A::Ragdoll.leave_ms()));
+                self.fell = true;
+                return (Order::None, Control::Leave);
+            }
+            self.fell = false;
             self.leaving = (matches!(want, A::None | A::Crouch) && old.leave_ms() > 0.0).then(|| now + old.leave_ms());
             if old != A::None {
                 return (Order::Stop(old), if self.leaving.is_some() { Control::Leave } else { Control::Place });
             }
         }
         if let Some(until) = self.leaving {
-            if now < until && off < 1.5 {
+            if now < until && if self.fell { self.limp } else { off < 1.5 } {
                 return (Order::None, Control::Leave);
             }
             self.leaving = None;
+            if std::mem::take(&mut self.fell) {
+                return (Order::None, Control::Place);
+            }
             return (Order::Settle, Control::Place);
         }
         let act = self.act;
@@ -455,9 +496,9 @@ impl Show {
             return (if first { Order::Stop(act) } else { Order::None }, Control::Free);
         }
         let mut order = Order::None;
-        if ok && self.tries > 0 {
+        if ok && (self.tries > 0 || act == A::Ragdoll) {
             (self.worked, self.tries) = (true, 1);
-            self.again = self.again.max(now + 300.0);
+            self.again = if act == A::Ragdoll { now } else { self.again.max(now + 300.0) };
         } else if now >= self.again && self.tries < act.tries() {
             let way = &mut self.way[act as usize];
             if self.tries > 0 && !self.worked {
@@ -477,9 +518,13 @@ impl Show {
             A::Crouch if failed || self.way[A::Crouch as usize] == 0 => Control::Free,
             A::Crouch => Control::Place,
             A::Climb if self.worked && !ok => Control::Free,
-            A::Scenario | A::Phone if failed => Control::Free,
+            A::Scenario | A::Phone | A::Ragdoll | A::Cover if failed => Control::Free,
             _ => Control::Leave,
         }
+    }
+
+    fn no_cover(&self, now: f64) -> bool {
+        self.act == A::Cover && !self.worked && self.tries >= A::Cover.tries() && now >= self.again
     }
 
     fn restart(&mut self, now: f64) {
@@ -581,6 +626,35 @@ fn aim_again(last: Option<Aimed>, now: f64, from: [f32; 3], pace: f32, at: [f32;
     age > if pace > 0.0 { 1000.0 } else { 3000.0 } || age > 250.0 && (turned > 0.03 || pace != was_pace) || age > 125.0 && turned > 0.5
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct Loading {
+    since: f64,
+    seen: bool,
+    asked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Load {
+    On,
+    Ask,
+    Over,
+}
+
+impl Loading {
+    fn step(&mut self, now: f64, reloading: bool, shots: bool, speed: f32) -> Load {
+        let age = now - self.since;
+        self.seen |= reloading;
+        if shots || age > 4000.0 || self.seen && !reloading || !self.seen && age > 1200.0 {
+            return Load::Over;
+        }
+        if !self.seen && !self.asked && age >= 250.0 && speed < 0.4 {
+            self.asked = true;
+            return Load::Ask;
+        }
+        Load::On
+    }
+}
+
 #[derive(Default)]
 pub struct Player {
     pub real_gun: bool,
@@ -593,22 +667,32 @@ pub struct Player {
     catching: bool,
     leaning: Option<Aimed>,
     shots: Option<u8>,
+    reloads: Option<u8>,
+    loading: Option<Loading>,
     pending: u8,
     fired_at: f64,
+    met_at: f64,
+    limp_at: f64,
+    no_cover: bool,
+    pub hands_off: bool,
 }
 
 impl Player {
     pub fn apply(&mut self, now: f64, dt: f32, e: Entity, friend: &State, m: &Moves) -> Control {
-        self.meet(e);
+        self.meet(now, e);
         self.leaning = None;
         let shots = fresh(&mut self.shots, m.shots);
+        let reload = fresh(&mut self.reloads, m.reloads) > 0;
         let speed = friend.vel[0].hypot(friend.vel[1]);
         let here = game::position(e);
         let off = distance(here, friend.pos);
+        self.no_cover &= m.action == A::Cover;
         let want = match m.action {
             _ if friend.flags & (state::DEAD | state::IN_VEHICLE) != 0 => A::None,
             A::Phone if speed > 0.3 => A::None,
             A::Scenario if m.scenario == 0 => A::None,
+            A::Ragdoll if now - self.met_at < 500.0 => A::None,
+            A::Cover if self.no_cover => if m.scenario == 1 { A::Crouch } else { A::None },
             a if FORCE.load(std::sync::atomic::Ordering::Relaxed) => a,
             a => a.plain(),
         };
@@ -616,7 +700,21 @@ impl Player {
             self.show.restart(now);
         }
         let ok = want == self.show.act && seen(want, e);
+        if limp(e) {
+            self.limp_at = now;
+        }
+        self.show.limp = self.limp_at > 0.0 && now - self.limp_at < 250.0;
+        let was = (self.show.act, self.show.since, self.show.worked);
         let (order, control) = self.show.step(now, want, ok, off);
+        if matches!(was.0, A::Ragdoll | A::Cover) && self.show.act != was.0 {
+            crate::arms::told(if was.0 == A::Cover { "cover shown" } else { "fall shown" }, &format!("{} for {:.1} s, {off:.1} m off", was.2, (now - was.1) / 1000.0));
+        }
+        if self.show.no_cover(now) {
+            crate::arms::told("no cover here", if m.scenario == 1 { "crouches" } else { "stands" });
+            self.no_cover = true;
+        }
+        let lies = self.show.fell || self.show.act == A::Ragdoll && self.show.limp;
+        self.hands_off = control == Control::Leave && (lies || self.show.act == A::Cover && ok && off < 0.6);
         match order {
             Order::None => {}
             Order::Start(a, way) => self.start(e, a, way, friend, m),
@@ -638,8 +736,26 @@ impl Player {
         }
         if matches!(self.show.act, A::None | A::Crouch | A::Cover | A::Aim | A::Melee) && self.show.leaving.is_none() && want == m.action {
             self.hold(now, e, m.weapon);
+            if reload && self.armed(e, m.weapon) {
+                self.loading = Some(Loading { since: now, ..Loading::default() });
+                empty_and_load(e);
+            }
+        }
+        if self.show.act == A::Ragdoll || self.show.fell {
+            (self.loading, self.aimed) = (None, None);
+        }
+        if let Some(l) = &mut self.loading {
+            match l.step(now, is("IS_PED_RELOADING", e), shots > 0, speed) {
+                Load::On => {}
+                Load::Ask => order_to("TASK_RELOAD_WEAPON", e, &[1]),
+                Load::Over => {
+                    crate::arms::told("reload shown", &format!("{} after {:.1} s, asked twice {}", l.seen, (now - l.since) / 1000.0, l.asked));
+                    (self.loading, self.aimed) = (None, None);
+                }
+            }
         }
         match self.show.act {
+            A::Aim if self.loading.is_some() => {}
             A::Aim if self.catching => {}
             A::Aim => self.aim(now, e, here, friend, m),
             A::Crouch if control == Control::Place && speed > 0.4 => {
@@ -652,9 +768,12 @@ impl Player {
     }
 
     pub fn ride(&mut self, now: f64, e: Entity, friend: &State, m: &Moves) {
-        self.meet(e);
+        self.meet(now, e);
+        self.hands_off = false;
         (self.show, self.aimed) = (Show { way: self.show.way, ..Show::default() }, None);
         let shots = fresh(&mut self.shots, m.shots);
+        fresh(&mut self.reloads, m.reloads);
+        self.loading = None;
         let here = game::position(e);
         self.doing = "in a car";
         if m.action == A::Aim && friend.flags & state::DEAD == 0 {
@@ -671,9 +790,13 @@ impl Player {
         self.shoot(now, e, here, friend, m, shots);
     }
 
-    fn meet(&mut self, e: Entity) {
+    pub fn lies(&self) -> bool {
+        self.show.fell || self.show.act == A::Ragdoll
+    }
+
+    fn meet(&mut self, now: f64, e: Entity) {
         if self.entity != Some(e) {
-            *self = Player { real_gun: self.real_gun, entity: Some(e), ..Player::default() };
+            *self = Player { real_gun: self.real_gun, entity: Some(e), met_at: now, ..Player::default() };
         }
     }
 
@@ -682,7 +805,8 @@ impl Player {
             game::finish(e);
         }
         self.show = Show { way: self.show.way, ..Show::default() };
-        (self.pending, self.shots, self.aimed, self.leaning) = (0, None, None, None);
+        self.hands_off = false;
+        (self.pending, self.shots, self.reloads, self.loading, self.aimed, self.leaning) = (0, None, None, None, None, None);
     }
 
     fn start(&mut self, e: Entity, a: Action, way: u8, friend: &State, m: &Moves) {
@@ -719,8 +843,12 @@ impl Player {
                 here();
                 order_to("TASK_CLIMB_LADDER", e, &[float(1.0), 0, 0, 0, 0, xy(p), float(p[2])]);
             }
-            (A::Cover, _) => order_to("TASK_PUT_PED_DIRECTLY_INTO_COVER", e, &[xy(p), float(p[2]), -1i64 as u64, 0, 0, 0, 0, 0, 0, 0, 0]),
-            (A::Ragdoll, _) => order_to("TASK_KNOCKED_OUT", e, &[20_000, 0]),
+            (A::Cover, _) => {
+                here();
+                order_to("TASK_PUT_PED_DIRECTLY_INTO_COVER", e, &[xy(p), float(p[2]), -1i64 as u64, 0, 0, 0, 0, 0, 0, 0, 0]);
+                crate::arms::told("cover", "ordered");
+            }
+            (A::Ragdoll, _) => fall_over(e, way == 1),
             (A::SkyDive, _) => order_to("TASK_SKY_DIVE", e, &[1]),
             (A::Parachute, 0) => order_to("TASK_PARACHUTE", e, &[1, 1]),
             (A::Parachute, _) => order_to("FORCE_PED_TO_OPEN_PARACHUTE", e, &[]),
@@ -740,7 +868,7 @@ impl Player {
 
     fn stop(&mut self, e: Entity, a: Action) {
         match a {
-            A::None | A::Swim | A::Fall => return,
+            A::None | A::Swim | A::Fall | A::Ragdoll => return,
             A::Crouch | A::Dive | A::Melee => pose(e, name("motionstate_idle")),
             _ => {}
         }
@@ -750,7 +878,7 @@ impl Player {
     fn keep_near(&mut self, now: f64, dt: f32, e: Entity, friend: &State, off: f32, ok: bool) {
         let act = self.show.act;
         let climbing = matches!(act, A::Climb | A::Ladder);
-        if act.carried() && !(climbing && ok && off < 1.0) || act == A::Ragdoll && off > 0.7 {
+        if act.carried() && !(climbing && ok && off < 1.0) || act == A::Ragdoll && self.show.limp && off > 0.7 {
             match chase(game::position(e), friend.pos, friend.vel) {
                 Push::Rest => game::push(e, [0.0; 3]),
                 Push::Jump => {}
@@ -760,7 +888,7 @@ impl Player {
             if act != A::Ragdoll && turn.abs() > 0.05 {
                 game::face(e, wrap(game::heading(e) + turn * (dt * 10.0).clamp(0.0, 1.0)));
             }
-        } else if off > 3.0 && game::steady(e) {
+        } else if off > if act == A::Cover { 0.8 } else { 3.0 } && !self.show.fell && game::steady(e) {
             if now - self.show.since > 1000.0 && self.show.leaving.is_none() {
                 self.show.restart(now);
             }
@@ -884,6 +1012,7 @@ fn seen(a: Action, e: Entity) -> bool {
         A::Dive => is("IS_PED_SWIMMING_UNDER_WATER", e),
         A::Parachute => chute(e),
         A::Ragdoll => is("IS_PED_RAGDOLL", e),
+        A::Cover => in_cover(e),
         A::Scenario | A::Phone => is_now("IS_PED_ACTIVE_IN_SCENARIO", e),
         _ => true,
     }
@@ -911,6 +1040,20 @@ fn muzzle(e: Entity) -> Option<[f32; 3]> {
     bone(gun(e)?, "gun_muzzle").filter(|p| distance(*p, game::position(e)) < 2.5)
 }
 
+/// Makes the stand-in reload the gun in its hand. The game only reloads one with room in it and rounds to put
+/// there: it is emptied first, and patch.rs says it has rounds. The steps are larp-coop's (win/game.rs).
+fn empty_and_load(e: Entity) {
+    #[repr(C, align(16))]
+    struct Id([u64; 8]);
+    let mut id = Id([0; 8]);
+    let at = &raw mut id.0 as u64;
+    let known = exists("GET_PED_WEAPON_GUID_AT_ATTACH_POINT") && yes(call("GET_PED_WEAPON_GUID_AT_ATTACH_POINT", &[e.lo, e.hi, at, 0, 0]));
+    order_to("SET_PED_INFINITE_AMMO_CLIP", e, &[0]);
+    let emptied = known && exists("SET_AMMO_IN_CLIP") && yes(call("SET_AMMO_IN_CLIP", &[e.lo, e.hi, at, 0]));
+    let made = exists("MAKE_PED_RELOAD") && yes(call("MAKE_PED_RELOAD", &[e.lo, e.hi]));
+    crate::arms::told("reload", &format!("known {known} emptied {emptied} made {made}"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,9 +1065,32 @@ mod tests {
         for a in ALL {
             let p = a.plain();
             assert_eq!(p, p.plain());
-            assert!(!matches!(p, A::Ladder | A::Cover | A::Ragdoll | A::SkyDive | A::Parachute | A::Scenario | A::Phone), "{a:?}");
+            assert!(!matches!(p, A::Ladder | A::SkyDive | A::Parachute | A::Scenario | A::Phone), "{a:?}");
             assert!(!a.carried() || p.carried(), "{a:?}");
         }
+    }
+
+    #[test]
+    fn a_reload_is_asked_for_twice_at_most_and_always_ends() {
+        let run = |reloading: &dyn Fn(f64) -> bool, shot: f64, speed: f32| {
+            let mut l = Loading { since: 1000.0, ..Loading::default() };
+            let mut asked = 0;
+            for i in 0..1000 {
+                let age = f64::from(i) * 16.0;
+                match l.step(1000.0 + age, reloading(age), age >= shot, speed) {
+                    Load::On => {}
+                    Load::Ask => asked += 1,
+                    Load::Over => return (asked, (age / 100.0).round() as u32),
+                }
+            }
+            panic!("never over")
+        };
+        assert_eq!(run(&|t| (50.0..2000.0).contains(&t), f64::MAX, 0.0), (0, 20));
+        assert_eq!(run(&|t| (300.0..2000.0).contains(&t), f64::MAX, 0.0), (1, 20));
+        assert_eq!(run(&|_| false, f64::MAX, 3.0), (0, 12));
+        assert_eq!(run(&|_| false, f64::MAX, 0.0), (1, 12));
+        assert_eq!(run(&|_| true, f64::MAX, 0.0), (0, 40));
+        assert_eq!(run(&|_| true, 500.0, 0.0), (0, 5));
     }
 
     #[test]
@@ -1058,9 +1224,47 @@ mod tests {
         run(&mut s, 80_000.0, 1000.0, A::Scenario, |_| true);
         s.step(82_000.0, A::None, true, 0.0);
         assert_eq!(s.step(82_100.0, A::None, true, 2.0).0, Order::Settle);
-        run(&mut s, 90_000.0, 1000.0, A::Ragdoll, |_| true);
-        assert_eq!(s.step(91_000.0, A::Aim, false, 0.0), (Order::Stop(A::Ragdoll), Control::Place));
+        run(&mut s, 90_000.0, 1000.0, A::Scenario, |_| true);
+        assert_eq!(s.step(91_000.0, A::Aim, false, 0.0), (Order::Stop(A::Scenario), Control::Place));
         assert_eq!(s.step(91_010.0, A::Aim, true, 0.0), (Order::Start(A::Aim, 0), Control::Place));
+    }
+
+    #[test]
+    fn who_falls_gets_up_before_anything_else() {
+        let mut s = Show { limp: true, ..Show::default() };
+        let (o, c) = run(&mut s, 0.0, 5000.0, A::Ragdoll, |t| (100.0..3000.0).contains(&t) || t > 3100.0);
+        assert_eq!((o.len(), o[0], c), (2, (0.0, Order::Start(A::Ragdoll, 0)), Control::Leave));
+        assert_eq!(o[1], (3000.0, Order::Start(A::Ragdoll, 0)));
+        let quiet = (vec![], Control::Leave);
+        assert_eq!(run(&mut s, 5000.0, 500.0, A::Aim, |_| true), quiet);
+        assert_eq!(run(&mut s, 5500.0, 500.0, A::None, |_| true), quiet);
+        assert_eq!(s.step(6000.0, A::Aim, true, 9.0), (Order::None, Control::Leave));
+        s.limp = false;
+        assert_eq!(s.step(6010.0, A::Aim, true, 0.0), (Order::None, Control::Place));
+        assert_eq!(s.step(6020.0, A::Aim, true, 0.0).0, Order::Start(A::Aim, 0));
+        let mut s = Show { limp: true, ..Show::default() };
+        run(&mut s, 0.0, 1000.0, A::Ragdoll, |_| true);
+        assert_eq!(run(&mut s, 1000.0, 3000.0, A::None, |_| true).1, Control::Leave);
+        assert_eq!(run(&mut s, 4000.0, 4000.0, A::Crouch, |_| true).0, [(3010.0, Order::Start(A::Crouch, 0))]);
+        let mut s = Show { limp: true, ..Show::default() };
+        assert_eq!(run(&mut s, 0.0, 1000.0, A::Ragdoll, |_| true).0, []);
+        let mut s = Show::default();
+        let (o, c) = run(&mut s, 0.0, 10_000.0, A::Ragdoll, |_| false);
+        assert_eq!((o.iter().map(|o| o.1).collect::<Vec<_>>(), c), ([0, 1, 0].map(|w| Order::Start(A::Ragdoll, w)).to_vec(), Control::Free));
+        assert_eq!(run(&mut s, 10_000.0, 100.0, A::None, |_| true).1, Control::Free);
+    }
+
+    #[test]
+    fn cover_that_isnt_there_is_tried_twice_and_known() {
+        let mut s = Show::default();
+        let (o, c) = run(&mut s, 0.0, 2900.0, A::Cover, |_| false);
+        assert_eq!((o.len(), c, s.no_cover(2900.0)), (2, Control::Leave, false));
+        assert_eq!(run(&mut s, 2900.0, 1000.0, A::Cover, |_| false), (vec![], Control::Free));
+        assert!(s.no_cover(3900.0));
+        let mut s = Show::default();
+        let (o, c) = run(&mut s, 0.0, 60_000.0, A::Cover, |t| t > 600.0);
+        assert_eq!((o.len(), c, s.no_cover(60_000.0)), (1, Control::Leave, false));
+        assert_eq!(s.step(60_010.0, A::Aim, true, 0.0).0, Order::Stop(A::Cover));
     }
 
     #[test]

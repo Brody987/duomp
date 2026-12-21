@@ -8,6 +8,11 @@ use crate::game::{self, Entity};
 static SKIP: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static SKIPS: AtomicBool = AtomicBool::new(false);
 
+fn gun_at(e: Entity, place: u64) -> Option<Entity> {
+    let r = game::call("GET_CURRENT_PED_WEAPON_ENTITY_INDEX", &[e.lo, e.hi, place]);
+    Entity { lo: r[0], hi: r[1] }.some().filter(|g| *g != e && game::alive(*g))
+}
+
 pub fn skipped(name: &str) -> bool {
     SKIPS.load(Relaxed) && SKIP.lock().unwrap().iter().any(|s| s == name)
 }
@@ -294,6 +299,46 @@ pub fn obey(order: &str, me: Entity) {
                 game::note(&format!("look: {:.1} m away", crate::motion::distance(p, here)));
             }
         }
+        ("code", _) => {
+            let Some(base) = crate::world::base() else { return };
+            let friend = FRIEND.lock().unwrap_or_else(|e| e.into_inner()).filter(|e| game::alive(*e));
+            type Any = unsafe extern "C" fn(u64, u64, u64, u64) -> u64;
+            // SAFETY: test builds only, for this one build of the game, on its own thread.
+            let run = |rva: usize, a: [u64; 4]| unsafe { std::mem::transmute::<usize, Any>(base + rva)(a[0], a[1], a[2], a[3]) };
+            let hex = |w: &str| u64::from_str_radix(w.trim_start_matches("0x"), 16).unwrap_or(0);
+            let (mut a, mut n, mut off) = ([0u64; 4], 0, None);
+            for w in &words[2..] {
+                let v = match w.as_ref() {
+                    w if w.starts_with('+') => { off = Some(hex(&w[1..]) as usize); continue }
+                    "pme" | "pfriend" | "nme" | "nfriend" => {
+                        let Some(e) = (if w.ends_with("me") { Some(me) } else { friend }) else { return game::note("code: no friend") };
+                        let id = [e.lo, e.hi];
+                        let ped = run(0x526_E340, [&raw const id as u64, 0, 0, 0]);
+                        if w.starts_with('p') { ped } else {
+                            crate::world::bytes(ped as usize + 0x9C, 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]).into())
+                        }
+                    }
+                    w => hex(w),
+                };
+                if n < 4 { (a[n], n) = (v, n + 1) }
+            }
+            let r = run(hex(&words[1]) as usize, a);
+            let more = off.and_then(|o| crate::world::bytes((r as usize).checked_add(o)?, 64)).map(|b| b.chunks(4).map(|c| format!("{:08X}", u32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect::<Vec<_>>().join(" "));
+            game::note(&format!("code {}: {r:X} {}", words[1..].join(" "), more.unwrap_or_default()));
+        }
+        ("heat", _) => crate::heat::ASKED.store(true, Relaxed),
+        ("guns", _) => {
+            let friend = FRIEND.lock().unwrap_or_else(|e| e.into_inner()).filter(|e| game::alive(*e));
+            for (who, e) in [("me", Some(me)), ("friend", friend)] {
+                let Some(e) = e else { continue };
+                let all: Vec<String> = (0..18u64).filter_map(|p| {
+                    let g = gun_at(e, p)?;
+                    let bone = |a: Entity| game::position(a).map(|v| (v * 100.0).round() / 100.0);
+                    Some(format!("{p}: visible {} model {:X} at {:?}", game::yes(game::call("IS_ENTITY_VISIBLE", &[g.lo, g.hi])), game::model(g), bone(g)))
+                }).collect();
+                game::note(&format!("guns of {who} at {:?}: {}", game::position(e), all.join(" | ")));
+            }
+        }
         ("native", _) => {
             static BUF: Mutex<[u64; 8]> = Mutex::new([0; 8]);
             let friend = FRIEND.lock().unwrap_or_else(|e| e.into_inner()).filter(|e| game::alive(*e));
@@ -308,6 +353,12 @@ pub fn obey(order: &str, me: Entity) {
                         let e = if w.starts_with('g') { friend.and_then(crate::moves::gun) } else { friend };
                         let Some(e) = e else { return game::note(&format!("native {name}: no {w}")) };
                         args.extend([e.lo, e.hi]);
+                    }
+                    w if w.starts_with("mine") || w.starts_with("their") => {
+                        let who = if w.starts_with('m') { Some(me) } else { friend };
+                        let place = w.trim_start_matches(char::is_alphabetic).parse().unwrap_or(0);
+                        let Some(g) = who.and_then(|e| gun_at(e, place)) else { return game::note(&format!("native {name}: no {w}")) };
+                        args.extend([g.lo, g.hi]);
                     }
                     "buf" => args.push(buf.as_mut_ptr() as u64),
                     w if w.starts_with("0x") => args.push(u64::from_str_radix(&w[2..], 16).unwrap_or(0)),

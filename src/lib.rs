@@ -17,7 +17,6 @@ mod mark;
 #[cfg(windows)]
 mod race;
 #[cfg(windows)]
-mod cover;
 #[cfg(windows)]
 mod cars;
 #[cfg(windows)]
@@ -37,6 +36,8 @@ mod exact;
 mod starts;
 #[cfg(windows)]
 mod game;
+#[cfg(windows)]
+mod heat;
 #[cfg(windows)]
 mod paint;
 #[cfg(windows)]

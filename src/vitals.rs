@@ -214,6 +214,7 @@ struct Stand {
     max: u16,
     changed: Option<u64>,
     braced: bool,
+    loose: bool,
     down: bool,
     raising: bool,
     tried_at: f64,
@@ -233,7 +234,7 @@ impl Stand {
                 call("SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP", &[e.lo, e.hi, 1, group]);
             }
         }
-        if !self.braced && !game::limp(e) {
+        if !self.braced && !self.loose && !game::limp(e) {
             switch(e, "SET_PED_CAN_RAGDOLL", false);
             self.braced = true;
         }
@@ -402,6 +403,13 @@ impl Vitals {
         }
         forget_damage(e);
         self.started += 1;
+    }
+
+    pub fn loosen(&mut self, on: bool) {
+        self.stand.loose = on;
+        if on && let Some(e) = self.stand.entity.filter(|e| game::alive(*e)) {
+            self.stand.unbrace(e);
+        }
     }
 
     pub fn is_down(&self) -> bool {

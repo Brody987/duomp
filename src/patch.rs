@@ -17,15 +17,20 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcess
 const PAGE: usize = 0x1000;
 const ONE: u8 = 0x7C;
 const KEEP: usize = 0x800;
+const FRIEND: usize = 0x810;
+const GUN: usize = 0x818;
 static DATA: AtomicUsize = AtomicUsize::new(0);
 static GUARDS: AtomicU32 = AtomicU32::new(0);
 
-const NAMES: [&str; 25] = [
+const NAMES: [&str; 27] = [
     "no object to ask", "part update", "part place", "list walk", "menu opens", "menu eases", "scripts", "focus", "camera",
     "aim without a gun", "entering", "health", "part link", "part kind", "part near", "held object", "vehicle piece", "missing list",
     "model part", "linked object", "component pool", "seating", "crash camera", "wheel rim", "gone owner",
+    "guns shown", "friend's rounds",
 ];
 const SCRIPTS: usize = 6;
+const SHOW_GUNS: usize = 25;
+const HAS_ROUNDS: usize = 26;
 
 const SPEEDS: usize = 0x6DD_88F0;
 const SPEED_NOW: usize = 0x6DF_5B80;
@@ -392,6 +397,35 @@ fn crash_camera(data: usize, n: usize, shows: usize, before: usize, next: usize)
     c.0
 }
 
+const SHOWN: [u8; 14] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x31, 0xC0, 0x83, 0xFA, 0xFF];
+fn shown(data: usize, n: usize, back: usize) -> Vec<u8> {
+    let mut c = Code(Vec::new());
+    c.put(&[0x48, 0xB8]).put(&(data + FRIEND).to_le_bytes()).put(&[0x48, 0x3B, 0x08]); // mov rax, friend; cmp rcx, [rax]
+    let other = c.hop(0x75);
+    c.put(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    let none = c.hop(0x74);
+    c.put(&[0x44, 0x8D, 0x4A, 0xFE, 0x41, 0x83, 0xF9, 12]); // lea r9d, [rdx-2]; cmp r9d, 12
+    let hand = c.hop(0x73);
+    c.count(data, n).put(&[0xB8, 1, 0, 0, 0, 0xC3]); // mov eax, 1; ret
+    [other, none, hand].into_iter().for_each(|h| c.land(h));
+    c.put(&SHOWN).put(&jump(back));
+    c.0
+}
+
+const ROUNDS: [u8; 15] = [0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x28, 0x48, 0x89, 0xD6];
+fn rounds(data: usize, n: usize, back: usize) -> Vec<u8> {
+    let mut c = Code(Vec::new());
+    c.put(&[0x48, 0xB8]).put(&(data + GUN).to_le_bytes()).put(&[0x48, 0x3B, 0x08]); // mov rax, gun; cmp rcx, [rax]
+    let other = c.hop(0x75);
+    c.put(&[0x48, 0x85, 0xC9]); // test rcx, rcx
+    let none = c.hop(0x74);
+    c.count(data, n).put(&[0xB8, 1, 0, 0, 0, 0xC3]); // mov eax, 1; ret
+    c.land(other);
+    c.land(none);
+    c.put(&ROUNDS).put(&jump(back));
+    c.0
+}
+
 const AIM: [u8; 15] = [0x8B, 0x80, 0xFC, 0, 0, 0, 0x40, 0x8A, 0x6E, 0x70, 0xC1, 0xE8, 0x0E, 0x24, 0x10];
 const ENTERING: [u8; 17] = [0x48, 0x8B, 0x88, 0x50, 0x06, 0, 0, 0xBA, 0x9D, 0, 0, 0, 0xE8, 0xB9, 0x83, 0xDF, 0x02];
 const HEALTH: [u8; 17] = [0x48, 0x8B, 0x40, 0x20, 0x48, 0x8B, 0x48, 0x68, 0x48, 0x85, 0xC9, 0x74, 0x14, 0xC5, 0xF8, 0x28, 0xCE];
@@ -452,6 +486,8 @@ fn sites(b: usize, data: usize) -> [Site; NAMES.len()] {
             .out(b + 0x506_9817, &[0x49, 0x83, 0xC5, 8, 0x4D, 0x39, 0xEE]),
         site(0xAF_EFD1, &RIM, &|back| rim(data, 23, back, b + 0xAF_F02C)).out(b + 0xAF_F02C, &[0x48, 0x83, 0xC4, 0x38, 0x5B, 0x5D, 0x5F, 0x5E]),
         site(0x443_32A8, &OWNER, &|back| owner(data, 24, b + 0x117_74D0, back, b + 0x443_3367)).out(b + 0x443_3367, &[0x31, 0xED, 0x41, 0x80, 0xBE, 0x56, 1, 0, 0, 1]),
+        site(0x255_FD10, &SHOWN, &|back| shown(data, SHOW_GUNS, back)),
+        site(0x50A_AFB0, &ROUNDS, &|back| rounds(data, HAS_ROUNDS, back)),
     ]
 }
 
@@ -640,6 +676,18 @@ pub fn full_speed(on: bool) {
     crate::game::normal_speed();
 }
 
+pub fn friend(body: Option<usize>, gun: Option<usize>) -> bool {
+    let data = DATA.load(Relaxed);
+    if data == 0 {
+        return false;
+    }
+    for (at, is) in [(FRIEND, body), (GUN, gun)] {
+        // SAFETY: our own page, on borders of eight; the code only compares with these.
+        unsafe { ((data + at) as *mut usize).write_volatile(is.unwrap_or(0)) };
+    }
+    GUARDS.load(Relaxed) & (1 << SHOW_GUNS | 1 << HAS_ROUNDS) == 1 << SHOW_GUNS | 1 << HAS_ROUNDS
+}
+
 pub fn line() -> String {
     let data = DATA.load(Relaxed);
     if data == 0 {
@@ -684,6 +732,30 @@ mod tests {
         assert_eq!((get(std::hint::black_box(&o).as_ptr()), counted(data, 0)), (2.5, 0));
         o[13] = 0;
         assert_eq!((get(std::hint::black_box(&o).as_ptr()), get(std::ptr::null()), counted(data, 0)), (0.0, 0.0, 2));
+    }
+
+    #[test]
+    fn only_the_friends_guns_are_shown_and_only_theirs_never_runs_out() {
+        let own = made(|_| vec![0xB8, 7, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5F, 0x5E, 0x41, 0x5E, 0xC3]).0;
+        let (at, data) = made(|d| shown(d, SHOW_GUNS, own));
+        // SAFETY: as above.
+        let ask: extern "win64" fn(usize, u32, usize) -> u32 = unsafe { std::mem::transmute(at) };
+        // SAFETY: a page `made` handed over.
+        let set = |data: usize, what: usize, to: usize| unsafe { ((data + what) as *mut usize).write_volatile(to) };
+        assert_eq!((ask(0x5000, 9, 1), ask(0, 9, 1)), (7, 7));
+        set(data, FRIEND, 0x5000);
+        assert_eq!([2, 3, 9, 13].map(|p| ask(0x5000, p, 1)), [1; 4]);
+        assert_eq!([0, 1, 14, 17, u32::MAX].map(|p| ask(0x5000, p, 1)), [7; 5]);
+        assert_eq!((ask(0x5010, 9, 1), counted(data, SHOW_GUNS)), (7, 4));
+
+        let own = made(|_| vec![0xB8, 7, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0x5B, 0x5D, 0x5F, 0x5E, 0xC3]).0;
+        let (at, data) = made(|d| rounds(d, HAS_ROUNDS, own));
+        // SAFETY: as above.
+        let ask: extern "win64" fn(*const u64, usize) -> u32 = unsafe { std::mem::transmute(at) };
+        let gun = thing(&[]);
+        assert_eq!(ask(gun.as_ptr(), 0), 7);
+        set(data, GUN, gun.as_ptr() as usize);
+        assert_eq!((ask(gun.as_ptr(), 0), ask(thing(&[]).as_ptr(), 0), counted(data, HAS_ROUNDS)), (1, 7, 1));
     }
 
     #[test]
@@ -955,6 +1027,7 @@ mod tests {
         let s = sites(0x1_4000_0000, 0x5000);
         assert!(s.iter().all(|s| s.expect.len() >= 14));
         assert!(NAMES.len() * 4 <= usize::from(ONE) && NAMES[SCRIPTS] == "scripts");
+        assert_eq!((NAMES[SHOW_GUNS], NAMES[HAS_ROUNDS], s[SHOW_GUNS].at, s[HAS_ROUNDS].at), ("guns shown", "friend's rounds", 0x1_4255_FD10, 0x1_450A_AFB0));
         assert!(s.iter().map(|s| s.code.len().next_multiple_of(16)).sum::<usize>() < PAGE);
     }
 }

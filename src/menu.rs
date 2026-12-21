@@ -42,7 +42,6 @@ pub enum Act {
     NewestSave,
     JoinSave,
     CarCheck,
-    CoverCheck,
     Blip,
     ShareWeather,
     Pvp,
@@ -165,7 +164,6 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
             v.push((Act::Blip, format!("Map blip test, may freeze the game: {}", on(s.blip))));
         }
         v.push((Act::CarCheck, "Car check: save your game first".into()));
-        v.push((Act::CoverCheck, "Cover check: stand beside a wall first".into()));
     }
     if let Some(offer) = &s.save_offer {
         v.push((Act::TakeSave, format!("Take friend's save: {offer}")));
@@ -248,8 +246,8 @@ mod tests {
     }
 
     #[test]
-    fn the_cover_check_is_only_for_debugging_alone() {
-        let has = |debug, online| acts(&Facts { debug, online, ..Facts::default() }).contains(&Act::CoverCheck);
+    fn the_car_check_is_only_for_debugging_alone() {
+        let has = |debug, online| acts(&Facts { debug, online, ..Facts::default() }).contains(&Act::CarCheck);
         assert_eq!([has(true, false), has(true, true), has(false, false)], [cfg!(feature = "dev"), false, false]);
     }
 

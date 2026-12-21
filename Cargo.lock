@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "duomp"
-version = "0.2.55"
+version = "0.2.57"
 dependencies = [
  "anyhow",
  "blake3",

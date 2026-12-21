@@ -248,6 +248,8 @@ pub struct Arms {
     wear: Wear,
     body: Option<Entity>,
     worn: (u32, Vec<u32>),
+    draw_at: Option<f64>,
+    on_foot: bool,
     fit: Fit,
     shown_at: f64,
     given: f64,
@@ -316,6 +318,16 @@ impl Arms {
     pub fn run(&mut self, now: f64, e: Option<Entity>, extras: bool) {
         give_waiting();
         self.show_throws(now, extras);
+        let on_foot = e.filter(|e| !game::in_vehicle(*e));
+        let gun = on_foot.and_then(moves::gun).and_then(crate::world::gun_of);
+        let on = crate::patch::friend(on_foot.and_then(crate::world::place_of), gun);
+        if on_foot.is_some() != std::mem::replace(&mut self.on_foot, on_foot.is_some()) {
+            self.draw_at = Some(now + 500.0);
+        }
+        if let Some(e) = on_foot.filter(|_| on && self.draw_at.is_some_and(|at| now >= at)) {
+            self.draw_at = None;
+            draw(e);
+        }
         let Some(e) = e.filter(|_| now - self.shown_at >= 300.0) else { return };
         self.shown_at = now;
         self.dress(now, e);
@@ -349,6 +361,7 @@ impl Arms {
         if self.worn != (hand, have.clone()) {
             told("weapons on the body", &format!("hand {hand:08X}, all {have:08X?}, meant {right:08X}"));
             self.worn = (hand, have.clone());
+            self.draw_at = Some(now + 500.0);
         }
         if now < self.given && hand != right && (right == 0 || has(e, right)) {
             let w = if right == 0 { moves::UNARMED } else { right };
@@ -428,6 +441,7 @@ impl Arms {
     pub fn stop(&mut self) {
         let mut thrown = std::mem::take(&mut self.thrown);
         thrown.iter_mut().for_each(|t| t.over = true);
+        crate::patch::friend(None, None);
         *self = Arms { thrown, ..Arms::default() };
     }
 
@@ -566,6 +580,27 @@ fn carried(e: Entity) -> Vec<u32> {
     all.dedup();
     all.truncate(MOST);
     all
+}
+
+fn draw(e: Entity) {
+    const SWITCH: &str = "_SET_PED_WEAPON_ATTACH_POINT_VISIBILITY";
+    if !exists(SWITCH) || !exists("GET_CURRENT_PED_WEAPON_ENTITY_INDEX") {
+        return;
+    }
+    let mut how = Vec::new();
+    for place in 2..14 {
+        let r = call("GET_CURRENT_PED_WEAPON_ENTITY_INDEX", &[e.lo, e.hi, place]);
+        let Some(g) = (Entity { lo: r[0], hi: r[1] }).some().filter(|g| *g != e && game::alive(*g)) else { continue };
+        let seen = || exists("IS_ENTITY_VISIBLE") && yes(call("IS_ENTITY_VISIBLE", &[g.lo, g.hi]));
+        let before = seen();
+        for on in [0, 1] {
+            call(SWITCH, &[e.lo, e.hi, place, on]);
+        }
+        how.push(format!("place {place} drawn {before} then {}", seen()));
+    }
+    if !how.is_empty() {
+        told("guns on the body", &how.join(", "));
+    }
 }
 
 fn has(e: Entity, w: u32) -> bool {

@@ -315,7 +315,7 @@ impl Body {
             }
         };
         if control != Control::Free {
-            place(self, f.pos, f.vel);
+            if self.moves.hands_off { crate::exact::unwant() } else { place(self, f.pos, f.vel) }
             (self.walking, self.settled, self.doing, self.go) = (false, false, self.moves.doing, None);
             return;
         }

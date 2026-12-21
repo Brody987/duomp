@@ -17,7 +17,6 @@ use crate::emotes::{self, Emotes};
 use crate::police::{self, Police, Stars};
 use crate::game::{self, Align, Api, DRIVER, Entity};
 use crate::chat::{self, Chat, Press};
-use crate::cover::{self, Check, Say};
 use crate::damage::{self, Damage};
 use crate::paint::{self, Paint};
 use crate::map::Map;
@@ -70,7 +69,6 @@ struct Settings {
     debug: bool,
     share_save: bool,
     join_save: bool,
-    cover: Vec<u16>,
 }
 
 impl Settings {
@@ -101,12 +99,11 @@ impl Settings {
             debug: cfg!(feature = "dev") && on("debug", false),
             share_save: saves::known_here(),
             join_save: saves::known_here(),
-            cover: cover::parse(get("cover_tasks").unwrap_or_default()),
         }
     }
 
     fn save(&self, dir: &Path) {
-        let mut text = format!("name={}\ncover_tasks={}\n", self.name, cover::write(&self.cover));
+        let mut text = format!("name={}\n", self.name);
         for (k, v) in [("names", self.names), ("share_time", self.share_time), ("share_traffic", self.share_traffic),
             ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("no_police", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp),
             ("allow_bring", self.allow_bring), ("debug", self.debug)] {
@@ -171,6 +168,8 @@ struct App {
     stars: (u8, f64),
     wanted: crate::police::Wanted,
     shared: crate::police::Shared,
+    heat: crate::heat::Heat,
+    chased: bool,
     story: Story,
     offered: Arc<Mutex<Option<crate::joinsave::Hash>>>,
     their_stars: u8,
@@ -199,7 +198,6 @@ struct App {
     cop_fleet: Fleet,
     cops_at: f64,
     check: Option<(Wheels, u64)>,
-    cover_check: Option<Check>,
     ambience: Ambience,
     arms: crate::arms::Arms,
     paint: Paint,
@@ -263,8 +261,7 @@ impl App {
         let set = Settings::load(&dir);
         let share_outfits = set.outfits;
         let chat = Chat::new(&set.name, clipboard);
-        let mut reader = Reader::default();
-        reader.cover = set.cover.clone();
+        let reader = Reader::default();
         let last_code = fs::read_to_string(dir.join(LAST_CODE)).ok().filter(|c| parse_code(c).is_ok());
         App {
             last_code, dead: [false; 2],
@@ -273,10 +270,10 @@ impl App {
             rejoin: saves::rejoin(&dir), rejoin_at: None, loading_hidden: false, loading_step: None,
             dir, start, log, set, chat,
             menu: Menu::default(), link: None, hosting: false, together: false, test: false, track: Track::default(), body: Body::default(),
-            exact_tried: false, boarding: None, their_seat: None, stop_at: 0.0, contest: Contest::default(), police_off: (false, 0.0), stars: (0, 0.0), wanted: Default::default(), shared: Default::default(), story: Story::default(), marks: Default::default(), go_asked: f64::MIN, follow_in: None, slow: Default::default(), offered: Default::default(), their_stars: 0, census_at: 0.0, scripts: (0.0, Default::default()), starts: Default::default(), starts_set: false, calmed: Vec::new(), guards: Vec::new(), pause: Default::default(), theirs_only: None, friend_car: FriendCar::default(), last_car: None, sender: Sender::default(), fleet: Fleet::default(), own_cars: cars::Own::default(), bin: Bin::default(),
+            exact_tried: false, boarding: None, their_seat: None, stop_at: 0.0, contest: Contest::default(), police_off: (false, 0.0), stars: (0, 0.0), wanted: Default::default(), shared: Default::default(), heat: Default::default(), chased: false, story: Story::default(), marks: Default::default(), go_asked: f64::MIN, follow_in: None, slow: Default::default(), offered: Default::default(), their_stars: 0, census_at: 0.0, scripts: (0.0, Default::default()), starts: Default::default(), starts_set: false, calmed: Vec::new(), guards: Vec::new(), pause: Default::default(), theirs_only: None, friend_car: FriendCar::default(), last_car: None, sender: Sender::default(), fleet: Fleet::default(), own_cars: cars::Own::default(), bin: Bin::default(),
             crowd: people::Sender::default(), walkers: Walkers::default(), crowd_at: 0.0,
             cops: (people::Sender::default().police(), cars::Sender::default().police()),
-            cop_walkers: Walkers::default().keeping_own(), cop_fleet: Fleet::default(), cops_at: 0.0, check: None, cover_check: None,
+            cop_walkers: Walkers::default().keeping_own(), cop_fleet: Fleet::default(), cops_at: 0.0, check: None,
             ambience: Ambience::default(), arms: Default::default(), signals: Signals::default(), chosen: Chosen::default(), driving: false, blip: false, reader, emotes: Emotes::default(), feed: Feed::default(), paint: Paint::default(), share_paint: false, outfits: Default::default(), share_outfits, gaps: Default::default(), gaps_at: 0.0, vitals: Vitals::default(), damage: Damage::default(), weather: Weather::default(), map: Map::default(), race: Default::default(), joined: None,
             traffic_at: 0.0,
             sent_at: 0.0, heard_at: f64::MIN, here_since: None, stage: 0, last: None, vel: [0.0; 3], summon: 0, summoned: None, clock_at: 0.0, hold: None,
@@ -608,7 +605,6 @@ impl App {
                     None => self.say("Stand near a car first"),
                 }
             }
-            Act::CoverCheck => self.cover_check = Some(Check::new(self.now())),
             Act::ShareWeather => self.set.share_weather ^= true,
             Act::Pvp => self.set.pvp ^= true,
             Act::Race => {
@@ -736,6 +732,7 @@ impl App {
             return;
         }
         self.stars = (game::wanted(me), now);
+        self.heat.run(now, self.stars.0);
         let Some(theirs) = self.track.latest().filter(|_| self.stage > 0 && now - self.heard_at < 2000.0).map(|f| f.wanted) else { return };
         if theirs != self.their_stars {
             let name = self.track.latest().map(|f| f.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Your friend".into());
@@ -744,15 +741,17 @@ impl App {
         }
         if !self.set.no_police && self.set.share_stars && self.track.latest().is_some_and(|f| f.flags & state::OWN_STARS == 0) {
             let both = !game::dead(me) && self.track.latest().is_some_and(|f| f.flags & state::DEAD == 0);
+            if both && self.stars.0 == 0 && theirs == 0 && std::mem::take(&mut self.chased) {
+                self.heat.clear(now);
+                self.say("You both lost the police");
+            }
+            self.chased |= self.stars.0 > 0 && theirs > 0;
             if let Some(o) = both.then(|| self.shared.step(now, self.hosting, self.stars.0, theirs)).flatten() {
                 (self.log)(&format!("shared stars: {o:?}, mine {}, theirs {theirs}", self.stars.0));
                 match o {
                     Stars::Raise(n) => game::raise_wanted(me, n),
                     Stars::Lower(n) => {
                         game::clear_wanted(me);
-                        if n == 0 {
-                            self.say("You both lost the police. The stars on screen fade in a moment");
-                        }
                         if n > 0 {
                             game::raise_wanted(me, n);
                         }
@@ -761,7 +760,7 @@ impl App {
             }
             return;
         }
-        self.shared = Default::default();
+        (self.shared, self.chased) = (Default::default(), false);
         let near = self.track.latest().is_some_and(|f| distance(f.pos, game::position(me)) < police::TOGETHER_M);
         if let Some(n) = self.wanted.together(now, self.stars.0, theirs, near).filter(|_| !self.set.no_police) {
             (self.log)(&format!("crime together: friend at {n} stars, from {}", self.stars.0));
@@ -1392,6 +1391,7 @@ impl App {
         if !in_the_way {
             self.body.drive(now, me, friend.as_ref(), seat, self.vitals.is_down(), &m, self.track.latest().filter(|_| !stale));
         }
+        self.vitals.loosen(self.body.moves.lies());
         self.arms.run(now, self.body.entity.filter(|_| self.body.shown() && !self.vitals.is_down()), self.set.extras);
         self.keep_seat(seat, mine);
         self.measure(now, friend.as_ref());
@@ -1487,7 +1487,6 @@ impl App {
             link.send(h.encode());
         }
         self.check_cars(now, me, pos);
-        self.check_cover(now, me);
         self.bin.empty(now);
         let who = friend.as_ref().map(|f| f.name.clone()).unwrap_or_default();
         for m in self.marks.shown(now) {
@@ -1559,23 +1558,6 @@ impl App {
         let packets = self.damage.run(&mut damage::Game { fires: self.set.extras }, &view);
         if let Some(link) = &self.link {
             packets.into_iter().for_each(|p| link.send(p));
-        }
-    }
-
-    fn check_cover(&mut self, now: f64, me: Entity) {
-        let Some(check) = &mut self.cover_check else { return };
-        match check.step(now, || moves::all_tasks(me)) {
-            Say::Nothing => {}
-            Say::Tell(text) => self.say(text),
-            Say::Done(found) => {
-                self.cover_check = None;
-                if found.is_empty() {
-                    return self.say("Cover check: found nothing, try again");
-                }
-                self.say(&format!("Cover check: found {}. From now on your friend is told when you take cover", cover::write(&found)));
-                (self.reader.cover, self.set.cover) = (found.clone(), found);
-                self.set.save(&self.dir);
-            }
         }
     }
 
