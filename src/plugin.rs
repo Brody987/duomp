@@ -242,6 +242,7 @@ struct App {
     saves_said: Option<String>,
     update_said: Option<String>,
     update_at: f64,
+    can_update: bool,
     saves_planned: bool,
     friends_save: bool,
     rejoin: Option<String>,
@@ -277,7 +278,7 @@ impl App {
         let last_code = fs::read_to_string(dir.join(LAST_CODE)).ok().filter(|c| parse_code(c).is_ok());
         App {
             last_code, dead: [false; 2],
-            update_said: None, update_at: 0.0,
+            update_said: None, update_at: 0.0, can_update: crate::update::can(&dir),
             saves_said: saves::result(&dir), saves_planned: saves::planned(&dir),
             friends_save: saves::title_dir().is_ok_and(|t| saves::friends_in_use(&t)),
             rejoin: saves::rejoin(&dir), rejoin_at: None, loading_hidden: false, loading_step: None,
@@ -358,7 +359,7 @@ impl App {
             share_weather: self.set.share_weather,
             pvp: self.set.pvp,
             look: self.set.look,
-            auto_update: crate::update::CAN.then_some(self.set.auto_update),
+            auto_update: self.can_update.then_some(self.set.auto_update),
             pvp_on: self.vitals.pvp_on(),
             allow_bring: self.set.allow_bring,
             debug: self.set.debug,
@@ -1524,14 +1525,15 @@ impl App {
             self.body.drive(now, me, friend.as_ref(), seat, self.vitals.is_down(), &m, self.track.latest().filter(|_| !stale));
         }
         self.vitals.loosen(self.body.moves.lies());
-        self.arms.run(now, self.body.entity.filter(|_| self.body.shown() && !self.vitals.is_down()), self.set.extras);
+        let armed = self.body.entity.filter(|e| self.body.shown() && !self.vitals.is_down() && distance(game::position(*e), pos) < 60.0);
+        self.arms.run(now, armed, self.set.extras);
         self.keep_seat(seat, mine);
         self.measure(now, friend.as_ref());
         let same = matches!((mine, seat), (Some(m), Some(s)) if m.0 == s.0);
         if self.share_outfits && (status.connected || self.test) {
             let target = self.body.entity.filter(|_| self.body.shown() && m.calm() && seat.is_none() && !self.vitals.is_down()
                 && friend.as_ref().is_some_and(|f| crate::motion::distance(pos, f.pos) < 60.0));
-            if let Some(packet) = self.outfits.tick(now, me, target, self.test, self.set.extras, &self.log)
+            if let Some(packet) = self.outfits.tick(now, me, target, self.test, false, &self.log)
                 && let Some(link) = self.link.as_ref().filter(|_| status.connected)
             {
                 link.send(packet);
@@ -1603,7 +1605,7 @@ impl App {
             };
             self.own_cars.run(now, !(self.hosting && self.together), here, side, fleet, ours);
             for e in fleet.gone.iter().copied().filter(|e| !ours(*e)) {
-                self.own_cars.hide(e);
+                self.own_cars.hide(now, e);
             }
         }
         self.fleet.gone.clear();
@@ -1690,7 +1692,7 @@ impl App {
         traffic.retain(|t| Some(t.1) != own && Some(t.1) != theirs);
         let friend = theirs.filter(|e| Some(*e) != own).map(|car| damage::Friend { car, drives, vel: ride.map_or([0.0; 3], |r| r.vel) });
         let view = damage::View { now, me, hosting: self.hosting, mine: own, driving, friend, traffic };
-        let packets = self.damage.run(&mut damage::Game { fires: self.set.extras }, &view);
+        let packets = self.damage.run(&mut damage::Game { fires: false }, &view);
         if let Some(link) = &self.link {
             packets.into_iter().for_each(|p| link.send(p));
         }
@@ -2140,6 +2142,8 @@ unsafe extern "C" fn on_key(vk: u32, down: i32, _: *mut c_void) {
 unsafe extern "C" fn on_tick(_: *mut c_void) {
     let Ok(mut app) = APP.try_lock() else { return };
     let Some(a) = app.as_mut() else { return };
+    // SAFETY: a plain question.
+    game::ROUNDS.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
     let round = AssertUnwindSafe(|| {
         ROUNDS.fetch_add(1, Relaxed);
         #[cfg(feature = "dev")]
@@ -2192,6 +2196,7 @@ pub unsafe extern "C" fn shvi_plugin_load(api: *const Api) -> i32 {
     } else {
         log("guards: switched off in online.ini");
     }
+    game::watch_faults();
     *APP.lock().unwrap() = Some(app);
     // SAFETY: the hook's table.
     match unsafe { game::start(api, on_tick, on_key) } {

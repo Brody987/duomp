@@ -390,7 +390,7 @@ impl Vitals {
             return;
         }
         let health = game::health(e);
-        if health < 20 || max_health(e) == 0 || !exists("SET_ENTITY_HEALTH") || game::limp(e) || fallen(e) {
+        if health < 20 || max_health(e) == 0 || !exists("SET_ENTITY_HEALTH") || game::limp(e) || fallen(e) || !game::still(e) {
             return;
         }
         switch(e, "SET_ENTITY_INVINCIBLE", false);

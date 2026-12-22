@@ -522,7 +522,7 @@ impl Rooms {
                 let tries = self.forced.filter(|f| f.1 == id).map_or(0, |f| f.2);
                 if tries >= 20 {
                     self.doing = "won't stay inside";
-                } else if let (Some(b), Some((i, _))) = (body, said) {
+                } else if let (Some(b), Some((i, _))) = (body, said.filter(|(i, _)| i.room != 0 && i.name != 0)) {
                     game::call("FORCE_ROOM_FOR_ENTITY", &[b.lo, b.hi, id as u64, i.room.into()]);
                     self.forced = Some((b, id, tries + 1));
                 }

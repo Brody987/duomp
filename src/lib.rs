@@ -60,6 +60,11 @@ mod story;
 #[cfg(windows)]
 pub mod update;
 #[cfg(windows)]
+pub mod signed;
+mod keys {
+    pub use iroh::{PublicKey, SecretKey, Signature};
+}
+#[cfg(windows)]
 mod vitals;
 #[cfg(windows)]
 mod weather;

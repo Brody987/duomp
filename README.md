@@ -6,8 +6,15 @@ Play GTA 6 with a friend. Same world, both on your own PCs. You send them a code
 
 It's still a test version so expect bugs and the odd freeze. **Copy your story save before you use it.**
 
-**[Download it here](https://github.com/Brody987/duomp/releases/latest/download/Duomp.zip)** ·
-[all versions and patch notes](https://github.com/Brody987/duomp/releases)
+| Download | What you get |
+| --- | --- |
+| **[Duomp Launcher (auto download)](https://github.com/Brody987/duomp/releases/latest/download/DuompLauncher.exe)** | Easiest. One exe that finds your port, installs Duomp, keeps it updated and has a Play button |
+| [Duomp.zip](https://github.com/Brody987/duomp/releases/latest/download/Duomp.zip) | Install by hand once, then it updates itself when the game starts |
+| [Duomp-manual.zip (no auto download)](https://github.com/Brody987/duomp/releases/latest/download/Duomp-manual.zip) | Install by hand, and it never downloads anything. You get every new version yourself |
+
+[All versions and patch notes](https://github.com/Brody987/duomp/releases)
+
+Windows might warn you about the launcher the first time, because I haven't paid for a certificate. If you'd rather not run an exe, take a zip.
 
 Anyone can download it and play. If you want something changed, open an issue or a pull request and I'll have a look. Nothing goes in unless I say yes.
 
@@ -39,6 +46,10 @@ Tried one? [Tell me if it worked](https://github.com/Brody987/duomp/issues/new/c
 
 ## How to install or update
 
+**With the launcher:** close the game, open `DuompLauncher.exe`, press Install, then Play. That's it.
+
+**By hand:**
+
 These steps are for VODKA. On another port, use the folder from the table.
 
 1. Close the game and unzip the download.
@@ -66,7 +77,8 @@ backed up first, and **Put my own saves back** in F6 brings them back.
 
 - **No logs.** It doesn't write any and doesn't send any, to me or anyone.
 - **No tracking, no accounts.**
-- **It updates itself.** When the game starts it asks this GitHub page for a newer version, and if there is one it installs it before the mod loads. It only takes updates signed by me. Don't want that? F6, Update by itself: Off.
+- **It updates itself.** When the game starts it asks this GitHub page for a newer version, and if there is one it installs it before the mod loads. It only takes updates signed by me. Don't want that? F6, Update by itself: Off, or take `Duomp-manual.zip`, which never looks or downloads.
+- **The launcher** only talks to this GitHub page, to get Duomp and show what's new. It doesn't need admin, and it only touches Duomp's own files in your mods folder.
 - The only thing going over the internet is the game you're playing together: where you are, cars, chat, clothes, and the
   host's save when someone joins. It's encrypted and goes straight between your two PCs. If that can't work it goes through a
   public [iroh](https://github.com/n0-computer/iroh) relay, still encrypted. That's the networking library I use, and its servers also help your PCs find each other.

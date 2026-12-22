@@ -106,6 +106,9 @@ pub const fn hash(name: &str) -> u64 {
     0x5649_0000_0000_0000 | h as u64
 }
 
+#[repr(C, align(16))]
+pub struct Aligned(pub [u64; 2]);
+
 pub fn exists(name: &str) -> bool {
     // SAFETY: a query the hook answers for any hash.
     unsafe { (api().native_exists)(hash(name)) != 0 }
@@ -129,7 +132,6 @@ pub fn call(name: &'static str, args: &[u64]) -> [u64; 2] {
 static BROKE: std::sync::Mutex<[&str; 16]> = std::sync::Mutex::new([""; 16]);
 static ANY_BROKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[allow(dead_code)] // The public edition has no crash log to call it.
 pub fn broke(name: &'static str) -> bool {
     let Ok(mut all) = BROKE.try_lock() else { return false };
     if all.contains(&name) {
@@ -140,6 +142,26 @@ pub fn broke(name: &'static str) -> bool {
     ANY_BROKE.store(true, std::sync::atomic::Ordering::Relaxed);
     JUST_BROKE.store(true, std::sync::atomic::Ordering::Relaxed);
     true
+}
+pub static ROUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[allow(dead_code)]
+pub fn watch_faults() {
+    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+    // SAFETY: the handler only looks at what it is given, and says a name.
+    unsafe { AddVectoredExceptionHandler(0, Some(fault)) };
+}
+
+unsafe extern "system" fn fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: the system hands a valid record; the other is a plain question.
+    let (code, here) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode as u32, windows_sys::Win32::System::Threading::GetCurrentThreadId()) };
+    if matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_0096 | 0xC000_0094) && here == ROUNDS.load(std::sync::atomic::Ordering::Relaxed)
+        && let Ok(last) = LAST.try_lock().map(|l| *l)
+        && last.1
+    {
+        broke(last.0);
+    }
+    0 // EXCEPTION_CONTINUE_SEARCH: whatever would have happened still does.
 }
 static JUST_BROKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -325,6 +347,9 @@ pub fn held_calls() {
     drop(held);
     for (of, name, with) in go {
         if INTO.contains(&name) && !(can_sit(of, Entity { lo: with[2], hi: with[3] }, with[4] as i32) && !down(of)) {
+            continue;
+        }
+        if OUT.contains(&name) && with.len() > 3 && !alive(Entity { lo: with[2], hi: with[3] }) {
             continue;
         }
         call(name, &with);
@@ -779,8 +804,8 @@ pub fn delete(e: Entity, vehicle: bool) -> bool {
     if vehicle && crate::world::take_off(e) {
         note(&format!("a car deleted half made, taken off the game's list: {}", crate::world::line()));
     }
-    let mut handed = e;
-    call(if vehicle { "DELETE_VEHICLE" } else { "DELETE_PED" }, &[&raw mut handed as u64]);
+    let mut handed = Aligned([e.lo, e.hi]);
+    call(if vehicle { "DELETE_VEHICLE" } else { "DELETE_PED" }, &[&raw mut handed.0 as u64]);
     !alive(e)
 }
 pub fn steady(e: Entity) -> bool {

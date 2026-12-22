@@ -45,6 +45,7 @@ pub struct Body {
     go: Option<(f64, [f32; 3], f32, u8)>,
     turning_since: f64,
     turn_asked: f64,
+    far: bool,
     stuck: Stuck,
     pub missed: [u32; 3],
     pub moves: Player,
@@ -227,7 +228,7 @@ impl Body {
 
     #[allow(clippy::too_many_arguments)]
     fn follow(&mut self, now: f64, dt: f32, e: Entity, f: &State, range: f32, m: &Moves, newest: &State) {
-        let near = range < NEAR;
+        let near = range < if self.exact.is_some() { NEAR } else { SEAT_NEAR } - if self.hidden { 20.0 } else { 0.0 };
         let hide = f.flags & state::IN_VEHICLE != 0 || !near;
         if hide != self.hidden {
             if hide && !game::in_vehicle(e) {
@@ -247,7 +248,9 @@ impl Body {
         }
         let here = game::position(e);
         let off = distance(here, f.pos);
-        if off > LOST {
+        // Never one that lies: moved then, the game takes the limp body's memory from under its own workers
+        // (FasterMP, limp_guard.rs). It gets up by itself.
+        if off > LOST && !game::down(e) {
             let (since, least) = self.behind.get_or_insert((now, off));
             if off < *least - 0.5 {
                 (*since, *least) = (now, off);
@@ -260,6 +263,15 @@ impl Body {
         } else {
             self.behind = None;
         }
+        if range >= SEAT_NEAR && self.exact.is_some() {
+            if !std::mem::replace(&mut self.far, true) {
+                self.moves.rest(e);
+            }
+            if game::down(e) { crate::exact::unwant() } else if let Some(x) = self.exact.as_ref() { x.want(e, f.pos, f.vel, here, &mut self.feedback) }
+            (self.walking, self.settled, self.doing, self.go) = (false, false, "far away, only moved", None);
+            return;
+        }
+        self.far = false;
         let control = self.moves.apply(now, dt, e, f, m);
         if crate::exact::Exact::broken() && self.exact.take().is_some() {
             game::note("exact friend position: the game refused a move, switched off");
@@ -454,7 +466,7 @@ impl Body {
     }
 
     fn put(&mut self, e: Entity, pos: [f32; 3]) -> bool {
-        if !game::still(e) {
+        if !game::still(e) || game::down(e) {
             return false;
         }
         match self.exact.as_ref().map(|x| x.place(e, pos)) {

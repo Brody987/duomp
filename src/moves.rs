@@ -714,9 +714,12 @@ impl Player {
             self.no_cover = true;
         }
         let lies = self.show.fell || self.show.act == A::Ragdoll && self.show.limp;
-        self.hands_off = control == Control::Leave && (lies || self.show.act == A::Cover && ok && off < 0.6);
+        self.hands_off = control == Control::Leave && (lies || self.show.act == A::Cover);
         match order {
             Order::None => {}
+            Order::Start(A::Ragdoll | A::Cover, _) if !game::still(e) => {
+                (self.show.tries, self.show.again) = (self.show.tries.saturating_sub(1), now);
+            }
             Order::Start(a, way) => self.start(e, a, way, friend, m),
             Order::Stop(a) => self.stop(e, a),
             Order::Settle => {

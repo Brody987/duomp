@@ -1,0 +1,32 @@
+[package]
+name = "duomp-launcher"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Starts the game through the port you have, and keeps the Duomp mod up to date"
+
+[workspace]
+
+[[bin]]
+name = "DuompLauncher"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
+
+[build-dependencies]
+winresource = "0.1"
+
+[dependencies]
+anyhow = "1.0.105"
+blake3 = "1.8.9"
+data-encoding = "2.11.1"
+# The keys and signatures the mod uses, without the networking around them.
+iroh-base = { version = "1.7.0", default-features = false, features = ["key"] }
+miniz_oxide = "0.9"
+serde_json = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_Security", "Win32_System_Registry", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

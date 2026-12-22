@@ -1,0 +1,4 @@
+# Nothing to install next to the exe: the C runtime goes inside it.
+[target.x86_64-pc-windows-msvc]
+# Its libraries only from Windows' own folder: never one lying beside it in a downloads folder.
+rustflags = ["-Ctarget-feature=+crt-static", "-Clink-arg=/DEPENDENTLOADFLAG:0x800"]

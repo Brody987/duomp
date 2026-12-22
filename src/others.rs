@@ -19,6 +19,7 @@ pub struct Other {
     map: Map,
     pub name: Option<String>,
     heard_at: f64,
+    again_at: f64,
 }
 
 #[derive(Default)]
@@ -94,7 +95,8 @@ impl Others {
         let mut on_foot = Vec::new();
         for (id, o) in &mut self.players {
             let them = o.track.now(now).filter(|_| now - o.heard_at < 4000.0);
-            if o.body.stray(them.as_ref()) || o.body.lost {
+            if (o.body.stray(them.as_ref()) || o.body.lost) && now >= o.again_at {
+                o.again_at = now + 3000.0;
                 log(&format!("others: player {id}'s character made again (lost {})", o.body.lost));
                 let mut old = std::mem::take(&mut o.body);
                 old.drop_making();

@@ -43,7 +43,7 @@ pub static PAUSE_MS: AtomicU32 = AtomicU32::new(30);
 const PACE_CARS: usize = 12;
 
 #[derive(Default)]
-struct Pace {
+pub struct Pace {
     begun: std::collections::VecDeque<f64>,
     held: u32,
 }
@@ -51,14 +51,14 @@ struct Pace {
 impl Pace {
     const WINDOW_MS: f64 = 5000.0;
 
-    fn may(&mut self, now: f64) -> bool {
+    pub fn may(&mut self, now: f64) -> bool {
         while self.begun.front().is_some_and(|t| now - t >= Self::WINDOW_MS) {
             self.begun.pop_front();
         }
         self.begun.len() < PACE_CARS
     }
 
-    fn begin(&mut self, now: f64) {
+    pub fn begin(&mut self, now: f64) {
         self.begun.push_back(now);
     }
 }
@@ -167,7 +167,7 @@ impl Bin {
         if self.0.is_empty() {
             return;
         }
-        let mut most = if game::owns_things() { 8 } else { 1 };
+        let mut most = if game::owns_things() { 3 } else { 1 };
         while most > 0 && let Some(i) = self.pick(now) {
             let t = &mut self.0[i];
             let (e, waited) = (t.entity, now - t.since.unwrap_or(now));
@@ -604,6 +604,7 @@ impl FriendCar {
         }
         if !self.wheels.busy() && self.wheels.model != r.model {
             self.leave();
+            self.wheels.model = r.model;
         }
         if self.entity().is_none() {
             if distance(r.pos, game::position(me)) > TOGETHER {
@@ -793,6 +794,7 @@ pub struct Own {
     since: Option<f64>,
     removed: u32,
     put: Every,
+    back: Every,
     cleared: Every,
 }
 
@@ -801,6 +803,7 @@ const KNOWN_MS: f64 = 3000.0;
 
 const AWAY_MS: f64 = 100.0;
 const CLEAR_MS: f64 = 250.0;
+const BACK_MS: f64 = 50.0;
 
 #[derive(Default)]
 pub struct Every(f64);
@@ -845,7 +848,7 @@ impl Own {
             self.since = None;
             let some: Vec<Entity> = self.away.iter().copied().take(6).collect();
             for e in some {
-                self.bring_back(e);
+                self.bring_back_gently(now, e);
             }
             return;
         }
@@ -872,7 +875,7 @@ impl Own {
                 continue;
             }
             if me.is_some_and(|m| on_my_side(distance(pos, m), far, true)) {
-                self.bring_back(e);
+                self.bring_back_gently(now, e);
                 continue;
             }
             let driven = game::in_seat(e, DRIVER).is_some_and(|d| !ours(d));
@@ -883,7 +886,7 @@ impl Own {
             match fate(far, driven, game::in_story(e), !driven && fleet.stands_for(e, pos), known, cover) {
                 Fate::Goes if HIDE.load(Relaxed) == 0 => {}
                 Fate::Goes if !self.away.contains(&e) => {
-                    if game::still(e) && self.put.may(now, AWAY_MS) {
+                    if ready(e) && self.put.may(now, AWAY_MS) {
                         self.away.insert(e);
                         game::put_away(e, true);
                         crate::arms::told("own car put away", &format!("{far:.0} m, driven {driven}, {} away", self.away.len()));
@@ -891,12 +894,12 @@ impl Own {
                 }
                 Fate::Goes => {
                     game::unseen(e);
-                    if CLEAR.load(Relaxed) != 0 && game::still(e) && self.cleared.may(now, CLEAR_MS) {
+                    if CLEAR.load(Relaxed) != 0 && ready(e) && self.cleared.may(now, CLEAR_MS) {
                         game::clear(pos, 1.0);
                         self.removed += 1;
                     }
                 }
-                Fate::Stays => self.bring_back(e),
+                Fate::Stays => self.bring_back_gently(now, e),
                 Fate::AsIs => {
                     if self.away.contains(&e) {
                         game::unseen(e);
@@ -930,9 +933,16 @@ impl Own {
         format!("own near: driven {driven} extra {extra} same {same} story {story} hidden {put} overlapping {over}, removed {}, cover {:.0}, vehicles {all}, copies {}", self.removed, fleet.cover(here), copies.len())
     }
 
-    pub fn hide(&mut self, e: Entity) {
-        if !in_use(e) && self.away.insert(e) {
+    pub fn hide(&mut self, now: f64, e: Entity) {
+        if !in_use(e) && !self.away.contains(&e) && ready(e) && self.put.may(now, AWAY_MS) {
+            self.away.insert(e);
             game::put_away(e, true);
+        }
+    }
+
+    fn bring_back_gently(&mut self, now: f64, e: Entity) {
+        if self.away.contains(&e) && (!game::alive(e) || ready(e) && self.back.may(now, BACK_MS)) {
+            self.bring_back(e);
         }
     }
 
@@ -1010,6 +1020,7 @@ pub struct Fleet {
     next_at: f64,
     apart_at: f64,
     pace: Pace,
+    letting: Every,
     pub gone: Vec<Entity>,
 }
 
@@ -1158,6 +1169,7 @@ impl Fleet {
     pub fn run(&mut self, now: f64, me: Entity, ahead: [f32; 3], mine: Option<Entity>, held: u16, wait: bool, most: u32, away: &HashSet<Entity>, bin: &mut Bin, apart: bool) {
         let here = game::position(me);
         watch(me);
+        let letting = &mut self.letting;
         self.cars.retain(|_, s| {
             let riding = mine.is_some() && s.wheels.entity == mine;
             if let Some(e) = mine.filter(|_| riding) {
@@ -1178,6 +1190,9 @@ impl Fleet {
                 && game::in_seat(e, DRIVER) == Some(d)
                 && distance(game::position(e), here) < 220.0
             {
+                if !ready(e) || !letting.may(now, AWAY_MS) {
+                    return true;
+                }
                 game::let_go(e, Some(d), distance(s.car.vel, [0.0; 3]));
                 LET_GO.fetch_add(1, Relaxed);
                 return false;

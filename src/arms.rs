@@ -493,8 +493,8 @@ impl Theirs {
     fn end(&self, now: f64, e: Entity, owns: bool) -> bool {
         game::visible(e, false);
         if owns && game::belongs_here(e) {
-            let mut handed = e;
-            call("DELETE_OBJECT", &[&raw mut handed as u64]);
+            let mut handed = game::Aligned([e.lo, e.hi]);
+            call("DELETE_OBJECT", &[&raw mut handed.0 as u64]);
             return game::alive(e);
         }
         now - self.heard < 120_000.0

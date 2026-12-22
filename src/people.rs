@@ -296,18 +296,12 @@ impl Sender {
             let more = k.owes(h.lost);
             self.hurt += 1;
             let before = game::health(*e);
-            let mut set_on = None;
             if h.dead {
                 game::kill(*e);
             } else if more > 0 {
                 game::hurt(*e, more);
                 let gap = self.friend.filter(|f| game::alive(*f)).map(|f| distance(game::position(f), game::position(*e)));
-                if let Some(f) = self.friend.filter(|_| gap.is_some_and(|g| g < 6.0)).filter(|f| !game::brawling(*e, *f)) {
-                    game::brawl(*e, f);
-                    set_on = Some(true);
-                }
-                set_on = set_on.or(gap.map(|g| g < 0.0));
-                self.last_hit = format!("id {} hp {before} -> {} (-{more}), friend {gap:.1?} m away, set on them {set_on:?}", h.id, game::health(*e));
+                self.last_hit = format!("id {} hp {before} -> {} (-{more}), friend {gap:.1?} m away", h.id, game::health(*e));
             }
         }
     }
@@ -480,6 +474,7 @@ struct Shown {
     tries: u32,
     retry_at: f64,
     moved_at: f64,
+    made_at: f64,
     looked_at: f64,
     doing: Doing,
     posed: Posed,
@@ -501,6 +496,7 @@ pub struct Walkers {
     people: HashMap<u16, Shown>,
     time: u32,
     heard: f64,
+    pace: crate::cars::Pace,
     next_at: f64,
     making: Vec<Making>,
     reports: Reports,
@@ -626,7 +622,7 @@ impl Walkers {
     }
 
     fn start(&mut self, now: f64, here: [f32; 3]) {
-        if self.busy(now) || now < self.next_at {
+        if self.busy(now) || now < self.next_at || !self.pace.may(now) {
             return;
         }
         self.next_at = now + 30.0;
@@ -644,6 +640,7 @@ impl Walkers {
         game::load_model(s.who.model);
         s.refused(now);
         if let Some(what) = game::create(s.who.model, s.who.pos, s.who.heading) {
+            self.pace.begin(now);
             self.making.push(Making { id: s.who.id, model: s.who.model, since: now, what });
         }
     }
@@ -658,6 +655,7 @@ impl Shown {
             tries: 0,
             retry_at: 0.0,
             moved_at: now,
+            made_at: now,
             looked_at: 0.0,
             doing: Doing::Nothing,
             posed: Posed::default(),
@@ -675,6 +673,7 @@ impl Shown {
     }
 
     fn made(&mut self, e: Entity, now: f64) {
+        self.made_at = now;
         (self.entity, self.tries, self.moved_at, self.looked_at) = (Some(e), 0, now, 0.0);
         (self.doing, self.lying, self.wrong_since, self.posed) = (Doing::Nothing, (false, false), None, Posed::default());
         self.health.start_over();
@@ -685,6 +684,9 @@ impl Shown {
         if distance(self.who.pos, me) > CLOSE && now - self.moved_at < 50.0 {
             return false;
         }
+        if game::alive(e) && (now - self.made_at < 300.0 || !game::still(e)) {
+            return false;
+        }
         self.moved_at = now;
         if !game::alive(e) {
             (self.entity, self.retry_at) = (None, now + 2000.0);
@@ -693,7 +695,9 @@ impl Shown {
         let news = self.look(now, e);
         let here = game::position(e);
         if self.who.act.lying() {
-            self.lie(now, e);
+            if distance(here, me) < HURT_AROUND {
+                self.lie(now, e);
+            }
             self.posed = Posed::default();
             self.lost = distance(here, self.who.pos) > 4.0;
             return news;
