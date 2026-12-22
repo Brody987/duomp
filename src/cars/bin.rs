@@ -28,7 +28,8 @@ use super::*;
 /// A car:
 ///  5. The player or someone made here or by the story uses it: it stays, for however long.
 ///  6. Anyone else in it, or in it until a moment ago (so people go before their car), or someone near is
-///     getting into one: it waits.
+///     getting into one: it waits. So it does in the middle of a crash, for [`CRASH_MOST_MS`] at most: what the
+///     physics still keep of the two would be about a car that is gone.
 ///  7. Deleted.
 ///
 /// Giving up: what steps 4 to 6 held for [`GIVE_UP_MS`] of its own script's time, or what is still there after
@@ -36,12 +37,13 @@ use super::*;
 /// held is free. So is the oldest when more than [`MOST_HIDDEN`] are out of sight.
 ///
 /// Bounded: [`LOOKS`] are looked at in a round of the script that made them, [`LOOKS_ELSEWHERE`] in any other,
-/// [`MOST_AT_ONCE`] things done, [`MOST_KEPT`] kept.
+/// [`MOST_AT_ONCE`] things done, one deleted every [`GONE_MS`], [`MOST_KEPT`] kept.
 #[derive(Default)]
 pub struct Bin {
     list: Vec<Trash>,
     leaving: Vec<Leaving>,
     parted: Every,
+    deleted: Every,
     halts: Halts,
     clock: Clock,
     turn: usize,
@@ -95,6 +97,7 @@ struct Facts {
     near: bool,
     ride: Option<InCar>,
     seats: Seats,
+    crashing: bool,
     boarding: bool,
 }
 
@@ -130,6 +133,8 @@ const MOST_HIDDEN: usize = 16;
 const LOOKS: usize = 8;
 const LOOKS_ELSEWHERE: usize = 2;
 const MOST_AT_ONCE: usize = 3;
+const GONE_MS: f64 = 50.0;
+const CRASH_MOST_MS: f64 = 2000.0;
 const MOST_KEPT: usize = 512;
 
 impl Past {
@@ -206,6 +211,9 @@ fn someone(t: f64, p: &mut Past, f: &Facts) -> Option<Do> {
 fn car(t: f64, ours: f64, p: &mut Past, f: &Facts) -> Option<Do> {
     if f.seats != Seats::Empty {
         p.busy = Some(t);
+        return Some(Do::Wait(100.0));
+    }
+    if f.crashing && ours < CRASH_MOST_MS {
         return Some(Do::Wait(100.0));
     }
     (f.boarding && ours < BOARDING_MOST_MS).then_some(Do::Wait(KEPT_MS))
@@ -315,7 +323,8 @@ fn facts(t: f64, x: &Trash, crowded: bool, halts: &Halts, all: &[(Entity, bool)]
             () if seated.is_empty() => Seats::Empty,
             () => Seats::Strangers,
         };
-        f.boarding = f.still && f.seats == Seats::Empty && someone_boards(e);
+        f.crashing = f.still && f.seats == Seats::Empty && game::collided(e) && !game::asleep(e);
+        f.boarding = f.still && f.seats == Seats::Empty && !f.crashing && someone_boards(e);
         return f;
     }
     if !f.still {
@@ -438,6 +447,9 @@ impl Bin {
         }
         let own_round = game::owns_things();
         self.part(t);
+        if !self.deleted.due(t) {
+            return;
+        }
         let hidden: Vec<Entity> = self.list.iter().filter(|x| x.past.hidden).map(|x| x.entity).collect();
         let mut done = 0;
         for e in self.pick(t, own_round) {
@@ -479,6 +491,8 @@ impl Bin {
                         continue;
                     }
                     let gone = game::delete(e, x.vehicle);
+                    self.deleted.may(t, GONE_MS);
+                    done = MOST_AT_ONCE;
                     #[cfg(feature = "dev")]
                     game::note(&format!("deleted {gone} car {} in here: {}", x.vehicle, crate::dev::count_line()));
                     if gone {
@@ -508,7 +522,7 @@ mod tests {
 
     const FREE: Facts = Facts {
         whose: Whose::Here, still: true, crowded: false, dead: false, down: false, scene: false, begun: false, carried: false, near: true, ride: None,
-        seats: Seats::Empty, boarding: false,
+        seats: Seats::Empty, crashing: false, boarding: false,
     };
 
     fn all_facts(vehicle: bool) -> Vec<Facts> {
@@ -519,10 +533,10 @@ mod tests {
             }
         }
         let mut all = Vec::new();
-        for bits in 0..if vehicle { 8 } else { 512 } {
+        for bits in 0..if vehicle { 16 } else { 512 } {
             let is = |n: u32| bits >> n & 1 == 1;
             for whose in [Whose::Here, Whose::Elsewhere, Whose::Nobodys] {
-                let f = Facts { whose, still: is(0), crowded: is(1), boarding: is(2), dead: is(3), down: is(4), scene: is(5), begun: is(6), carried: is(7), near: is(8), ..FREE };
+                let f = Facts { whose, still: is(0), crowded: is(1), boarding: is(2), crashing: vehicle && is(3), dead: is(3), down: is(4), scene: is(5), begun: is(6), carried: is(7), near: is(8), ..FREE };
                 match vehicle {
                     true => all.extend([Seats::Empty, Seats::Strangers, Seats::Known].map(|seats| Facts { seats, ..f })),
                     false => all.extend(rides.iter().map(|r| Facts { ride: *r, ..f })),
@@ -602,8 +616,9 @@ mod tests {
                 let long = past.ours.is_some_and(|o| T - o > GIVE_UP_MS);
                 let watched = past.asked.is_some_and(|a| T - a < CAR_AGAIN_MS);
                 let boards = f.boarding && past.ours.is_none_or(|o| T - o < BOARDING_MOST_MS);
+                let crashes = f.crashing && past.ours.is_none_or(|o| T - o < CRASH_MOST_MS);
                 match step {
-                    Do::Delete => assert!(f.whose == Whose::Here && f.still && !watched && f.seats == Seats::Empty && !boards
+                    Do::Delete => assert!(f.whose == Whose::Here && f.still && !watched && f.seats == Seats::Empty && !boards && !crashes
                         && past.busy.is_none_or(|b| T - b >= CALM_MS), "{}", why()),
                     Do::GiveBack => assert!(f.whose == Whose::Here && !watched && f.seats != Seats::Known && (long || f.crowded && past.hidden), "{}", why()),
                     Do::Forget => assert!(f.whose == Whose::Nobodys && !watched, "{}", why()),

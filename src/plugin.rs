@@ -2116,7 +2116,7 @@ impl App {
             format!("Duomp {}  link version {}", env!("CARGO_PKG_VERSION"), state::VERSION),
             format!("link: {link} {} ping {ping}", s.route),
             format!("lobby: me {} of {} {:?}, friend {:?}, passed on {} refused {}; {}", s.me, s.players.len(), s.players.iter().map(|p| p.id).collect::<Vec<_>>(), self.partner, s.relayed, s.refused, self.others.line()),
-            format!("mod time {}, frames {} in {} rounds, {} in the physics, {} ran into it", spent::line(), FRAMES.load(Relaxed), ROUNDS.load(Relaxed), game::BUSY.load(Relaxed), OVERLAPS.load(Relaxed)),
+            format!("mod time {}, frames {} in {} rounds, {} in the physics, {} ran into it, {}", spent::line(), FRAMES.load(Relaxed), ROUNDS.load(Relaxed), game::BUSY.load(Relaxed), OVERLAPS.load(Relaxed), crate::patch::step::line()),
         ];
         if self.share_outfits { v.push(self.outfits.status(now)); }
         if let Some((_, p)) = self.last {

@@ -22,7 +22,7 @@ Anyone can download it and play. If you want something changed, open an issue or
 ## What you both need
 
 - Your own copy of the game (Xbox build 1.0.2.1) already running on a PC port. I use VODKA 0.8.1, the others are below
-- The same version of this mod. 0.3.6 can still join 0.3.7, but the new stuff only works if you both have 0.3.7
+- The same version of this mod. 0.3.6 and 0.3.7 can still join 0.3.8, but update if you can: the crash fixes only help whoever has them
 
 ## Playing on different ports
 
@@ -84,7 +84,8 @@ backed up first, and **Put my own saves back** in F6 brings them back.
 - Guns, health, chat, clothes, car lights and indicators. PvP if you both turn it on
 - Police: you both get the higher number of stars. Don't want them? **No police or attackers** in F6, on both PCs
 - Races for up to 6
-- New in 0.3.7: street people wear the same clothes for both of you, and police cars and taxis look like police cars and taxis for both of you
+- Friends' boats follow along properly, and boats parked at the docks are left alone
+- Since 0.3.7: street people wear the same clothes for both of you, and police cars and taxis look like police cars and taxis for both of you
 
 The host and the first friend who joins share the most. Anyone after that walks around with you, chats, races and has the same weather, but doesn't share cars, people or police yet, and is just a name tag when they're in a car.
 

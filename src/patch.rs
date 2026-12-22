@@ -16,14 +16,18 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, GetThreadId, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, WaitForSingleObject,
 };
 
+pub mod events;
 mod helpers;
+mod known;
 mod more;
 mod pairs;
+pub mod step;
 pub mod tasks;
 mod third;
+mod vehicles;
 
 const PAGE: usize = 0x1000;
-const CODE: usize = 2 * PAGE;
+const CODE: usize = 4 * PAGE;
 const ONE: u8 = 0x7C;
 const COUNTS: usize = 0x100;
 const KEEP: usize = 0x800;
@@ -42,7 +46,7 @@ fn went_in(n: usize) {
     GUARDS[n / 64].fetch_or(1 << (n % 64), Relaxed);
 }
 
-const NAMES: [&str; 74] = [
+const NAMES: [&str; 99] = [
     "no object to ask", "part update", "part place", "list walk", "menu opens", "menu eases", "scripts", "focus", "camera",
     "aim without a gun", "entering", "health", "part link", "part kind", "part near", "held object", "vehicle piece", "missing list",
     "model part", "linked object", "component pool", "seating", "crash camera", "wheel rim", "gone owner",
@@ -58,6 +62,11 @@ const NAMES: [&str; 74] = [
     "destroyed helper", "destroyed helper 2", "destroyed helper 3", "destroyed helper 4", "destroyed helper 5",
     "pair lined up", "pair worked on",
     "tasks being given", "events in use",
+    "touch told", "hold of a touch", "hold of a touch twin", "speed of nothing", "part asked about", "part of a model", "part of a model twin", "after a wheel rim",
+    "step held back",
+    "car record", "body link", "target gone", "scene list", "own character gone", "nobody's flag",
+    "part's owner", "hung on", "chain given back", "shared thing", "shared thing hung on", "car gone already", "free place", "late command",
+    "events begun", "events done",
 ];
 const SCRIPTS: usize = 6;
 const SHOW_GUNS: usize = 25;
@@ -557,6 +566,10 @@ fn sites(b: usize, data: usize) -> Vec<Site> {
     all.extend(helpers::sites(b, data));
     all.extend(pairs::sites(b, data));
     all.extend(tasks::sites(b, data));
+    all.extend(known::sites(b, data));
+    all.extend(step::sites(b, data));
+    all.extend(vehicles::sites(b, data));
+    all.extend(events::sites(b, data));
     all
 }
 
@@ -1421,7 +1434,8 @@ mod tests {
     #[test]
     fn only_code_with_a_call_in_its_middle_may_be_come_back_into() {
         let all: Vec<usize> = sites(0, 0x5000).iter().enumerate().filter(|(_, s)| comes_back(s.expect)).map(|(n, _)| n).collect();
-        assert_eq!(all.iter().map(|n| NAMES[*n]).collect::<Vec<_>>(), ["part near", "wheel rim", "late handle", "events in use"]);
+        assert_eq!(all.iter().map(|n| NAMES[*n]).collect::<Vec<_>>(), ["part near", "wheel rim", "late handle", "events in use", "after a wheel rim",
+            "own character gone", "part's owner", "shared thing", "shared thing hung on", "free place"]);
     }
 
     #[test]
@@ -1462,6 +1476,22 @@ mod tests {
         went_in(126);
         assert_eq!([62, 63, 64, 126, 127].map(is_in), [false, false, false, true, false]);
         assert!(NAMES.len() <= 126);
+    }
+
+    #[test]
+    fn no_two_of_them_lie_over_each_other() {
+        let mut all: Vec<_> = sites(0, 0x5000).iter().enumerate().map(|(n, s)| (s.at, s.at + s.expect.len(), NAMES[n])).collect();
+        all.sort();
+        all.windows(2).for_each(|w| assert!(w[0].1 <= w[1].0, "{:?}", w));
+    }
+
+    #[test]
+    fn all_of_them_can_really_be_laid_out() {
+        let at = memory().unwrap();
+        let s = sites(0x1_4000_0000, at + CODE);
+        let n: usize = s.iter().map(|s| s.code.len().next_multiple_of(16)).sum();
+        println!("{} places take {n} of {CODE} bytes, {} with a frame", s.len(), s.iter().filter(|s| s.framed != 0).count());
+        assert_eq!(lay(at, &s).map(|v| v.len()), Some(NAMES.len()), "{n} of {CODE}");
     }
 
     #[test]

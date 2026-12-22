@@ -8,7 +8,7 @@ use crate::presets::Heard;
 use crate::state::{Car, MOST_CARS, Ride, Traffic};
 use crate::turns::{self, Job};
 
-mod places;
+pub mod places;
 pub use places::{lately, moved};
 mod theirs;
 pub use theirs::{after, set_off};
@@ -203,7 +203,8 @@ impl Wheels {
                 if let Some(p) = self.with.take() {
                     crate::presets::came(e, self.model, p);
                 }
-                if game::player().is_some_and(|p| !nearby(game::position(p), game::position(e), pos)) {
+                let from = game::position(e);
+                if game::player().is_some_and(|p| !nearby(game::position(p), from, pos)) && may_put(e, from, pos, STANDING) {
                     game::place(e, pos);
                     orient(e, rot, true);
                 }
@@ -270,6 +271,7 @@ impl Wheels {
                     if game::player().is_none_or(|p| distance(pos, game::position(p)) < WHOLE.load(Relaxed) as f32) {
                         game::whole(e);
                     }
+                    BORN.may(e);
                     (self.entity, self.fresh, self.made_at) = (Some(e), Some(now + REST_MS), now);
                 }
             }
@@ -302,6 +304,28 @@ impl Wheels {
     }
 }
 
+static BORN: game::Seldom = game::Seldom::new(REST_MS);
+
+pub fn occupied(e: Entity) -> bool {
+    BORN.did(e) || crate::paint::busy(e) || !ready(e) || game::player().and_then(game::entering).is_some_and(|c| c.0 == e)
+}
+
+const STANDING: f32 = 2.0;
+
+fn may_put(e: Entity, from: [f32; 3], to: [f32; 3], reach: f32) -> bool {
+    static ASKED: game::Seldom = game::Seldom::new(200.0);
+    if !ASKED.may(e) || !ready(e) || game::collided(e) && !game::asleep(e) {
+        return false;
+    }
+    places::look();
+    !places::crowded(e, &[from, to], reach)
+}
+
+fn in_the_way(here: [f32; 3], ahead: [f32; 3], spot: [f32; 3]) -> bool {
+    let soon: [f32; 3] = std::array::from_fn(|i| here[i] + (ahead[i] - here[i]) * (0.7 / 3.0));
+    distance(here, ahead) > 3.0 * 5.0 && passes(spot, here, soon) < 7.0
+}
+
 pub static EXACT: AtomicU32 = AtomicU32::new(0);
 pub static SMOOTHED: AtomicU32 = AtomicU32::new(0);
 pub static PLACED: AtomicU32 = AtomicU32::new(0);
@@ -319,11 +343,15 @@ static WANTED: std::sync::LazyLock<std::sync::Mutex<HashMap<(u64, u64), Wanted>>
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 fn nearby(player: [f32; 3], from: [f32; 3], to: [f32; 3]) -> bool {
+    passes(player, from, to) < PLACE_NEAR
+}
+
+fn passes(spot: [f32; 3], from: [f32; 3], to: [f32; 3]) -> f32 {
     let delta: [f32; 3] = std::array::from_fn(|i| to[i] - from[i]);
     let square = delta.iter().map(|x| x * x).sum::<f32>();
-    let along = (0..3).map(|i| (player[i] - from[i]) * delta[i]).sum::<f32>();
+    let along = (0..3).map(|i| (spot[i] - from[i]) * delta[i]).sum::<f32>();
     let t = (along / square.max(0.0001)).clamp(0.0, 1.0);
-    distance(player, std::array::from_fn(|i| from[i] + delta[i] * t)) < PLACE_NEAR
+    distance(spot, std::array::from_fn(|i| from[i] + delta[i] * t))
 }
 
 fn ready(e: Entity) -> bool {
@@ -403,6 +431,11 @@ pub fn place_wanted() {
             SMOOTHED.fetch_add(1, Relaxed);
             continue;
         }
+        static LATELY: game::Seldom = game::Seldom::new(400.0);
+        if !LATELY.may(w.e) {
+            game::push(w.e, std::array::from_fn(|i| w.vel[i] + (gap[i] * 2.0).clamp(-6.0, 6.0)));
+            continue;
+        }
         game::call("SET_ENTITY_COORDS_NO_OFFSET", &[w.e.lo, w.e.hi, game::xy(p), game::f(p[2]), 1, 0, 0, game::f(-1.0)]);
         orient(w.e, w.rot, true);
         game::push(w.e, w.vel);
@@ -435,7 +468,7 @@ struct Turn {
 static TURN: std::sync::Mutex<Vec<Turn>> = std::sync::Mutex::new(Vec::new());
 
 fn wheels(e: Entity, rot: [f32; 3], vel: [f32; 3]) {
-    if !crate::world::steerable(e) || theirs::ours_drives(e) { return }
+    if !crate::world::steerable(e) || theirs::ours_drives(e) || game::floats(e) { return }
     let (yaw, now) = (rot[2], std::time::Instant::now());
     let ahead = vel[1] * yaw.cos() - vel[0] * yaw.sin();
     let mut turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,8 +491,11 @@ fn wheels(e: Entity, rot: [f32; 3], vel: [f32; 3]) {
     } else if ahead.abs() > 1.0 {
         game::call("SET_VEHICLE_STEER_BIAS", &[e.lo, e.hi, game::f(t.bias)]);
     }
-    game::call("SET_VEHICLE_BURNOUT", &[e.lo, e.hi, 0]);
-    game::call("SET_VEHICLE_HANDBRAKE", &[e.lo, e.hi, 0]);
+    // The first reads a part of the car without looking whether it has one (4A9ED3F; larp-coop warns of it for boats).
+    if t.road {
+        game::call("SET_VEHICLE_BURNOUT", &[e.lo, e.hi, 0]);
+        game::call("SET_VEHICLE_HANDBRAKE", &[e.lo, e.hi, 0]);
+    }
 }
 
 fn straighten() {
@@ -478,6 +514,9 @@ fn drive_from(e: Entity, pos: [f32; 3], rot: [f32; 3], vel: [f32; 3], player: [f
     let here = places::position(e);
     let near = nearby(player, here, pos);
     NEAR.fetch_add(u32::from(near), Relaxed);
+    if (distance(vel, [0.0; 3]) > 0.5 || distance(here, pos) > 1.0) && game::floats(e) {
+        game::weigh_anchor(e);
+    }
     if EXACT.load(Relaxed) != 0 && distance(vel, [0.0; 3]) > 0.5 && !near {
         if let Some((history, _)) = steering { *history = Default::default(); }
         game::wake(e);
@@ -495,17 +534,21 @@ fn drive_from(e: Entity, pos: [f32; 3], rot: [f32; 3], vel: [f32; 3], player: [f
     };
     if motion == Push::Rest {
         let turned = !near && faces_otherwise(game::rotation(e), rot);
-        if turned && ready(e) {
+        if turned && may_put(e, here, here, STANDING) {
             game::rotate(e, rot);
         }
         return !turned;
     }
     let jump = motion == Push::Jump || (!near && distance(here, pos) > 2.5 && game::asleep(e) && !game::road_there(e));
     if jump && !near {
-        if !ready(e) { return false }
-        game::place(e, pos);
-        orient(e, rot, true);
-        game::push(e, vel);
+        let moves = distance(vel, [0.0; 3]) > 0.5;
+        if may_put(e, here, pos, if moves { CONTACT } else { STANDING }) {
+            game::place(e, pos);
+            orient(e, rot, true);
+            game::push(e, vel);
+        } else if moves && ready(e) {
+            game::push(e, vel);
+        }
         return false;
     }
     game::wake(e);
@@ -526,6 +569,13 @@ fn drive_from(e: Entity, pos: [f32; 3], rot: [f32; 3], vel: [f32; 3], player: [f
     false
 }
 
+fn ahead_of(me: Entity, mine: Option<(Entity, i32)>) -> [f32; 3] {
+    let at = game::position(me);
+    let Some((car, _)) = mine else { return at };
+    let (far, (sin, cos)) = (game::speed(car) * 3.0, game::rotation(car)[2].sin_cos());
+    [at[0] - sin * far, at[1] + cos * far, at[2]]
+}
+
 #[derive(Default)]
 pub struct FriendCar {
     wheels: Wheels,
@@ -535,6 +585,7 @@ pub struct FriendCar {
     pub presets: Heard,
     since: Option<f64>,
     ridden: Option<(f64, bool)>,
+    blocked: Option<f64>,
 }
 
 impl FriendCar {
@@ -608,9 +659,15 @@ impl FriendCar {
                 if !self.wheels.busy() && !self.presets.friend_ready(r.model, *self.since.get_or_insert(now), now) {
                     return None;
                 }
+                if !self.wheels.busy() && in_the_way(game::position(me), ahead_of(me, mine), r.pos)
+                    && now - *self.blocked.get_or_insert(now) < 1500.0
+                {
+                    return None;
+                }
+                self.blocked = None;
                 self.wheels.preset = self.presets.of_friend(r.model);
                 self.id = r.id;
-                self.wheels.make(now, r.model, r.pos, 0.0);
+                self.wheels.make(now, r.model, r.pos, r.rot[2]);
                 self.entity()?;
                 self.ours = true;
             }
@@ -718,6 +775,9 @@ impl Sender {
         let (mut moving, mut standing) = (Vec::new(), Vec::new());
         for e in game::vehicles() {
             let pos = places::position(e);
+            if moored(e) {
+                continue;
+            }
             let (to_me, to_friend) = (distance(pos, me), distance(pos, friend));
             let shown = self.ids.get(&e).is_some_and(|k| k.sent);
             let far = if mine_only { to_me } else { to_me.min(to_friend) };
@@ -858,6 +918,7 @@ struct Shown {
     driver_retry: f64,
     seen: bool,
     sit_at: Option<f64>,
+    sat: u32,
     twin: Option<(Entity, [f32; 3])>,
     beside: Option<Entity>,
     rests: Option<Rests>,
@@ -1059,6 +1120,10 @@ impl Own {
             if far > OWN_AROUND {
                 continue;
             }
+            if moored(e) {
+                self.bring_back_gently(now, e);
+                continue;
+            }
             if me.is_some_and(|m| on_my_side(distance(pos, m), far, true)) {
                 self.bring_back_gently(now, e);
                 continue;
@@ -1215,6 +1280,9 @@ fn nearest_eligible(all: &[Nearby], at: [f32; 3], mut eligible: impl FnMut(Entit
 fn takeable(e: Entity, model: u64, me: Entity) -> bool {
     game::model(e) == model && !game::in_story(e)
         && !(DRIVER..8).filter_map(|n| game::in_seat(e, n)).any(|p| p == me || game::is_player(p))
+        && !in_use(e) && !game::dead(e) && ready(e) && !game::collided(e) && !crate::damage::loose(e)
+        && game::in_seat(e, DRIVER).is_none_or(game::steady)
+        && held_by(Around { drifts: false, ..around(e, false, None) }).is_none()
 }
 
 fn choose(room: bool, wanting: &[&Shown], ahead: [f32; 3], takes: impl Fn(&Shown) -> bool) -> Option<u16> {
@@ -1230,6 +1298,12 @@ fn choose(room: bool, wanting: &[&Shown], ahead: [f32; 3], takes: impl Fn(&Shown
 
 fn empty(e: Entity) -> bool {
     (DRIVER..8).all(|seat| game::in_seat(e, seat).is_none())
+}
+
+/// A boat with nobody in it: each game keeps its own. Its place fills again as soon as it is empty (seen by
+/// FasterMP), so they were taken away and made over and over.
+fn moored(e: Entity) -> bool {
+    game::floats(e) && empty(e)
 }
 
 fn vacant(all: &[Nearby], at: [f32; 3], mut reserved: impl FnMut(Entity) -> bool) -> Vec<(Entity, u64, [f32; 3])> {
@@ -1303,7 +1377,7 @@ impl Fleet {
                 Some(_) => {}
                 None if !room => {}
                 None => {
-                    let shown = Shown { car, correction: [0.0; 3], stamp: t.time, heard: now, since: now, wheels: Wheels::default(), driver: None, making: None, making_for: Wait::default(), driver_retry: 0.0, seen: false, sit_at: None, twin: None, beside: None, rests: None };
+                    let shown = Shown { car, correction: [0.0; 3], stamp: t.time, heard: now, since: now, wheels: Wheels::default(), driver: None, making: None, making_for: Wait::default(), driver_retry: 0.0, seen: false, sit_at: None, sat: 0, twin: None, beside: None, rests: None };
                     self.cars.insert(shown.car.id, shown);
                 }
             }
@@ -1464,7 +1538,7 @@ impl Fleet {
         }
         if !paced && !wait && !self.busy() && now >= self.next_at {
             let wanting: Vec<&Shown> = self.cars.values().filter(|s| s.car.id != held && !s.making() && s.wants(now) && (s.wheels.entity.is_some() || made() < most)
-                && now - s.heard < FORGET_MS && (s.wheels.entity.is_some() || distance(s.car.pos, ahead) < MAKE_FAR && self.presets.ready(s.car.id, s.car.model, s.since, now))).collect();
+                && now - s.heard < FORGET_MS && (s.wheels.entity.is_some() || distance(s.car.pos, ahead) < MAKE_FAR && !in_the_way(here, ahead, s.due(now)) && self.presets.ready(s.car.id, s.car.model, s.since, now))).collect();
             let used = std::cell::LazyCell::new(|| {
                 places::look();
                 mine.into_iter().chain(self.cars.values().filter_map(|s| s.wheels.entity.or(s.twin.map(|t| t.0)))).collect::<HashSet<Entity>>()
@@ -1581,7 +1655,7 @@ impl Fleet {
         neighbours(&mut all);
         for car in all {
             let Some(s) = self.cars.get_mut(&car.id) else { continue };
-            if let Some(o) = car.other.filter(|o| s.beside != Some(*o)) {
+            if let Some(o) = car.other.filter(|o| s.beside != Some(*o) && game::alive(car.e) && game::alive(*o)) {
                 game::pass_through(car.e, o);
             }
             s.beside = car.other;
@@ -1662,7 +1736,7 @@ impl Shown {
         }
         let Some(e) = self.wheels.entity else {
             if start || self.wheels.busy() {
-                self.wheels.make(now, c.model, pos, 0.0);
+                self.wheels.make(now, c.model, pos, c.rot[2]);
             }
             return;
         };
@@ -1690,12 +1764,13 @@ impl Shown {
         if let Some(d) = self.driver.filter(|d| self.sit_at.is_some_and(|at| now >= at) && !in_use(e) && game::steady(*d)) {
             self.sit_at = Some(now + 500.0);
             if game::in_seat(e, DRIVER) == Some(d) {
-                self.sit_at = None;
+                (self.sit_at, self.sat) = (None, 0);
                 game::visible(d, true);
                 self.seen = true;
             } else if game::in_seat(e, DRIVER).is_none() {
                 game::sit(d, e, DRIVER);
-                self.sit_at = Some(now + 100.0);
+                self.sit_at = Some(now + 100.0 * f64::from(1u32 << self.sat.min(6)));
+                self.sat += 1;
             }
         }
         if let Some(d) = self.driver.filter(|_| self.seen)
@@ -1719,6 +1794,8 @@ impl Shown {
 
 #[cfg(test)]
 mod costs;
+#[cfg(test)]
+mod drive;
 
 #[cfg(test)]
 mod tests {
@@ -2025,6 +2102,56 @@ mod tests {
         assert!(nearby(me, me, car));
         assert!(!nearby(me, car, car));
         assert!(!nearby(me, car, [40.0, 60.0, 0.0]));
+    }
+
+    #[test]
+    fn nothing_is_made_where_the_player_drives_in_the_next_moment() {
+        let here = [0.0; 3];
+        let at = |speed: f32| [0.0, speed * 3.0, 0.0];
+        assert!(in_the_way(here, at(60.0), [2.0, 40.0, 0.0]));
+        assert!(in_the_way(here, at(20.0), [0.0, 15.0, 0.0]));
+        assert!(!in_the_way(here, at(60.0), [0.0, 60.0, 0.0]));
+        assert!(!in_the_way(here, at(60.0), [8.0, 20.0, 0.0]));
+        assert!(!in_the_way(here, at(60.0), [0.0, -10.0, 0.0]));
+        assert!(!in_the_way(here, at(3.0), [0.0, 2.0, 0.0]) && !in_the_way(here, here, here));
+        assert!(!in_the_way(here, [f32::NAN; 3], here));
+    }
+
+    #[test]
+    fn a_car_isnt_put_into_another_nor_in_the_middle_of_a_crash() {
+        use game::pretend::{self, Thing};
+        let _game = pretend::start();
+        let add = |x: f32, hit| pretend::add(Thing { car: true, pos: [x, 0.0, 0.0], hit, ..Default::default() });
+        let (a, crashing, _stands) = (add(0.0, 0.0), add(50.0, f64::MAX), add(100.0, 0.0));
+        let next = || { pretend::step(300.0); game::FRAME.fetch_add(1, Relaxed); };
+        assert!(may_put(a, [0.0; 3], [20.0, 0.0, 0.0], CONTACT));
+        assert!(!may_put(a, [0.0; 3], [20.0, 0.0, 0.0], CONTACT), "asked again at once");
+        next();
+        assert!(!may_put(a, [0.0; 3], [97.0, 0.0, 0.0], CONTACT), "driving, into one that stands");
+        next();
+        assert!(may_put(a, [0.0; 3], [97.0, 0.0, 0.0], STANDING), "parked beside it");
+        next();
+        assert!(!may_put(a, [0.0; 3], [99.0, 0.0, 0.0], STANDING));
+        assert!(!may_put(crashing, [50.0, 0.0, 0.0], [60.0, 0.0, 0.0], CONTACT));
+    }
+
+    #[test]
+    fn two_cars_that_are_gone_arent_told_to_pass_through_each_other() {
+        use game::pretend::{self, Thing};
+        let _game = pretend::start();
+        let mut f = Fleet::default();
+        for id in [1u16, 2] {
+            let e = pretend::add(Thing { car: true, pos: [f32::from(id), 0.0, 0.0], ..Default::default() });
+            f.hear(Traffic { time: 1, cars: vec![Car { id, model: 5, ..Car::default() }] }, 0.0);
+            f.received = 0;
+            f.cars.get_mut(&id).unwrap().wheels = Wheels { entity: Some(e), model: 5, ..Wheels::default() };
+        }
+        f.keep_apart();
+        assert!(pretend::with(|w| w.calls.remove("SET_ENTITY_NO_COLLISION_ENTITY")).is_some());
+        f.cars.values_mut().for_each(|s| s.beside = None);
+        f.copies().map(|c| c.1).collect::<Vec<_>>().into_iter().for_each(pretend::remove);
+        f.keep_apart();
+        pretend::with(|w| assert!(!w.calls.contains_key("SET_ENTITY_NO_COLLISION_ENTITY") && w.odd.is_empty(), "{:?}", w.odd));
     }
 
     #[test]

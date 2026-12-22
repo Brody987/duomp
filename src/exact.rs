@@ -62,6 +62,10 @@ impl Exact {
         if !p.iter().all(|v| v.is_finite()) {
             return Ok(false);
         }
+        let turn = crate::patch::step::turn();
+        if !turn.clear {
+            return Ok(false);
+        }
         // SAFETY: `open` checked the functions; the C side looks the character up and catches faults.
         let r = crate::game::watched("exact place", || unsafe { exact_place(self.base, &e, p[0], p[1], p[2]) }, |r| *r >= 0);
         r.filter(|r| *r >= 0).map(|r| r == 1).ok_or(())

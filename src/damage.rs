@@ -583,6 +583,9 @@ struct Near {
 
 pub trait World {
     fn alive(&mut self, e: Entity) -> bool;
+    fn occupied(&mut self, _: Entity) -> bool {
+        false
+    }
     fn place(&mut self, e: Entity) -> (Place, Place);
     fn about(&mut self, e: Entity) -> Option<Place> {
         self.alive(e).then(|| self.place(e).0)
@@ -1049,6 +1052,10 @@ impl Damage {
                 return;
             }
         }
+        if w.occupied(e) {
+            h.meet(e).at = now;
+            return;
+        }
         let have = w.parts(e);
         let calm = self.near.iter().all(|n| n.entity != e || now - n.touched.max(n.blown) > 1500.0);
         let orders = h.step(now, e, have, calm);
@@ -1184,6 +1191,9 @@ impl World for Game {
     fn alive(&mut self, e: Entity) -> bool {
         game::alive(e)
     }
+    fn occupied(&mut self, e: Entity) -> bool {
+        crate::cars::occupied(e)
+    }
     fn place(&mut self, e: Entity) -> (Place, Place) {
         (game::position(e), game::rotation(e))
     }
@@ -1317,6 +1327,7 @@ mod tests {
         kicks: u32,
         driven: u32,
         sets: u32,
+        occupied: HashSet<Entity>,
     }
 
     impl Sim {
@@ -1341,6 +1352,7 @@ mod tests {
 
     impl World for Sim {
         fn alive(&mut self, e: Entity) -> bool { self.cars.contains_key(&e) }
+        fn occupied(&mut self, e: Entity) -> bool { self.occupied.contains(&e) }
         fn place(&mut self, e: Entity) -> (Place, Place) { (self.cars[&e].pos, [0.0; 3]) }
         fn model(&mut self, _: Entity) -> u64 { 7 }
         fn health(&mut self, e: Entity) -> [f32; 3] { self.cars[&e].parts.health }
@@ -1609,6 +1621,20 @@ mod tests {
             assert_eq!((t.sim[1].at(2).parts, t.sim[1].fixed), (Parts::default(), 1));
             assert_eq!(t.sim[0].at(1).parts, Parts::default());
         }
+    }
+
+    #[test]
+    fn nothing_is_broken_off_a_car_still_being_made_and_all_of_it_later() {
+        let mut t = drivers(false);
+        t.sim[1].occupied.insert(car(2));
+        t.frames(30, both_drive);
+        t.sim[0].at(1).parts = Parts { health: [0.4, 0.8, 1.0], doors: 1, tyres: 2, glass: 4, fire: false };
+        t.frames(200, both_drive);
+        assert_eq!((t.sim[1].at(2).parts, t.sim[1].sets), (Parts::default(), 0));
+        t.sim[1].occupied.clear();
+        t.frames(200, both_drive);
+        let got = t.sim[1].at(2).parts;
+        assert!((got.health[0] - 0.4).abs() < 0.01 && got.doors == 1 && got.tyres == 2 && got.glass == 4, "{got:?}");
     }
 
     #[test]

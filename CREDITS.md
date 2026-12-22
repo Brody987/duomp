@@ -12,7 +12,7 @@ Based on GotTwoApples by TideOPL and contributors: https://github.com/TideOPL/Go
 | [larp-coop](https://github.com/d1ll3x3/larp-coop) | GPL-3.0-or-later | steering check, aiming crash, reloads, being in cover |
 | [gta6coop](https://github.com/TalonEye/gta6coop) | GPL-3.0-or-later | the names of the missions' scripts, aiming crash |
 | [VI:MP](https://github.com/VI-MP/VI-MP) | GPL-3.0 | finding thrown weapons, full speed |
-| [AmericasM](https://github.com/Vonsek/AmericasM) | AGPL | snapshot and car checks (studied, written from scratch) |
+| [AmericasM](https://github.com/Vonsek/AmericasM) | AGPL | snapshot and car checks, places the game crashes at (studied, written from scratch) |
 | [LuzLink](https://github.com/acuteflower/luzlink) | MIT, see LICENSE-LuzLink.txt | gun lights and parts, falling over, door numbers |
 | [Kerosene](https://github.com/ACDevkit/Kerosene) | MIT, see LICENSE-Kerosene.txt | outfit lists, car paint and parts, police and taxi kits, sitting and emotes, ending the police search |
 | [SixMP](https://sixmp.online) | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | the times in its research note "driverless cars" (through FasterMP, no code) |

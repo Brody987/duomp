@@ -308,6 +308,11 @@ fn call_it(name: &'static str, args: &[u64]) -> [u64; 2] {
         log(&format!("first {name}"));
     }
     let _giving = gives_a_task(name).then(crate::patch::tasks::giving).flatten();
+    let _turn = if crate::patch::step::changes(name) {
+        Some(crate::patch::step::turn())
+    } else {
+        crate::patch::events::deletes(name).then(crate::patch::step::turn_events)
+    };
     watched(name, || run(name, args), |r| *r != [0; 2]).unwrap_or_default()
 }
 
@@ -407,17 +412,9 @@ pub fn switching() -> bool {
 }
 
 pub fn place(e: Entity, p: [f32; 3]) {
-    if entering(e).is_some() || is_broken(ENTERING) {
+    static LATELY: Seldom = Seldom::new(400.0);
+    if !real(p) || entering(e).is_some() || is_broken(ENTERING) || !LATELY.may(e) {
         return;
-    }
-    static LATELY: std::sync::Mutex<Vec<(Entity, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
-    {
-        let mut lately = LATELY.lock().unwrap_or_else(|e| e.into_inner());
-        lately.retain(|l| l.1.elapsed().as_millis() < 400);
-        if lately.iter().any(|l| l.0 == e) {
-            return;
-        }
-        lately.push((e, std::time::Instant::now()));
     }
     when_still(e, TELEPORT, &[e.lo, e.hi, xy(p), f(p[2]), 1, 0, 0, f(-1.0)]);
 }
@@ -460,6 +457,10 @@ fn when_still(of: Entity, name: &'static str, with: &[u64]) {
     }
 }
 
+fn seated(e: Entity) -> bool {
+    entering(e).is_some() || ask("IS_ENTITY_A_PED", e, false) && in_vehicle(e)
+}
+
 pub fn held_calls() {
     let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
     if held.is_empty() {
@@ -488,11 +489,14 @@ pub fn held_calls() {
         if OUT.contains(&name) && with.len() > 3 && !alive(Entity { lo: with[2], hi: with[3] }) {
             continue;
         }
+        if name == TELEPORT && seated(of) {
+            continue;
+        }
         call(name, &with);
     }
 }
 pub fn face(e: Entity, heading: f32) {
-    static LATELY: Seldom = Seldom(std::sync::Mutex::new(Vec::new()), 100);
+    static LATELY: Seldom = Seldom::new(100.0);
     if !LATELY.may(e) {
         return;
     }
@@ -673,7 +677,7 @@ fn has_seat(seat: i32, passengers: Option<i32>) -> bool {
 fn can_sit(e: Entity, car: Entity, seat: i32) -> bool {
     let passengers = || exists("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS").then(|| call("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[car.lo, car.hi])[0] as i32);
     let ok = alive(car) && has_seat(seat, passengers()) && in_seat(car, seat).is_none_or(|p| p == e) && !blind();
-    static TOLD: Seldom = Seldom(std::sync::Mutex::new(Vec::new()), 5000);
+    static TOLD: Seldom = Seldom::new(5000.0);
     if !ok && TOLD.may(car) {
         note(&format!("seats: seat {seat} isn't there or is taken: not put into it"));
     }
@@ -814,23 +818,44 @@ pub fn rotation(e: Entity) -> [f32; 3] {
     let r = call("GET_ENTITY_ROTATION", &[e.lo, e.hi, 2]);
     [unf(r[0]), unf(r[0] >> 32), unf(r[1])]
 }
-struct Seldom(std::sync::Mutex<Vec<(Entity, std::time::Instant)>>, u128);
+pub struct Seldom(std::sync::Mutex<Vec<(Entity, f64)>>, f64);
 
 impl Seldom {
-    fn may(&self, e: Entity) -> bool {
+    pub const fn new(ms: f64) -> Seldom {
+        Seldom(std::sync::Mutex::new(Vec::new()), ms)
+    }
+    pub fn may(&self, e: Entity) -> bool {
+        let now = clock_ms();
         let mut lately = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        lately.retain(|l| l.1.elapsed().as_millis() < self.1);
+        lately.retain(|l| now - l.1 < self.1);
         let may = lately.iter().all(|l| l.0 != e);
         if may {
-            lately.push((e, std::time::Instant::now()));
+            lately.push((e, now));
         }
         may
     }
+    pub fn did(&self, e: Entity) -> bool {
+        let now = clock_ms();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.0 == e && now - l.1 < self.1)
+    }
+}
+
+fn clock_ms() -> f64 {
+    #[cfg(test)]
+    if let Some(t) = pretend::time() {
+        return t.1;
+    }
+    static BEGAN: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    BEGAN.elapsed().as_secs_f64() * 1000.0
+}
+
+fn real(v: [f32; 3]) -> bool {
+    v.iter().all(|v| v.is_finite())
 }
 
 pub fn rotate(e: Entity, r: [f32; 3]) {
-    static LATELY: Seldom = Seldom(std::sync::Mutex::new(Vec::new()), 400);
-    if !LATELY.may(e) {
+    static LATELY: Seldom = Seldom::new(400.0);
+    if !real(r) || !LATELY.may(e) {
         return;
     }
     call("SET_ENTITY_ROTATION", &[e.lo, e.hi, xy(r), f(r[2]), 2, 1]);
@@ -848,19 +873,22 @@ pub fn asleep(e: Entity) -> bool {
 }
 
 pub fn wake(e: Entity) {
-    static LATELY: Seldom = Seldom(std::sync::Mutex::new(Vec::new()), 100);
+    static LATELY: Seldom = Seldom::new(100.0);
     if ask("IS_ENTITY_STATIC", e, false) && LATELY.may(e) {
         tell("ACTIVATE_PHYSICS", &[e.lo, e.hi]);
     }
 }
 pub fn spin(e: Entity, v: [f32; 3]) -> bool {
     let can = exists("SET_ENTITY_ANGULAR_VELOCITY");
-    if can {
+    if can && real(v) {
         call("SET_ENTITY_ANGULAR_VELOCITY", &[e.lo, e.hi, xy(v), f(v[2])]);
     }
     can
 }
 pub fn push(e: Entity, v: [f32; 3]) {
+    if !real(v) {
+        return;
+    }
     call("SET_ENTITY_VELOCITY", &[e.lo, e.hi, xy(v), f(v[2])]);
 }
 pub fn engine_on(car: Entity) {
@@ -955,7 +983,9 @@ pub fn let_go(car: Entity, driver: Option<Entity>, speed: f32) {
         call("SET_ENTITY_INVINCIBLE", &[d.lo, d.hi, 0]);
         call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &[d.lo, d.hi, 0]);
         visible(d, true);
-        tell("TASK_VEHICLE_DRIVE_WANDER", &[d.lo, d.hi, car.lo, car.hi, f(speed.max(10.0)), 786_603, 0]);
+        if !floats(car) {
+            tell("TASK_VEHICLE_DRIVE_WANDER", &[d.lo, d.hi, car.lo, car.hi, f(speed.max(10.0)), 786_603, 0]);
+        }
         let h = Held([d.lo, d.hi]);
         call("SET_ENTITY_AS_NO_LONGER_NEEDED", &[h.0.as_ptr() as u64]);
     }
@@ -1104,6 +1134,38 @@ pub fn hold_controls() {
 pub fn vehicle_model(model: u64) -> bool {
     let ask = |name: &'static str| !exists(name) || yes(call(name, &[model]));
     model != 0 && ask("IS_MODEL_IN_CDIMAGE") && ask("IS_MODEL_A_VEHICLE")
+}
+
+pub fn floats(e: Entity) -> bool {
+    static KNOWN: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
+    const BOAT: &str = "IS_THIS_MODEL_A_BOAT";
+    let model = model(e);
+    if model == 0 || !exists(BOAT) {
+        return false;
+    }
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = known.iter().find(|k| k.0 == model) {
+        return k.1;
+    }
+    let is = yes(call(BOAT, &[model]));
+    if known.len() < 1000 && !is_broken(BOAT) {
+        known.push((model, is));
+    }
+    is
+}
+/// The game anchors a boat nobody of its own steers, or one far from the camera, and again whenever it stops:
+/// its speed is ignored then, and a copy sat where it was while its owner went on (measured by FasterMP,
+/// GPL-3.0-or-later). Both functions look themselves whether it is a boat and has an anchor (5E8B8E0, 4AA3890).
+pub fn weigh_anchor(e: Entity) {
+    static LATELY: Seldom = Seldom::new(500.0);
+    const ANCHOR: &str = "SET_BOAT_ANCHOR";
+    if !exists(ANCHOR) || !still(e) || !LATELY.may(e) {
+        return;
+    }
+    call(ANCHOR, &[e.lo, e.hi, 0]);
+    if exists("SET_BOAT_LOW_LOD_ANCHOR_DISTANCE") {
+        call("SET_BOAT_LOW_LOD_ANCHOR_DISTANCE", &[e.lo, e.hi, f(9999.0)]);
+    }
 }
 
 pub const LUCIA: u64 = 0x6B13_B6B4_3F95_9856;
@@ -1324,6 +1386,13 @@ fn look(task: u64) -> Option<(bool, Option<Entity>)> {
 impl Creating {
     pub fn poll(&self) -> Created {
         let task = match *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            #[cfg(test)]
+            Asked::Waiting { wrapper, with } if pretend::exists().is_some() => {
+                let car = wrapper != 0x18247;
+                let (at, z, heading) = if car { (with[4], with[5], with[6]) } else { (with[1], with[2], with[3]) };
+                let made = pretend::make(std::sync::Arc::as_ptr(&self.0) as usize, car, self.1, [unf(at), unf(at >> 32), unf(z)], unf(heading));
+                return made.map_or(Created::Waiting, Created::Done);
+            }
             Asked::Waiting { .. } => return Created::Waiting,
             Asked::Refused => return Created::Failed,
             Asked::Running { task, .. } => task,
@@ -1681,6 +1750,31 @@ mod tests {
         assert_eq!(left(INTO), [(1, "SET_ENTITY_COORDS_NO_OFFSET"), (2, "SET_PED_INTO_VEHICLE")]);
         assert_eq!(left(OUT).len(), 3);
         assert_eq!(left(&[]), [(2, "SET_PED_INTO_VEHICLE")]);
+    }
+
+    #[test]
+    fn a_place_or_speed_that_is_no_number_never_reaches_the_game() {
+        let _game = pretend::start();
+        let car = pretend::add(pretend::Thing { car: true, ..Default::default() });
+        for bad in [f32::NAN, f32::INFINITY] {
+            place(car, [0.0, bad, 0.0]);
+            rotate(car, [bad, 0.0, 0.0]);
+            push(car, [0.0, 0.0, bad]);
+            spin(car, [bad; 3]);
+        }
+        pretend::with(|w| assert!(w.odd.is_empty() && !w.calls.keys().any(|k| k.starts_with("SET_")), "{:?}", w.calls));
+        push(car, [1.0; 3]);
+        assert_eq!(pretend::with(|w| w.all[&car].vel), [1.0; 3]);
+    }
+
+    #[test]
+    fn whoever_got_into_a_car_since_isnt_warped_out_of_it() {
+        let _game = pretend::start();
+        let who = pretend::add(pretend::Thing::default());
+        assert!(!seated(who));
+        let car = pretend::add(pretend::Thing { car: true, ..Default::default() });
+        pretend::with(|w| w.all.get_mut(&car).unwrap().seats[2] = who);
+        assert!(seated(who) && !seated(car));
     }
 
     #[test]

@@ -217,7 +217,7 @@ pub fn turn(from: [f32; 3], to: [f32; 3], share: f32) -> [f32; 3] {
 
 pub fn spin(from: [f32; 3], to: [f32; 3]) -> Option<[f32; 3]> {
     let off: [f32; 3] = std::array::from_fn(|i| wrap(to[i] - from[i]));
-    if off.iter().any(|o| o.abs() > 0.7) {
+    if off.iter().any(|o| !(o.abs() <= 0.7)) {
         return None;
     }
     let [pitch, roll, yaw] = off.map(|o| (o * 8.0).clamp(-4.0, 4.0));
@@ -308,7 +308,7 @@ impl Steering {
 pub fn chase(here: [f32; 3], pos: [f32; 3], vel: [f32; 3]) -> Push {
     let off = distance(here, pos);
     let still = distance(vel, [0.0; 3]) < 0.2;
-    if off > 12.0 || still && off > 4.0 {
+    if !(off <= 12.0) || still && off > 4.0 {
         return Push::Jump;
     }
     if still && off < 0.2 {

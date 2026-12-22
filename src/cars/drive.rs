@@ -1,0 +1,275 @@
+use super::*;
+use crate::damage::World as _;
+use crate::game::pretend::{self, Thing};
+
+struct Dice(u64);
+impl Dice {
+    fn of(&mut self, from: f32, to: f32) -> f32 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        from + (to - from) * ((self.0 >> 40) as f32 / 16_777_216.0)
+    }
+    fn once(&mut self, in_thousand: f32) -> bool {
+        self.of(0.0, 1000.0) < in_thousand
+    }
+}
+
+fn state(e: Entity) -> Option<Thing> {
+    pretend::with(|w| w.all.get(&e).cloned())
+}
+fn change(e: Entity, f: impl FnOnce(&mut Thing)) {
+    pretend::with(|w| if let Some(t) = w.all.get_mut(&e) { f(t) });
+}
+
+fn step(ms: f64) {
+    pretend::step(ms);
+    game::FRAME.fetch_add(1, Relaxed);
+}
+
+fn at(from: [f32; 3], way: f32, along: f32, beside: f32) -> [f32; 3] {
+    let (sin, cos) = way.sin_cos();
+    [from[0] - sin * along + cos * beside, from[1] + cos * along + sin * beside, from[2]]
+}
+
+struct Drive {
+    d: Dice,
+    now: f64,
+    me: Entity,
+    car: Entity,
+    way: f32,
+    speed: f32,
+    wants: f32,
+    street: Vec<Car>,
+    next: u16,
+    fleet: Fleet,
+    friend: FriendCar,
+    bin: Bin,
+    apart: bool,
+    quiet: bool,
+    silent: f64,
+    in_copy: Option<(Entity, f64)>,
+    hits: u32,
+    early: u32,
+    lost: u32,
+    nowhere: HashMap<Entity, f64>,
+}
+
+impl Drive {
+    fn new(seed: u64) -> Drive {
+        let me = pretend::with(|w| w.me);
+        let car = pretend::add(Thing { car: true, model: 90, seats: std::array::from_fn(|i| if i == 0 { me } else { Entity::default() }), ..Thing::default() });
+        let now = pretend::time().expect("a game").1;
+        Drive { d: Dice(seed), now, me, car, way: 0.0, speed: 60.0, wants: 60.0, street: Vec::new(), next: 0, fleet: Fleet::default(), friend: FriendCar::default(), bin: Bin::default(),
+            apart: false, quiet: false, silent: 0.0, in_copy: None, hits: 0, early: 0, lost: 0, nowhere: HashMap::new() }
+    }
+
+    fn here(&self) -> [f32; 3] {
+        state(self.me).expect("the player").pos
+    }
+
+    fn another(&mut self, first: bool) {
+        let along = if first { self.d.of(-300.0, 400.0) } else { self.d.of(30.0, 420.0) };
+        let lane = self.d.of(0.0, 6.0) as usize;
+        let (beside, speed) = [(0.0, 15.0), (0.5, 28.0), (-3.5, -20.0), (-7.0, -14.0), (6.0, 0.0), (8.6, 0.0)][lane];
+        self.another_at(along, beside, speed);
+    }
+
+    fn another_at(&mut self, along: f32, beside: f32, speed: f32) {
+        self.next = self.next % 60_000 + 1;
+        let (pos, driver) = (at(self.here(), self.way, along, beside), u64::from(speed != 0.0) * 1000);
+        let vel = at([0.0; 3], self.way, speed, 0.0);
+        self.street.push(Car { id: self.next, model: 1 + u64::from(self.next % 5), driver, pos, rot: [0.0, 0.0, crate::motion::wrap(if speed < 0.0 { self.way + 3.14 } else { self.way })], vel });
+    }
+
+    fn trouble(&mut self) {
+        let copies: Vec<Entity> = self.fleet.copies().map(|c| c.1).collect();
+        let some = |d: &mut Dice| (!copies.is_empty()).then(|| copies[d.of(0.0, copies.len() as f32 - 0.01) as usize]);
+        if self.d.once(3.0) && let Some(e) = some(&mut self.d) && Some(e) != self.in_copy.map(|c| c.0) {
+            pretend::remove(e);
+        }
+        if self.d.once(2.0) && let Some(e) = some(&mut self.d) && Some(e) != self.in_copy.map(|c| c.0) {
+            change(e, |t| (t.pos, t.vel, t.rot) = ([f32::NAN; 3], [f32::NAN; 3], [f32::NAN; 3]));
+        }
+        if self.d.once(3.0) && let Some(e) = some(&mut self.d) {
+            change(e, |t| t.rot[1] = 3.0);
+        }
+        if self.d.once(20.0) && !self.street.is_empty() {
+            let i = self.d.of(0.0, self.street.len() as f32 - 0.01) as usize;
+            self.next = self.next % 60_000 + 1;
+            if self.d.once(500.0) { (self.street[i].id, self.street[i].model) = (self.next, 1 + u64::from(self.next % 5)) } else { drop(self.street.swap_remove(i)) }
+        }
+        if self.d.once(30.0) && let Some(c) = self.street.iter().find(|c| c.driver != 0 && !self.fleet.making(c.id) && self.fleet.cars.get(&c.id).is_none_or(|s| s.wheels.entity.is_none())) {
+            let (pos, model, vel) = (c.pos, c.model, c.vel);
+            let who = pretend::add(Thing { pos, model: 1000, dead: self.d.once(300.0), ..Thing::default() });
+            let hit = if self.d.once(300.0) { self.now + 400.0 } else { 0.0 };
+            pretend::add(Thing { car: true, pos: [pos[0] + 1.0, pos[1], pos[2]], model, vel, hit, seats: std::array::from_fn(|i| if i == 0 { who } else { Entity::default() }), ..Thing::default() });
+        }
+        if self.d.once(1.0) {
+            self.silent = self.now + f64::from(self.d.of(200.0, 6000.0));
+        }
+        if self.d.once(1.0) {
+            self.apart = !self.apart;
+        }
+        if self.d.once(0.3) {
+            self.fleet.stop();
+        }
+        if self.d.once(5.0) {
+            self.wants = self.d.of(0.0, 60.0);
+        }
+    }
+
+    fn change_cars(&mut self) {
+        match self.in_copy {
+            Some((e, until)) if self.now >= until || state(e).is_none() => {
+                change(e, |t| t.seats[0] = Entity::default());
+                let (me, here) = (self.me, self.here());
+                change(self.car, |t| (t.seats[0], t.pos) = (me, here));
+                self.in_copy = None;
+            }
+            None if self.d.once(2.0) => {
+                let bin: Vec<Entity> = self.bin.vehicles().collect();
+                let free = self.fleet.copies().map(|c| c.1).find(|e| !bin.contains(e) && state(*e).is_some_and(|t| t.seats[0] == Entity::default() && t.pos[0].is_finite()));
+                if let Some(e) = free {
+                    let me = self.me;
+                    change(self.car, |t| (t.seats[0], t.vel) = (Entity::default(), [0.0; 3]));
+                    change(e, |t| t.seats[0] = me);
+                    self.in_copy = Some((e, self.now + f64::from(self.d.of(200.0, 5000.0))));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn frame(&mut self) {
+        let ms = if self.d.once(2.0) { self.d.of(100.0, 500.0) } else { self.d.of(8.0, 25.0) };
+        step(ms.into());
+        self.now = pretend::time().expect("a game").1;
+        let s = ms / 1000.0;
+        self.speed += (self.wants - self.speed).clamp(-15.0 * s, 12.0 * s);
+        self.way = crate::motion::wrap(self.way + self.d.of(-0.2, 0.25) * s);
+        if !self.quiet {
+            self.trouble();
+            self.change_cars();
+        }
+        let drives = self.in_copy.map_or(self.car, |c| c.0);
+        let (way, vel) = (self.way, at([0.0; 3], self.way, self.speed, 0.0));
+        change(drives, |t| (t.vel, t.rot) = (vel, [0.0, 0.0, way]));
+        let here = state(drives).expect("just seen").pos;
+        change(self.me, |t| t.pos = here);
+        for c in &mut self.street {
+            c.pos = std::array::from_fn(|i| c.pos[i] + c.vel[i] * s);
+        }
+        self.street.retain(|c| distance(c.pos, here) < 500.0);
+        while !self.quiet && self.street.len() < 60 {
+            self.another(false);
+        }
+        self.crashes(drives, here);
+        if self.now >= self.silent && self.d.once(300.0) {
+            packets(self.street.clone(), self.now).into_iter().for_each(|t| if !self.d.once(100.0) { self.fleet.hear(t, self.now) });
+        }
+        self.mod_runs(drives, here, vel);
+    }
+
+    fn crashes(&mut self, drives: Entity, here: [f32; 3]) {
+        let now = self.now;
+        let near: Vec<(Entity, Thing)> = pretend::with(|w| w.all.iter().filter(|(e, t)| t.car && **e != drives && **e != self.car && distance(t.pos, here) < 3.0).map(|(e, t)| (*e, t.clone())).collect());
+        for (e, t) in near {
+            if self.speed > 10.0 && t.born.is_some_and(|b| now - b < REST_MS) {
+                self.early += 1;
+            }
+            if t.hit <= now {
+                self.hits += 1;
+                let vel = [self.d.of(-40.0, 40.0), self.d.of(-40.0, 40.0), self.d.of(0.0, 10.0)];
+                change(e, |t| (t.hit, t.vel, t.spin) = (now + 300.0, vel, [2.0, 3.0, 1.0]));
+            }
+        }
+        let loose = pretend::with(|w| w.all.iter().filter(|(_, t)| t.car && t.hit > now - 150.0).map(|(e, _)| *e).collect());
+        crate::damage::Game { fires: false }.loose(loose);
+        pretend::with(|w| w.all.values_mut().filter(|t| t.hit > 0.0 && t.hit <= now).for_each(|t| (t.hit, t.pos[2], t.vel[2]) = (0.0, 0.0, 0.0)));
+    }
+
+    fn mod_runs(&mut self, drives: Entity, here: [f32; 3], vel: [f32; 3]) {
+        let ahead = std::array::from_fn(|i| here[i] + vel[i] * 3.0);
+        let mine = Some((drives, DRIVER));
+        let r = Ride { model: 20 + (self.now / 7000.0) as u64 % 3, pos: at(here, self.way, 14.0, 3.5), rot: [0.0, 0.0, self.way], vel, seat: -1, yours: false, id: 0 };
+        self.friend.run(self.now, self.me, mine, &r, None, &self.bin);
+        self.friend.tidy(self.now, self.me, mine, false, &mut self.bin);
+        self.fleet.gone.clear();
+        self.fleet.run(self.now, self.me, ahead, Some(drives), 0, false, u32::MAX, &HashSet::new(), &mut self.bin, self.apart);
+        (0..3).for_each(|_| self.bin.empty(self.now));
+        place_wanted();
+        let now = self.now;
+        self.nowhere.retain(|e, _| state(*e).is_some_and(|t| !t.pos[0].is_finite()));
+        for (_, e) in self.fleet.copies().filter(|c| state(c.1).is_some_and(|t| !t.pos[0].is_finite())) {
+            let since = *self.nowhere.entry(e).or_insert(now);
+            self.lost += u32::from(now - since > 20_000.0);
+        }
+    }
+}
+
+fn drive(seed: u64, frames: u32) -> Drive {
+    let mut g = Drive::new(seed);
+    (0..60).for_each(|_| g.another(true));
+    (0..frames).for_each(|_| g.frame());
+    g
+}
+
+#[test]
+fn two_people_drive_about_for_minutes_and_nothing_is_done_that_crashed_the_game() {
+    let _game = pretend::start();
+    let began = std::time::Instant::now();
+    let was = EXACT.load(Relaxed);
+    let drives = std::env::var("DRIVES").ok().and_then(|n| n.parse().ok()).unwrap_or(2);
+    for seed in 1..=drives {
+        EXACT.store(seed as u32 % 2, Relaxed);
+        let (placed, took) = (PLACED.load(Relaxed), ADOPTED.load(Relaxed));
+        let mut g = drive(seed, 5000);
+        let cars = pretend::with(|w| w.calls.get("SET_ENTITY_COORDS_NO_OFFSET").copied().unwrap_or(0));
+        let made = pretend::with(|w| w.calls.get("made").copied().unwrap_or(0));
+        println!("seed {seed}: {} hits, {} too early, {made} made, {cars} put somewhere, {} by the exact way, {} taken over, {} in the bin", g.hits, g.early, PLACED.load(Relaxed) - placed, ADOPTED.load(Relaxed) - took, g.bin.len());
+        let odd = pretend::with(|w| w.odd.clone());
+        assert!(odd.is_empty(), "seed {seed}: {odd:#?}");
+        assert!(g.hits > 10 && cars > 50 && made > 60, "nothing happened");
+        assert_eq!(g.lost, 0, "a car that was nowhere is put right again");
+        g.fleet.stop();
+        for _ in 0..3000 {
+            step(16.0);
+            g.now += 16.0;
+            g.fleet.run(g.now, g.me, g.here(), None, 0, true, 0, &HashSet::new(), &mut g.bin, false);
+            g.friend.tidy(g.now, g.me, None, true, &mut g.bin);
+            g.bin.empty(g.now);
+        }
+        assert!(g.fleet.count().0 <= 1);
+        let odd = pretend::with(|w| w.odd.clone());
+        assert!(odd.is_empty(), "seed {seed}, after the end: {odd:#?}");
+        let left = pretend::with(|w| w.all.values().filter(|t| t.born.is_some()).count());
+        assert!(left <= 3, "{left} left over");
+        pretend::with(|w| { let me = w.me; w.all.retain(|e, _| *e == me); w.order.retain(|e| *e == me); w.calls.clear() });
+    }
+    EXACT.store(was, Relaxed);
+    println!("took {:?}", began.elapsed());
+}
+
+#[test]
+fn a_street_heard_of_late_isnt_made_under_the_players_wheels() {
+    let _game = pretend::start();
+    let (mut early, mut made) = (0, 0);
+    for seed in 1..=6 {
+        let mut g = Drive::new(seed);
+        g.quiet = true;
+        for n in 0..1500 {
+            if n % 100 == 0 {
+                g.fleet.stop();
+                g.street.clear();
+                (0..5).for_each(|i| g.another_at(12.0 + 9.0 * i as f32, [0.0, 0.5, 8.6][i % 3], 0.0));
+            }
+            g.frame();
+        }
+        early += g.early;
+        made = pretend::with(|w| w.calls.get("made").copied().unwrap_or(0));
+        g.fleet.stop();
+        pretend::with(|w| { let me = w.me; w.all.retain(|e, _| *e == me); w.order.retain(|e| *e == me) });
+    }
+    println!("{made} made, {early} driven into too early");
+    assert!(made > 50, "{made}");
+    assert!(early <= 2, "{early} of {made}");
+}

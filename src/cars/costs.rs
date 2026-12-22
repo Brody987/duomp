@@ -250,3 +250,38 @@ fn all_own_cars_are_looked_at_in_every_round_as_before() {
     }
     assert!(share_of(400, 5.0) <= 25 && share_of(0, 5.0) == 1 && share_of(400, f64::MAX) == 48 && share_of(400, 0.0) == 1);
 }
+
+fn boat_trip() -> (u32, f32) {
+    let _game = pretend::start();
+    EXACT.store(1, Relaxed);
+    let e = pretend::add(Thing { pos: [300.0, 0.0, 0.0], model: pretend::BOAT, car: true, anchored: true, ..Thing::default() });
+    let (me, vel, mut worst) = (game::player().unwrap(), [0.0, 20.0, 0.0], 0.0f32);
+    pretend::asked();
+    for i in 0..12_000u32 {
+        pretend::step(5.0);
+        let pos = [300.0, i as f32 * 0.1, 0.0];
+        drive_from(e, pos, [0.0; 3], vel, game::position(me), None);
+        place_wanted();
+        if i > 400 { worst = worst.max(distance(state(e).pos, pos)); }
+    }
+    (pretend::often("SET_ENTITY_COORDS_NO_OFFSET"), worst)
+}
+#[test]
+fn a_friends_boat_comes_along_and_is_not_put_there_over_and_over() {
+    let (put, worst) = boat_trip();
+    println!("put there {put} times in a minute, {worst:.1} m off at most");
+    assert!(put <= 3 && worst < 3.0, "put there {put} times, {worst} m off");
+}
+
+#[test]
+fn moored_boats_are_each_games_own() {
+    let _game = pretend::start();
+    let boat = |sits: Option<Entity>| {
+        let mut t = Thing { pos: [30.0, 0.0, 0.0], model: pretend::BOAT, car: true, ..Thing::default() };
+        t.seats[0] = sits.unwrap_or_default();
+        pretend::add(t)
+    };
+    let (empty, sailor) = (boat(None), pretend::add(Thing::default()));
+    let (sails, parked) = (boat(Some(sailor)), pretend::add(car([40.0, 0.0, 0.0], [0.0; 3])));
+    assert!(moored(empty) && !moored(sails) && !moored(parked));
+}

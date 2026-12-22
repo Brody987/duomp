@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 const WALK: usize = 72;
 const EVENTS: usize = 73;
-const GIVING: usize = 0x8C0;
+pub(super) const GIVING: usize = 0x8C0;
 const WALKS: i32 = 64;
 const _: () = assert!(GIVING >= super::GUN + super::SLOTS * 8 && GIVING + 4 <= super::LOCKS && COUNTS + (EVENTS + 1) * 4 <= super::KEEP);
 

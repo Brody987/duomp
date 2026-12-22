@@ -104,6 +104,11 @@ struct All {
     cars: Places,
     people: Places,
 }
+#[cfg(test)]
+pub fn forget() {
+    *ALL.lock().unwrap_or_else(|e| e.into_inner()) = All { cars: Places::new(), people: Places::new() };
+}
+
 static ALL: LazyLock<Mutex<All>> = LazyLock::new(|| Mutex::new(All { cars: Places::new(), people: Places::new() }));
 
 fn time() -> (u32, f64) {
