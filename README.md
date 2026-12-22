@@ -64,6 +64,8 @@ Only keep one copy of the mod in there. If you've got an older one with a differ
 
 - **F6** opens the menu.
 - Hosting: **Create game**, then **Copy join code**, and send it to your friend privately. Anyone with the code can join you, so don't post it.
+- **New join code** makes a new one while you play, and the old one stops working. Everyone who's in stays in.
+- **Kick** (when you're hosting) throws someone out and changes the code too, so they can't come back with the old one. Both need Enter twice.
 - Joining: copy the whole code, then **Join with copied code**.
 - **Enter** opens the chat.
 - **F2** marks a spot you both can see.

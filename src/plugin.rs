@@ -29,7 +29,7 @@ use crate::weather::Weather;
 use crate::saves;
 use crate::story::Story;
 use crate::joinsave::{Loading, Step};
-use crate::link::{HOST_ID, Id, Link, Log, Role, Seat, Status, parse_code};
+use crate::link::{HOST_ID, Id, Link, Log, Order, Role, Seat, Status, parse_code};
 use crate::others::Others;
 use crate::menu::{Act, Facts, Menu, items};
 use crate::motion::{Track, distance, wrap};
@@ -243,6 +243,8 @@ struct App {
     update_said: Option<String>,
     update_at: f64,
     can_update: bool,
+    asked: Option<(Act, f64)>,
+    code_was: Option<(Option<String>, Option<String>)>,
     saves_planned: bool,
     friends_save: bool,
     rejoin: Option<String>,
@@ -278,7 +280,7 @@ impl App {
         let last_code = fs::read_to_string(dir.join(LAST_CODE)).ok().filter(|c| parse_code(c).is_ok());
         App {
             last_code, dead: [false; 2],
-            update_said: None, update_at: 0.0, can_update: crate::update::can(&dir),
+            update_said: None, update_at: 0.0, can_update: crate::update::can(&dir), asked: None, code_was: None,
             saves_said: saves::result(&dir), saves_planned: saves::planned(&dir),
             friends_save: saves::title_dir().is_ok_and(|t| saves::friends_in_use(&t)),
             rejoin: saves::rejoin(&dir), rejoin_at: None, loading_hidden: false, loading_step: None,
@@ -307,6 +309,11 @@ impl App {
     fn say_for(&mut self, ms: f64, text: &str) {
         (self.log)(&format!("menu: {text}"));
         self.note = (self.now() + ms, text.into());
+    }
+
+    fn name_at(&self, seat: Seat) -> String {
+        let name = if Some(seat.id) == self.partner { self.joined.clone() } else { self.others.name_of(seat.id) };
+        name.unwrap_or_else(|| format!("player {}", seat.id))
     }
 
     fn friend_here(&self) -> bool {
@@ -360,6 +367,8 @@ impl App {
             pvp: self.set.pvp,
             look: self.set.look,
             auto_update: self.can_update.then_some(self.set.auto_update),
+            others: if self.hosting { status.players.iter().filter(|s| s.id != HOST_ID).map(|s| (*s, self.name_at(*s))).collect() } else { Vec::new() },
+            asked: self.asked.filter(|a| self.now() - a.1 < 5000.0).map(|a| a.0),
             pvp_on: self.vitals.pvp_on(),
             allow_bring: self.set.allow_bring,
             debug: self.set.debug,
@@ -477,6 +486,11 @@ impl App {
     }
 
     fn act(&mut self, act: Act, me: Option<Entity>, status: &Status) {
+        let now = self.now();
+        if act.twice() && self.asked.take().is_none_or(|a| a.0 != act || now - a.1 >= 5000.0) {
+            self.asked = Some((act, now));
+            return;
+        }
         match act {
             Act::Create => {
                 self.go_online(Role::Host { identity: self.dir.join("host-identity.bin") });
@@ -501,7 +515,15 @@ impl App {
                 let done = status.code.as_deref().is_some_and(set_clipboard);
                 self.say(if done { "Join code copied. Paste it to your friend" } else { "Couldn't copy: try again" });
             }
+            Act::NewCode | Act::Kick(_) => {
+                let who = if let Act::Kick(seat) = act { Some((seat, self.name_at(seat))) } else { None };
+                if let Some(link) = self.link.as_ref().filter(|_| self.hosting) {
+                    link.order(who.as_ref().map_or(Order::NewCode, |w| Order::Kick(w.0)));
+                    self.code_was = Some((status.code.clone(), who.map(|w| w.1)));
+                }
+            }
             Act::Leave => {
+                self.code_was = None;
                 (self.link, self.hosting) = (None, false);
                 self.others.clear(&mut self.bin);
                 self.chat.start_over();
@@ -1214,7 +1236,18 @@ impl App {
         }
         self.stage = reached;
         let status = self.link.as_ref().map(Link::status).unwrap_or_default();
+        if let Some((was, who)) = self.code_was.take_if(|c| c.0 != status.code && status.code.is_some()) {
+            let _ = was;
+            let copied = status.code.as_deref().is_some_and(set_clipboard);
+            let end = if copied { "The new join code is copied. Old codes don't work any more" } else { "There's a new join code: Copy join code gets it. Old codes don't work any more" };
+            self.say_for(12_000.0, &who.map_or(end.to_owned(), |w| format!("Kicked {w}. {end}")));
+        }
+        if let Some(code) = status.moved.clone().filter(|c| self.last_code.as_ref() != Some(c)) {
+            let _ = fs::write(self.dir.join(LAST_CODE), &code);
+            self.last_code = Some(code);
+        }
         if status.failed {
+            self.code_was = None;
             (self.link, self.hosting) = (None, false);
             self.others.clear(&mut self.bin);
             self.forget_friend();

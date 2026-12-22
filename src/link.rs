@@ -2,7 +2,7 @@ use std::{fs, path::{Path, PathBuf}, sync::{Arc, Mutex, mpsc as std_mpsc}, time:
 
 use anyhow::{Context, Result, bail, ensure};
 use data_encoding::BASE32_NOPAD;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, endpoint::{Connection, presets}};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, endpoint::{Connection, ConnectionError, presets}};
 use tokio::{sync::{Notify, mpsc}, time::{sleep, timeout}};
 
 use crate::{handover::Desk, state::VERSION};
@@ -22,6 +22,17 @@ pub fn parse_code(text: &str) -> Result<(EndpointId, Secret)> {
         .context("that join code isn't complete: copy all of it")?;
     let id = EndpointId::from_bytes(raw[..32].try_into()?).context("that join code has a wrong letter in it")?;
     Ok((id, raw[32..].try_into()?))
+}
+
+fn keep(file: &Path, key: &SecretKey, secret: &Secret) -> Result<()> {
+    let new = file.with_extension("new");
+    fs::write(&new, [&key.to_bytes()[..], secret].concat())?;
+    fs::rename(&new, file)?;
+    Ok(())
+}
+
+fn fresh_secret() -> Secret {
+    SecretKey::generate().to_bytes()[..8].try_into().expect("eight")
 }
 
 fn identity(file: &Path) -> Result<(SecretKey, Secret)> {
@@ -50,6 +61,7 @@ pub struct Status {
     pub primary: Option<Id>,
     pub relayed: u64,
     pub refused: u64,
+    pub moved: Option<String>,
 }
 
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
@@ -152,7 +164,13 @@ pub fn read_roster(p: &[u8]) -> Option<(Vec<Seat>, Option<Id>)> {
     fine.then(|| (seats, Some(primary).filter(|&p| p != HOST_ID)))
 }
 
-pub struct Link { pub desk: Arc<Desk>, shared: Shared, out: mpsc::Sender<Vec<u8>>, inbox: std_mpsc::Receiver<(Id, Vec<u8>)>, stop: Arc<Notify> }
+#[derive(Clone, Copy, Debug)]
+pub enum Order {
+    NewCode,
+    Kick(Seat),
+}
+
+pub struct Link { orders: mpsc::UnboundedSender<Order>, pub desk: Arc<Desk>, shared: Shared, out: mpsc::Sender<Vec<u8>>, inbox: std_mpsc::Receiver<(Id, Vec<u8>)>, stop: Arc<Notify> }
 
 impl Link {
     pub fn start(role: Role, log: Log) -> Link { Link::start_with(role, log, None) }
@@ -160,6 +178,7 @@ impl Link {
     pub fn start_with(role: Role, log: Log, folder: Option<PathBuf>) -> Link {
         let shared = Shared { status: Arc::default(), log };
         let (out, outbox) = mpsc::channel(64);
+        let (orders, told) = mpsc::unbounded_channel();
         let (inlet, inbox) = std_mpsc::sync_channel(512);
         let stop = Arc::new(Notify::new());
         let desk = Arc::new(Desk::new(folder));
@@ -167,7 +186,7 @@ impl Link {
         let (s, halt) = (shared.clone(), stop.clone());
         std::thread::spawn(move || {
             let run = async {
-                let pipe = Pipe { outbox, inlet, shared: s.clone(), desk: parcels, token: game_token() };
+                let pipe = Pipe { orders: told, outbox, inlet, shared: s.clone(), desk: parcels, token: game_token() };
                 tokio::select! { r = go(role, pipe) => r, _ = halt.notified() => Ok(()) }
             };
             let done = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
@@ -184,10 +203,11 @@ impl Link {
                 (s.log)(&format!("link: stopped: {e:#}"));
             }
         });
-        Link { desk, shared, out, inbox, stop }
+        Link { orders, desk, shared, out, inbox, stop }
     }
 
     pub fn status(&self) -> Status { self.shared.status.lock().unwrap().clone() }
+    pub fn order(&self, what: Order) { let _ = self.orders.send(what); }
     pub fn send(&self, packet: Vec<u8>) { let _ = self.out.try_send(packet); }
     pub fn receive(&self) -> Option<Vec<u8>> { self.receive_from().map(|p| p.1) }
     pub fn receive_from(&self) -> Option<(Id, Vec<u8>)> { self.inbox.try_recv().ok() }
@@ -195,7 +215,7 @@ impl Link {
 
 impl Drop for Link { fn drop(&mut self) { self.stop.notify_one() } }
 
-struct Pipe { outbox: mpsc::Receiver<Vec<u8>>, inlet: std_mpsc::SyncSender<(Id, Vec<u8>)>, shared: Shared, desk: Arc<Desk>, token: u64 }
+struct Pipe { orders: mpsc::UnboundedReceiver<Order>, outbox: mpsc::Receiver<Vec<u8>>, inlet: std_mpsc::SyncSender<(Id, Vec<u8>)>, shared: Shared, desk: Arc<Desk>, token: u64 }
 
 fn route(conn: &Connection, shared: &Shared) {
     let paths = conn.paths();
@@ -207,7 +227,7 @@ fn route(conn: &Connection, shared: &Shared) {
 }
 
 impl Pipe {
-    async fn carry(&mut self, conn: &Connection, me: Id) {
+    async fn carry(&mut self, conn: &Connection, me: Id, code: &mut (EndpointId, Secret)) -> bool {
         let _bye = Bye(conn.clone());
         while self.outbox.try_recv().is_ok() {}
         {
@@ -240,6 +260,13 @@ impl Pipe {
                                 (s.players, s.primary) = (players, first);
                             }
                         }
+                        Some((HOST_ID, p)) if p.first() == Some(&crate::state::kind::SECRET) => {
+                            if let Ok(new) = Secret::try_from(&p[1..]) && new != code.1 {
+                                code.1 = new;
+                                (self.shared.log)("lobby: the host has another join code now");
+                                self.shared.status.lock().unwrap().moved = Some(self::code(code.0, &new));
+                            }
+                        }
                         Some((from, p)) => { let _ = self.inlet.try_send((from, p.to_vec())); }
                         None => {
                             dropped += 1;
@@ -255,6 +282,7 @@ impl Pipe {
         (self.shared.log)(&format!("link: ended: {why}"));
         let mut s = self.shared.status.lock().unwrap();
         (s.connected, s.ping_ms, s.route, s.players, s.primary) = (false, None, "", Vec::new(), None);
+        matches!(why, ConnectionError::ApplicationClosed(c) if c.error_code == KICKED.into())
     }
 }
 
@@ -272,12 +300,12 @@ async fn go(role: Role, pipe: Pipe) -> Result<()> {
     match role {
         Role::Host { identity: file } => {
             let (key, secret) = identity(&file)?;
-            let ep = Endpoint::builder(presets::N0).secret_key(key).alpns(vec![ALPN.to_vec()]).bind().await?;
+            let ep = Endpoint::builder(presets::N0).secret_key(key.clone()).alpns(vec![ALPN.to_vec()]).bind().await?;
             pipe.shared.status.lock().unwrap().code = Some(code(ep.id(), &secret));
             if timeout(Duration::from_secs(20), ep.online()).await.is_err() {
                 pipe.shared.say("No relay answered: check this PC's internet");
             }
-            host(ep, secret, pipe).await
+            host_kept(ep, secret, Some((file, key)), pipe).await
         }
         Role::Join { code } => {
             let (id, secret) = parse_code(&code)?;
@@ -291,27 +319,30 @@ const OK: u8 = 1;
 const WRONG_CODE: u8 = 0;
 const WRONG_VERSION: u8 = 2;
 const FULL: u8 = 3;
+const KICKED: u32 = 2;
 
-async fn let_in(conn: &Connection, secret: &Secret, hub: &Mutex<Hub>) -> Result<Seat> {
+async fn let_in(conn: &Connection, hub: &Mutex<Hub>) -> Result<Seat> {
     let (mut send, mut recv) = conn.accept_bi().await?;
-    let mut got = [0; 18];
-    recv.read_exact(&mut got[..10]).await?;
-    let same = got[2..10].iter().zip(secret).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
-    let mut answer = if !same { WRONG_CODE } else if got[..2] != VERSION.to_le_bytes() { WRONG_VERSION } else { OK };
+    let mut got = [0; 10];
+    recv.read_exact(&mut got).await?;
+    let same = |h: &Hub| got[2..10].iter().zip(&h.secret).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
+    let mut answer = if !same(&hub.lock().unwrap()) { WRONG_CODE } else if got[..2] != VERSION.to_le_bytes() { WRONG_VERSION } else { OK };
+    let mut token = [0; 8];
     if answer == OK {
-        recv.read_exact(&mut got[10..]).await?;
+        recv.read_exact(&mut token).await?;
     }
     let mut seat = None;
     if answer == OK {
         let mut h = hub.lock().unwrap();
-        match h.lobby.take(u64::from_le_bytes(got[10..].try_into().expect("eight"))) {
+        match if same(&h) { h.lobby.take(u64::from_le_bytes(token)) } else { answer = WRONG_CODE; None } {
             Some((s, old)) => {
                 if let Some(old) = old.and_then(|o| h.players.remove(&o.id)) {
                     old.1.close(1u32.into(), b"joined again");
                 }
                 seat = Some(s);
             }
-            None => answer = FULL,
+            None if answer == OK => answer = FULL,
+            None => {}
         }
     }
     send.write_all(&[answer, seat.map_or(0, |s| s.id)]).await?;
@@ -323,6 +354,8 @@ async fn let_in(conn: &Connection, secret: &Secret, hub: &Mutex<Hub>) -> Result<
 
 #[derive(Default)]
 struct Hub {
+    secret: Secret,
+    moved: bool,
     lobby: Lobby,
     players: std::collections::BTreeMap<Id, (u16, Connection)>,
     desk: Option<Seat>,
@@ -338,14 +371,23 @@ impl Hub {
     }
     fn tell_all(&self) {
         let r = roster(&self.lobby.seats(), self.lobby.primary());
+        let new = [&[crate::state::kind::SECRET][..], &self.secret].concat();
         for (_, c) in self.players.values() {
             let _ = c.send_datagram(stamp(HOST_ID, &r).into());
+            if self.moved { let _ = c.send_datagram(stamp(HOST_ID, &new).into()); }
         }
     }
 }
 
+#[cfg(test)]
 async fn host(ep: Endpoint, secret: Secret, pipe: Pipe) -> Result<()> {
-    let hub = Arc::new(Mutex::new(Hub::default()));
+    host_kept(ep, secret, None, pipe).await
+}
+
+async fn host_kept(ep: Endpoint, secret: Secret, kept: Option<(PathBuf, SecretKey)>, mut pipe: Pipe) -> Result<()> {
+    let hub = Arc::new(Mutex::new(Hub { secret, ..Hub::default() }));
+    let mut orders = std::mem::replace(&mut pipe.orders, mpsc::unbounded_channel().1);
+    let id = ep.id();
     let Pipe { mut outbox, inlet, shared, desk, .. } = pipe;
     shared.say("Waiting for your friends");
     let door = ep.clone();
@@ -357,7 +399,7 @@ async fn host(ep: Endpoint, secret: Secret, pipe: Pipe) -> Result<()> {
                 let log = shared.log.clone();
                 let joined = timeout(Duration::from_secs(15), async {
                     let conn = incoming.await?;
-                    let seat = let_in(&conn, &secret, &hub).await?;
+                    let seat = let_in(&conn, &hub).await?;
                     anyhow::Ok((conn, seat))
                 }).await;
                 match joined {
@@ -380,6 +422,23 @@ async fn host(ep: Endpoint, secret: Secret, pipe: Pipe) -> Result<()> {
                     for (&id, (_, c)) in &h.players {
                         if everyone || Some(id) == first { let _ = c.send_datagram(d.clone().into()); }
                     }
+                }
+                Some(order) = orders.recv() => {
+                    let mut h = hub.lock().unwrap();
+                    if let Order::Kick(seat) = order {
+                        if !h.lobby.leave(seat) { continue }
+                        if let Some((_, c)) = h.players.remove(&seat.id) { c.close(KICKED.into(), b"kicked") }
+                        if h.desk == Some(seat) { h.desk = None }
+                        (shared.log)(&format!("lobby: player {} was thrown out", seat.id));
+                    }
+                    (h.secret, h.moved) = (fresh_secret(), true);
+                    let saved = kept.as_ref().map_or(Ok(()), |(file, key)| keep(file, key, &h.secret));
+                    (shared.log)(&format!("lobby: another join code from now on, written down {}", saved.is_ok()));
+                    shared.status.lock().unwrap().code = Some(code(id, &h.secret));
+                    h.tell_all();
+                    h.publish(&shared);
+                    drop(h);
+                    if saved.is_err() { shared.say("The new code only lasts until you stop hosting: it couldn't be saved") }
                 }
                 _ = tick.tick() => {
                     let h = hub.lock().unwrap();
@@ -452,13 +511,14 @@ async fn serve(conn: Connection, seat: Seat, hub: Arc<Mutex<Hub>>, shared: Share
 }
 
 async fn join(ep: Endpoint, to: EndpointAddr, secret: Secret, mut pipe: Pipe) -> Result<()> {
+    let mut code = (to.id, secret);
     loop {
         pipe.shared.say("Looking for the host...");
         let linked = timeout(Duration::from_secs(20), async {
             let conn = ep.connect(to.clone(), ALPN).await?;
             let (mut send, mut recv) = conn.open_bi().await?;
             send.write_all(&VERSION.to_le_bytes()).await?;
-            send.write_all(&secret).await?;
+            send.write_all(&code.1).await?;
             send.write_all(&pipe.token.to_le_bytes()).await?;
             send.finish()?;
             let mut answer = [0];
@@ -468,7 +528,9 @@ async fn join(ep: Endpoint, to: EndpointAddr, secret: Secret, mut pipe: Pipe) ->
             anyhow::Ok((conn, answer[0], id[0]))
         }).await;
         match linked {
-            Ok(Ok((conn, OK, me))) if (1..MOST_PLAYERS as u8).contains(&me) => pipe.carry(&conn, me).await,
+            Ok(Ok((conn, OK, me))) if (1..MOST_PLAYERS as u8).contains(&me) => {
+                if pipe.carry(&conn, me, &mut code).await { bail!("The host removed you from the game") }
+            }
             Ok(Ok((conn, answer, _))) => {
                 conn.close(0u32.into(), b"refused");
                 (pipe.shared.log)(&format!("lobby: the host said no ({answer})"));
@@ -568,9 +630,11 @@ mod tests {
     fn pipe_for(_hosting: bool, folder: Option<PathBuf>) -> (Pipe, mpsc::Sender<Vec<u8>>, Inbox, Shared) {
         let shared = Shared { status: Arc::default(), log: Arc::new(|_| {}) };
         let (out, outbox) = mpsc::channel(4);
+        let (tell, orders) = mpsc::unbounded_channel();
+        std::mem::forget(tell);
         let (inlet, inbox) = std_mpsc::sync_channel(512);
         let token = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), 1);
-        (Pipe { outbox, inlet, shared: shared.clone(), desk: Arc::new(Desk::new(folder)), token }, out, inbox, shared)
+        (Pipe { orders, outbox, inlet, shared: shared.clone(), desk: Arc::new(Desk::new(folder)), token }, out, inbox, shared)
     }
 
     async fn until_heard(out: &mpsc::Sender<Vec<u8>>, inbox: &Inbox, what: &[u8]) {
@@ -667,6 +731,56 @@ mod tests {
         until(|| (h_state.status.lock().unwrap().primary == Some(3)).then_some(())).await;
         until(|| (state.status.lock().unwrap().primary == Some(3)).then_some(())).await;
         assert!(h_state.status.lock().unwrap().refused == 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_code_keeps_who_is_in_and_a_kicked_one_out() {
+        let dir = crate::saves::tests::Temp::new();
+        let file = dir.0.join("host-identity.bin");
+        let h = local().await;
+        let (to, key) = (loopback(&h), h.secret_key().clone());
+        keep(&file, &key, &[3; 8]).unwrap();
+        let (mut p, _h_out, _h_in, h_state) = pipe();
+        let (tell, orders) = mpsc::unbounded_channel();
+        p.orders = orders;
+        tokio::spawn(host_kept(h, [3; 8], Some((file.clone(), key)), p));
+        let mut players = Vec::new();
+        for n in 1..=3u8 {
+            let (p, out, _inbox, state) = pipe();
+            let task = tokio::spawn(join(local().await, to.clone(), [3; 8], p));
+            until(|| { let s = state.status.lock().unwrap(); (s.connected && s.me == n).then_some(()) }).await;
+            players.push((out, state, task));
+        }
+        let now = |file: &Path| identity(file).unwrap().1;
+        let seat = |n: u8| h_state.status.lock().unwrap().players.iter().copied().find(|s| s.id == n);
+        until(|| seat(3)).await;
+
+        tell.send(Order::NewCode).unwrap();
+        until(|| (now(&file) != [3; 8]).then_some(())).await;
+        let second = now(&file);
+        until(|| (h_state.status.lock().unwrap().code == Some(code(to.id, &second))).then_some(())).await;
+        until(|| players.iter().all(|p| p.1.status.lock().unwrap().moved == Some(code(to.id, &second))).then_some(())).await;
+        assert!(players.iter().all(|p| p.1.status.lock().unwrap().connected));
+        let old = timeout(Duration::from_secs(15), join(local().await, to.clone(), [3; 8], pipe().0)).await.unwrap();
+        assert!(old.unwrap_err().to_string().contains("code is wrong"));
+
+        let gone = seat(2).unwrap();
+        tell.send(Order::Kick(gone)).unwrap();
+        let (_, state, task) = players.remove(1);
+        assert!(timeout(Duration::from_secs(15), task).await.unwrap().unwrap().unwrap_err().to_string().contains("removed you"));
+        until(|| (now(&file) != second).then_some(())).await;
+        let third = now(&file);
+        assert!(state.status.lock().unwrap().moved == Some(code(to.id, &second)), "never told the newest one");
+        assert!(timeout(Duration::from_secs(15), join(local().await, to.clone(), second, pipe().0)).await.unwrap().is_err());
+        until(|| players.iter().all(|p| { let s = p.1.status.lock().unwrap(); s.connected && s.moved == Some(code(to.id, &third)) && s.players.iter().all(|s| s.id != 2) }).then_some(())).await;
+
+        let (p, _o, _i, state) = pipe();
+        let _new = tokio::spawn(join(local().await, to.clone(), third, p));
+        until(|| { let s = state.status.lock().unwrap(); (s.connected && s.me == 2).then_some(()) }).await;
+        tell.send(Order::Kick(gone)).unwrap();
+        tell.send(Order::Kick(Seat::default())).unwrap();
+        sleep(Duration::from_millis(1500)).await;
+        assert!(state.status.lock().unwrap().connected && now(&file) == third && players.iter().all(|p| p.1.status.lock().unwrap().connected));
     }
 
     #[track_caller]

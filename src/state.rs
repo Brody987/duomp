@@ -7,6 +7,7 @@ pub mod kind {
     pub const WEATHER: [u8; 2] = [4, 2];
     pub const MOVES: u8 = 6;
     pub const LOBBY: u8 = 30;
+    pub const SECRET: u8 = 31;
 
     pub fn relayed(p: &[u8]) -> bool {
         matches!(p.first(), Some(&(PLAYER | CHAT | MOVES)))

@@ -51,6 +51,14 @@ pub enum Act {
     Debug,
     Look,
     AutoUpdate,
+    NewCode,
+    Kick(crate::link::Seat),
+}
+
+impl Act {
+    pub fn twice(self) -> bool {
+        matches!(self, Act::NewCode | Act::Kick(_))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -96,6 +104,8 @@ pub struct Facts {
     pub join_save: bool,
     pub look: u8,
     pub auto_update: Option<bool>,
+    pub others: Vec<(crate::link::Seat, String)>,
+    pub asked: Option<Act>,
 }
 
 pub const LOOKS: [(&str, u64); 3] = [("Myself", 0), ("Jason", game::JASON), ("Lucia", game::LUCIA)];
@@ -166,6 +176,13 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
         _ => "off",
     };
     v.push((Act::Pvp, format!("PvP (both must turn it on): {pvp}")));
+    if s.hosting && s.has_code {
+        v.push((Act::NewCode, if s.asked == Some(Act::NewCode) { "New join code: Enter again to change it".into() } else { "New join code (the old one stops working)".into() }));
+    }
+    for (seat, name) in s.others.iter().filter(|_| s.hosting) {
+        let act = Act::Kick(*seat);
+        v.push((act, if s.asked == Some(act) { format!("Kick {name}: Enter again to do it") } else { format!("Kick {name}") }));
+    }
     if let Some(update) = s.auto_update {
         v.push((Act::AutoUpdate, format!("Update by itself when the game starts: {}", on(update))));
     }
@@ -254,6 +271,22 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_host_can_kick_and_everything_final_is_asked_twice() {
+        use crate::link::Seat;
+        let (sam, kim) = (Seat { id: 1, serial: 4 }, Seat { id: 2, serial: 5 });
+        let host = Facts { online: true, hosting: true, has_code: true, others: vec![(sam, "Sam".into()), (kim, "Kim".into())], ..Facts::default() };
+        let label = |f: &Facts, a| items(f).into_iter().find(|i| i.0 == a).map(|i| i.1);
+        assert_eq!(label(&host, Act::Kick(kim)).as_deref(), Some("Kick Kim"));
+        let asked = Facts { asked: Some(Act::Kick(kim)), ..host.clone() };
+        assert!(label(&asked, Act::Kick(kim)).unwrap().contains("again") && label(&asked, Act::Kick(sam)).unwrap() == "Kick Sam");
+        assert!(asked.asked != Some(Act::Kick(Seat { id: 2, serial: 6 })));
+        assert!(label(&host, Act::NewCode).is_some());
+        let guest = Facts { hosting: false, has_code: false, ..host };
+        assert!(items(&guest).iter().all(|i| !i.0.twice()));
+        assert!(!Act::CopyCode.twice() && Act::NewCode.twice() && Act::Kick(sam).twice());
+    }
 
     #[test]
     fn updating_is_offered_only_where_it_works() {
