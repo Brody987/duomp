@@ -84,6 +84,7 @@ pub struct Facts {
     pub paint: bool,
     pub exact: bool,
     pub no_police: bool,
+    pub hosts: bool,
     pub share_stars: bool,
     pub stars_alone: bool,
     pub keys: bool,
@@ -169,13 +170,15 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
         v.push((Act::Blinkers, format!("Indicators: {blinkers}")));
     }
     v.push((Act::Race, if s.racing { "Stop the race".into() } else { "Start a race: 3 laps, everyone in your car's model".into() }));
-    v.push((Act::Police, format!("No police or attackers: {}", on(s.no_police))));
+    let whose = if s.hosts { " (host decides)" } else { "" };
+    v.push((Act::Police, format!("No police or attackers: {}{whose}", on(s.no_police))));
     let pvp = match (s.pvp, s.pvp_on) {
         (true, true) => "on",
         (true, false) => "waiting for your friend",
         _ => "off",
     };
-    v.push((Act::Pvp, format!("PvP (both must turn it on): {pvp}")));
+    v.push((Act::Pvp, format!("PvP: {pvp}{whose}")));
+    v.push((Act::Paint, format!("Same car paint and tuning: {}{whose}", on(s.paint))));
     if s.hosting && s.has_code {
         v.push((Act::NewCode, if s.asked == Some(Act::NewCode) { "New join code: Enter again to change it".into() } else { "New join code (the old one stops working)".into() }));
     }
@@ -318,7 +321,7 @@ mod tests {
     #[test]
     fn switches_that_are_always_on_or_off_are_not_offered() {
         let list = acts(&Facts { online: true, hosting: true, friend: true, ..Facts::default() });
-        for a in [Act::Outfits, Act::Paint, Act::Exact, Act::ShareTraffic, Act::ShareWeather, Act::FreeRoam, Act::Extras, Act::ShareSave, Act::JoinSave, Act::Names, Act::ShareStars, Act::AllowBring, Act::Keys] {
+        for a in [Act::Outfits, Act::Exact, Act::ShareTraffic, Act::ShareWeather, Act::FreeRoam, Act::Extras, Act::ShareSave, Act::JoinSave, Act::Names, Act::ShareStars, Act::AllowBring, Act::Keys] {
             assert!(!list.contains(&a), "{a:?}");
         }
         assert!(list.contains(&Act::Pvp) && list.contains(&Act::Police));

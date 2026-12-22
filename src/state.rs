@@ -10,12 +10,13 @@ pub mod kind {
     pub const LOBBY: u8 = 30;
     pub const SECRET: u8 = 31;
     pub const RACE: u8 = 43;
+    pub const RULES: u8 = 44;
 
     pub fn relayed(p: &[u8]) -> bool {
         matches!(p.first(), Some(&(PLAYER | CHAT | MOVES | DOORS)))
     }
     pub fn for_everyone(p: &[u8]) -> bool {
-        relayed(p) || p.starts_with(&WEATHER) || p.first() == Some(&RACE)
+        relayed(p) || p.starts_with(&WEATHER) || matches!(p.first(), Some(&(RACE | RULES)))
     }
     pub fn from_anyone(p: &[u8]) -> bool {
         relayed(p) || p.first() == Some(&RACE)

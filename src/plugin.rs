@@ -40,6 +40,7 @@ use crate::menu::{Act, Facts, Menu, items};
 use crate::motion::{Track, distance, wrap};
 use crate::state::{self, Message, Ride, State, clean_name};
 
+mod rules;
 const SEND_MS: f64 = 16.0;
 const CLIMB_MS: f64 = 400.0;
 const STOPS_MS: f64 = 500.0;
@@ -77,6 +78,7 @@ struct Settings {
     share_weather: bool,
     share_load: bool,
     share_songs: bool,
+    share_paint: bool,
     outfits: bool,
     /// Traffic needs no limit: the car check made 130 in this game build without a freeze.
     cars_proven: bool,
@@ -115,6 +117,7 @@ impl Settings {
             run_in_menus: on("run_in_menus", false),
             same_cars: on("same_cars", true),
             share_weather: always("share_weather", true),
+            share_paint: on("share_paint", false),
             share_load: on("share_load", false),
             share_songs: on("share_songs", false),
             outfits: always("share_outfits", true),
@@ -131,7 +134,7 @@ impl Settings {
     fn save(&self, dir: &Path) {
         let mut text = format!("name={}\nlook={}\n", self.name, self.look);
         for (k, v) in [("names", self.names), ("share_time", self.share_time), ("share_traffic", self.share_traffic),
-            ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("no_police", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("share_scenes", self.share_scenes), ("auto_update", self.auto_update), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("same_clothes", self.same_clothes), ("run_in_menus", self.run_in_menus), ("same_cars", self.same_cars), ("share_doors", self.share_doors), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp), ("share_load", self.share_load), ("share_songs", self.share_songs), ("allow_bring", self.allow_bring), ("debug", self.debug)] {
+            ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("no_police", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("share_scenes", self.share_scenes), ("auto_update", self.auto_update), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("same_clothes", self.same_clothes), ("run_in_menus", self.run_in_menus), ("same_cars", self.same_cars), ("share_doors", self.share_doors), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp), ("share_paint", self.share_paint), ("share_load", self.share_load), ("share_songs", self.share_songs), ("allow_bring", self.allow_bring), ("debug", self.debug)] {
             text += &format!("{k}={}\n", v as u8);
         }
         let _ = fs::write(dir.join("online.ini"), text);
@@ -248,7 +251,6 @@ struct App {
     ambience: Ambience,
     arms: crate::arms::Arms,
     paint: Paint,
-    share_paint: bool,
     outfits: crate::outfits::Sync,
     share_outfits: bool,
     gaps: [crate::exact::Gap; 6],
@@ -268,6 +270,7 @@ struct App {
     map: Map,
     race: crate::race::Race,
     load: crate::carry::Carry,
+    own: rules::Own,
     was_me: Option<Entity>,
     called: bool,
     joined: Option<String>,
@@ -341,8 +344,9 @@ impl App {
             crowd: people::Sender::default(), walkers: Walkers::default(), swings: Swings::default(), my_look: Default::default(), my_car: Default::default(), crowd_at: 0.0, trip: None,
             cops: (people::Sender::default().police(), cars::Sender::default().police()),
             cop_walkers: Walkers::default().keeping_own(), cop_fleet: Fleet::default(), tow: Default::default(), aboard: Default::default(), cops_at: 0.0, check: None,
-            ambience: Ambience::default(), arms: Default::default(), signals: Signals::default(), doors: Default::default(), chosen: Chosen::default(), driving: false, blip: false, reader, emotes: Emotes::default(), feed: Feed::default(), paint: Paint::default(), share_paint: false, outfits: Default::default(), share_outfits, gaps: Default::default(), gaps_at: 0.0, vitals: Vitals::default(), damage: Damage::default(), weather: Weather::default(), map: Map::default(), race: Default::default(), was_me: None, called: false, joined: None,
+            ambience: Ambience::default(), arms: Default::default(), signals: Signals::default(), doors: Default::default(), chosen: Chosen::default(), driving: false, blip: false, reader, emotes: Emotes::default(), feed: Feed::default(), paint: Paint::default(), outfits: Default::default(), share_outfits, gaps: Default::default(), gaps_at: 0.0, vitals: Vitals::default(), damage: Damage::default(), weather: Weather::default(), map: Map::default(), race: Default::default(), was_me: None, called: false, joined: None,
             load: Default::default(),
+            own: Default::default(),
             traffic_at: 0.0,
             sent_at: 0.0, heard_at: f64::MIN, linked: false, ticked: 0.0, used: Vec::new(), deck: Default::default(), said_police: false, waited: false, here_since: None, stage: 0, last: None, vel: [0.0; 3], summon: 0, summoned: None, clock_at: 0.0, hold: None,
             note: (0.0, String::new()), report_at: 0.0,
@@ -410,7 +414,8 @@ impl App {
             people_acts: self.set.people_acts,
             extras: self.set.extras,
             outfits: self.share_outfits,
-            paint: self.share_paint,
+            paint: self.set.share_paint,
+            hosts: self.follows(),
             exact: self.body.exact.is_some(),
             no_police: self.set.no_police,
             share_stars: self.set.share_stars,
@@ -568,6 +573,12 @@ impl App {
             self.asked = Some((act, now));
             return;
         }
+        if self.hosts_to_decide(act) {
+            return self.say(rules::HOSTS);
+        }
+        if matches!(act, Act::Create | Act::Join | Act::Rejoin) {
+            self.own_again();
+        }
         match act {
             Act::Create => {
                 self.go_online(Role::Host { identity: self.dir.join("host-identity.bin") });
@@ -708,7 +719,7 @@ impl App {
                 self.outfits = Default::default();
             }
             Act::Paint => {
-                self.share_paint ^= true;
+                self.set.share_paint ^= true;
                 self.paint = Paint::default();
             }
             Act::Extras => {
@@ -750,7 +761,8 @@ impl App {
                 self.vitals.testing = self.test;
             }
         }
-        self.set.save(&self.dir);
+        self.save_settings();
+        self.tell_rules();
     }
 
     fn go_to_friend(&mut self, me: Option<Entity>) {
@@ -1640,7 +1652,11 @@ impl App {
         self.cop_fleet.quiet = waits;
         self.chat.expect(status.players.len().saturating_sub(1), now);
         let heard: Vec<(Id, Vec<u8>)> = self.link.iter().flat_map(|l| std::iter::from_fn(|| l.receive_from())).collect();
+        self.rules(now, status.connected);
         for (from, p) in heard {
+            if self.hear_rules(from, &p) {
+                continue;
+            }
             if Some(from) != partner {
                 self.from_other(now, from, &p);
                 continue;
@@ -1681,7 +1697,7 @@ impl App {
                 continue;
             }
             if p.first() == Some(&paint::TAG) {
-                if self.share_paint && status.connected {
+                if self.set.share_paint && status.connected {
                     self.paint.hear(now, &p);
                 }
                 continue;
@@ -2137,7 +2153,7 @@ impl App {
     }
 
     fn paint_cars(&mut self, now: f64, mine: Option<(Entity, i32)>, status: &Status) {
-        if !self.share_paint || !(status.connected || self.test) {
+        if !self.set.share_paint || !(status.connected || self.test) {
             return;
         }
         let own = mine.filter(|m| m.1 == DRIVER && self.friend_car.entity() != Some(m.0)).map(|m| (paint::MINE, m.0));
@@ -2191,7 +2207,7 @@ impl App {
             if n >= CHECK_CARS {
                 self.check = None;
                 self.set.cars_proven = true;
-                self.set.save(&self.dir);
+                self.save_settings();
                 self.say("Car check passed: traffic has no limit now");
             }
             return;
