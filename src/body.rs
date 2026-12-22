@@ -384,17 +384,20 @@ impl Body {
         self.let_go(e);
         if let Some((car, _)) = self.sat.take().filter(|s| game::alive(s.0) && game::in_vehicle(e)) {
             self.dropping = if airborne(car) { now + 10_000.0 } else { 0.0 };
-            if crate::cars::air::aloft(car) { game::get_out_now(e) } else { game::get_out(e, car) }
-            (self.out_until, self.doing) = (now + 2000.0, "getting out");
+            let wanted = wants_in(me, car);
+            crate::arms::told("the friend gets out here", if wanted { "at once, the player is beside it" } else { "climbing out" });
+            if wanted || crate::cars::air::aloft(car) { game::get_out_now(e) } else { game::get_out(e, car) }
+            (self.out_until, self.doing) = (now + if wanted { 500.0 } else { 2000.0 }, "getting out");
         }
         if !game::in_vehicle(e) {
             return false;
         }
-        if now < self.out_until {
+        let hurry = self.out_until - now > 500.0 && game::entering(me).is_some_and(|(car, _)| game::vehicle_of(e) == Some(car));
+        if now < self.out_until && !hurry {
             return true;
         }
         game::get_out_now(e);
-        self.out_until = now + 1000.0;
+        self.out_until = now + if hurry { 500.0 } else { 1000.0 };
         true
     }
 
@@ -608,9 +611,7 @@ impl Body {
                 let most = 12.57 * dt.clamp(0.0, 0.1).max(0.1);
                 game::face(e, game::heading(e) + turn.clamp(-most, most));
             }
-            if !at_once && off > 0.18 && game::still(e) {
-                let step = (off * 0.14 * (dt * 60.0).clamp(0.25, 2.0)).min(8.0 * dt.clamp(0.0, 0.1));
-                let to = [here[0] + (f.pos[0] - here[0]) / off * step, here[1] + (f.pos[1] - here[1]) / off * step, f.pos[2]];
+            if let Some(to) = crate::motion::trim(here, f.pos, dt).filter(|_| !at_once) {
                 place(self, to, [0.0; 3]);
             } else if !at_once {
                 crate::exact::unwant();
@@ -649,7 +650,7 @@ impl Body {
         if !game::still(e) || game::down(e) {
             return false;
         }
-        match self.exact.as_ref().map(|x| x.place(e, pos)) {
+        match self.exact.as_ref().map(|x| x.place(e, pos, true)) {
             Some(Ok(true)) => true,
             Some(Err(())) => {
                 self.exact = None;
@@ -683,6 +684,10 @@ impl Stuck {
         }
         due
     }
+}
+
+fn wants_in(me: Entity, car: Entity) -> bool {
+    game::entering(me).is_some_and(|c| c.0 == car) || !game::in_vehicle(me) && distance(game::position(me), game::position(car)) < 8.0
 }
 
 fn unseen(e: Entity, on: bool) {

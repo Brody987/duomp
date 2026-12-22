@@ -1,4 +1,5 @@
 use crate::game::DRIVER;
+use crate::state::Ride;
 
 const SAME_PLACE: f32 = 2.5;
 const SAME_CAR: f32 = 15.0;
@@ -22,6 +23,29 @@ pub fn way<T: PartialEq>(going: Option<(T, i32)>, theirs: Option<(T, i32)>, boar
 pub fn pick(theirs: Option<i32>, free: impl Fn(i32) -> bool) -> Option<i32> {
     let wheel = theirs.filter(|t| *t != DRIVER).map(|_| DRIVER);
     wheel.into_iter().chain(0..8).find(|s| theirs != Some(*s) && free(*s))
+}
+
+const WAY_IN: [u8; 2] = [crate::damage::TAG, 9];
+
+pub fn say_way_in(r: &Ride) -> Vec<u8> {
+    let mut b = WAY_IN.to_vec();
+    b.extend([r.seat as u8, r.yours.into()]);
+    b.extend(r.id.to_le_bytes());
+    b.extend(r.model.to_le_bytes());
+    r.pos.iter().for_each(|v| b.extend(v.to_le_bytes()));
+    b
+}
+
+pub fn hear_way_in(b: &[u8]) -> Option<Ride> {
+    let b: &[u8; 24] = b.strip_prefix(&WAY_IN)?.try_into().ok()?;
+    let seat = b[0] as i8;
+    let pos = std::array::from_fn(|i| f32::from_le_bytes(b[12 + i * 4..16 + i * 4].try_into().expect("four")));
+    let r = Ride { seat, yours: b[1] != 0, id: u16::from_le_bytes([b[2], b[3]]), model: u64::from_le_bytes(b[4..12].try_into().expect("eight")), pos, ..Ride::default() };
+    ((-1..8).contains(&seat) && pos.iter().all(|v| v.abs() <= 50_000.0)).then_some(r)
+}
+
+pub fn goes_on(host: bool, since: f64, heard: f64) -> bool {
+    host && since <= heard
 }
 
 pub struct Pair {
@@ -117,6 +141,23 @@ mod tests {
         }
         assert_eq!(way(back, wheel, false), Way::Redirect);
         assert_eq!(way(front, wheel, true), Way::Leave, "our own order is not stopped");
+    }
+
+    #[test]
+    fn the_way_in_survives_the_trip_and_bad_ones_are_refused() {
+        let r = Ride { model: 7, pos: [1.0, -2.0, 3.5], seat: -1, yours: true, id: 300, ..Ride::default() };
+        let b = say_way_in(&r);
+        assert_eq!(hear_way_in(&b), Some(r.clone()));
+        assert!((0..b.len()).all(|n| hear_way_in(&b[..n]).is_none()));
+        assert!(hear_way_in(&say_way_in(&Ride { seat: 40, ..r.clone() })).is_none());
+        assert!(hear_way_in(&say_way_in(&Ride { pos: [f32::NAN; 3], ..r })).is_none());
+        assert!(crate::damage::Damage::default().hear(0.0, &b));
+    }
+
+    #[test]
+    fn of_two_at_one_door_one_goes_on() {
+        assert!(goes_on(true, 100.0, 130.0) && !goes_on(false, 100.0, 130.0), "neither had heard");
+        assert!(!goes_on(true, 200.0, 130.0), "the friend was first");
     }
 
     #[test]

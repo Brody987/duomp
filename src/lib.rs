@@ -17,6 +17,10 @@ mod mark;
 #[cfg(windows)]
 mod race;
 #[cfg(windows)]
+mod carry;
+#[cfg(windows)]
+mod radio;
+#[cfg(windows)]
 pub mod referee;
 #[cfg(windows)]
 #[cfg(windows)]

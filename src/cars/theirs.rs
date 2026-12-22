@@ -84,19 +84,37 @@ pub(super) fn kind(e: Entity) -> Option<(u8, u8)> {
 }
 
 const STEERING: u64 = 0x74D5_E091 << 32;
+/// The gas pedal, 0 to 1 (carinput.rs of FasterMP, which has it from GotTwoApples; GPL-3.0-or-later).
+const THROTTLE: u64 = 0xEA01_51DC << 32;
 const FORCED: u32 = 0x2_0000;
 
 #[repr(C, align(16))]
 struct Value([u32; 4]);
 
 pub fn set_wheels(e: Entity, to: f32) -> bool {
-    let to = if to.is_finite() { to.clamp(-1.0, 1.0) } else { 0.0 };
+    control(e, STEERING, to, -1.0)
+}
+
+pub fn set_gas(e: Entity, to: f32) -> bool {
+    control(e, THROTTLE, to, 0.0)
+}
+
+pub fn gas(ahead: f32, gains: f32) -> f32 {
+    if !(ahead > 1.0) || !(gains > -2.0) { 0.0 } else { (0.2 + ahead / 80.0 + gains * 0.1).clamp(0.0, 0.8) }
+}
+
+pub fn shielded(e: Entity) -> bool {
+    SHIELDED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|s| s.e == e && s.out.is_none())
+}
+
+fn control(e: Entity, which: u64, to: f32, least: f32) -> bool {
+    let to = if to.is_finite() { to.clamp(least, 1.0) } else { 0.0 };
     locked(|base| {
         let Some((_, id)) = number(e) else { return false };
         let value = Value([to.to_bits(), 0, 0, 0]);
         // SAFETY: checked in `base`; the lock its callers hold is held, the value is aligned as it reads it,
         // and it looks up the controls by the number itself.
-        unsafe { call("turning the wheels of a car", base + STORE, [id.into(), STEERING, &raw const value as u64, FORCED.into()]) }.is_some()
+        unsafe { call("moving the wheels or the pedal of a car", base + STORE, [id.into(), which, &raw const value as u64, FORCED.into()]) }.is_some()
     })
     .unwrap_or(false)
 }
@@ -162,6 +180,13 @@ fn switches(e: Entity) -> [Option<u64>; 7] {
     if [LIST, BODY, HURT].into_iter().any(game::is_broken) { [None; 7] } else { was }
 }
 
+fn engine_burns(e: Entity, may: bool) {
+    const NAME: &str = "SET_DISABLE_VEHICLE_ENGINE_FIRES";
+    if game::exists(NAME) {
+        game::call(NAME, &[e.lo, e.hi, (!may).into()]);
+    }
+}
+
 struct Shielded {
     e: Entity,
     was: [Option<u64>; 7],
@@ -187,6 +212,7 @@ pub fn shield(e: Entity) {
     let was = switches(e);
     all.push(Shielded { e, was, out: None, look: Default::default() });
     switch(e, on(was));
+    engine_burns(e, false);
     game::note(&format!("car {:016X}: the other player's, so it only takes the damage their game tells", game::model(e)));
 }
 
@@ -227,6 +253,7 @@ pub fn after(now: f64, friend: Option<(Entity, i32)>, mine: Option<(Entity, i32)
     }
     if let Some(s) = one.map(|i| all.swap_remove(i)) {
         switch(s.e, s.was);
+        engine_burns(s.e, true);
         game::note(&format!("car {:016X}: the other player is out, so it can be damaged here again", game::model(s.e)));
     }
     drop(all);
@@ -473,6 +500,12 @@ mod tests {
         assert!(runs_on_roads(0, 0) && runs_on_roads(2, 2) && runs_on_roads(7, 7));
         assert!([1, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 255].into_iter().all(|k| !runs_on_roads(k, 0)));
         assert!(!runs_on_roads(0, 7) && !runs_on_roads(7, 8));
+    }
+
+    #[test]
+    fn the_pedal_goes_with_the_speed_and_never_while_standing_braking_or_backing() {
+        assert!([0.0, 0.9, -8.0, f32::NAN].into_iter().all(|v| gas(v, 0.0) == 0.0) && gas(20.0, -5.0) == 0.0 && gas(20.0, f32::NAN) == 0.0);
+        assert!(gas(5.0, 0.0) > 0.2 && gas(30.0, 0.0) > gas(5.0, 0.0) && gas(5.0, 4.0) > gas(5.0, 0.0) && gas(200.0, 50.0) == 0.8);
     }
 
     #[test]

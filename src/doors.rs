@@ -998,7 +998,8 @@ impl Finder {
         }
         let from = self.next;
         self.next += Self::PLACES;
-        let doors = room.loaded(from, Self::PLACES).into_iter().filter(|r| long(&r.0, 0) == list.base + DOOR_IS && r.id() != 0 && r.hinged());
+        let all = room.loaded(from, Self::PLACES);
+        let doors = all.into_iter().filter(|r| long(&r.0, 0) == list.base + DOOR_IS && r.id() != 0 && r.hinged());
         for (n, r) in doors.enumerate() {
             if n == Self::LOOKS {
                 self.next = (r.1 - room.items) / Room::EACH;

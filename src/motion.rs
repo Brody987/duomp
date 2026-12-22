@@ -204,6 +204,15 @@ impl Track {
     }
 }
 
+pub fn trim(here: [f32; 3], to: [f32; 3], dt: f32) -> Option<[f32; 3]> {
+    let off = distance(here, to);
+    if !(off > 0.02) {
+        return None;
+    }
+    let share = (0.14 * (dt * 60.0).clamp(0.25, 2.0)).min(8.0 * dt.clamp(0.0, 0.1) / off);
+    Some(std::array::from_fn(|i| here[i] + (to[i] - here[i]) * share))
+}
+
 pub fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f32>().sqrt()
 }
@@ -571,6 +580,26 @@ pub fn glide(here: [f32; 3], friend: &State, dt: f32) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn someone_who_walks_is_seen_at_an_even_speed() {
+        for (real, legs) in [(1.0f32, 1.5f32), (1.2, 1.5), (2.0, 1.5), (7.0, 6.4)] {
+            for fps in [30.0f32, 55.0, 144.0] {
+                let (dt, mut to, mut here) = (1.0 / fps, [0.0f32, 0.0, 5.0], [0.0f32, 0.0, 5.0]);
+                for i in 0..(10.0 * fps) as u32 {
+                    let was = here[0];
+                    (to[0], here[0]) = (to[0] + real * dt, here[0] + legs * dt);
+                    here = trim(here, to, dt).unwrap_or(here);
+                    if i as f32 > 5.0 * fps {
+                        assert!(((here[0] - was) / dt - real).abs() < 0.05 && distance(here, to) < 0.2, "{real} at {fps}: {}", (here[0] - was) / dt);
+                    }
+                }
+            }
+        }
+        assert!(trim([0.0; 3], [0.01, 0.0, 0.0], 0.016).is_none() && trim([0.0; 3], [f32::NAN, 0.0, 0.0], 0.016).is_none());
+        let far = trim([0.0; 3], [100.0, 0.0, 0.0], 0.016).unwrap();
+        assert!((far[0] - 0.128).abs() < 1e-3, "{far:?}");
+    }
 
     #[test]
     fn now_is_where_they_are_not_where_they_were() {

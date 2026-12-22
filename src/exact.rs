@@ -7,7 +7,7 @@ pub struct Exact {
 #[cfg(target_env = "msvc")]
 unsafe extern "C" {
     fn exact_check(base: usize) -> i32;
-    fn exact_place(base: usize, who: &Entity, x: f32, y: f32, z: f32) -> i32;
+    fn exact_place(base: usize, who: &Entity, x: f32, y: f32, z: f32, warp: i32) -> i32;
 }
 
 // Adapted from ReVIved-MP v0.1.122, Borrowed::observe (GPL-3.0-or-later).
@@ -58,7 +58,7 @@ impl Exact {
     }
 
     #[cfg(target_env = "msvc")]
-    pub fn place(&self, e: Entity, p: [f32; 3]) -> Result<bool, ()> {
+    pub fn place(&self, e: Entity, p: [f32; 3], warp: bool) -> Result<bool, ()> {
         if !p.iter().all(|v| v.is_finite()) {
             return Ok(false);
         }
@@ -67,11 +67,11 @@ impl Exact {
             return Ok(false);
         }
         // SAFETY: `open` checked the functions; the C side looks the character up and catches faults.
-        let r = crate::game::watched("exact place", || unsafe { exact_place(self.base, &e, p[0], p[1], p[2]) }, |r| *r >= 0);
+        let r = crate::game::watched("exact place", || unsafe { exact_place(self.base, &e, p[0], p[1], p[2], warp.into()) }, |r| *r >= 0);
         r.filter(|r| *r >= 0).map(|r| r == 1).ok_or(())
     }
     #[cfg(not(target_env = "msvc"))]
-    pub fn place(&self, _: Entity, _: [f32; 3]) -> Result<bool, ()> {
+    pub fn place(&self, _: Entity, _: [f32; 3], _: bool) -> Result<bool, ()> {
         let _ = self.base;
         Err(())
     }
@@ -84,6 +84,7 @@ struct Want {
     vel: [f32; 3],
     at: std::time::Instant,
     done: bool,
+    warp: bool,
     placed: Option<[f32; 3]>,
 }
 
@@ -103,7 +104,7 @@ impl Exact {
             *w = None;
             return;
         }
-        *w = Some(Want { base: self.base, who, pos, vel, at: std::time::Instant::now(), done: false, placed: None });
+        *w = Some(Want { base: self.base, who, pos, vel, at: std::time::Instant::now(), done: false, warp: crate::motion::distance(here, pos) > 1.0, placed: None });
         drop(w);
         place_wanted();
     }
@@ -127,7 +128,7 @@ pub fn place_wanted() {
     let t = want.at.elapsed().as_secs_f32().min(0.1);
     let p: [f32; 3] = std::array::from_fn(|i| want.pos[i] + want.vel[i] * t);
     let x = Exact { base: want.base };
-    match x.place(want.who, p) {
+    match x.place(want.who, p, want.warp) {
         Ok(true) => {
             want.placed = Some(p);
             PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

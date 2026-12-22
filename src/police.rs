@@ -1,13 +1,19 @@
-use crate::people::Crowd;
+use crate::people::{Crowd, Hits};
 use crate::state::{Message, Traffic};
 
 pub const TAG: u8 = 14;
 const ON_FOOT: u8 = 0;
 const CARS: u8 = 1;
+const AIRCRAFT: u8 = 2;
+const HITS: u8 = 3;
+const USED: u8 = 4;
 
 pub enum Police {
     OnFoot(Crowd),
     Cars(Traffic),
+    Aircraft(Traffic),
+    Hits(Hits),
+    Used(Traffic),
 }
 
 impl Police {
@@ -15,6 +21,9 @@ impl Police {
         let (kind, inner) = match self {
             Police::OnFoot(c) => (ON_FOOT, c.encode()),
             Police::Cars(t) => (CARS, Message::Traffic(t.clone()).encode()),
+            Police::Aircraft(t) => (AIRCRAFT, Message::Traffic(t.clone()).encode()),
+            Police::Hits(h) => (HITS, h.encode()),
+            Police::Used(t) => (USED, Message::Traffic(t.clone()).encode()),
         };
         [TAG, kind].into_iter().chain(inner).collect()
     }
@@ -22,8 +31,13 @@ impl Police {
     pub fn decode(b: &[u8]) -> Option<Police> {
         match b.get(..2)? {
             [TAG, ON_FOOT] => Crowd::decode(&b[2..]).map(Police::OnFoot),
-            [TAG, CARS] => match Message::decode(&b[2..])? {
-                Message::Traffic(t) => Some(Police::Cars(t)),
+            [TAG, HITS] => Hits::decode(&b[2..]).map(Police::Hits),
+            [TAG, kind @ (CARS | AIRCRAFT | USED)] => match Message::decode(&b[2..])? {
+                Message::Traffic(t) => Some(match kind {
+                    &CARS => Police::Cars(t),
+                    &AIRCRAFT => Police::Aircraft(t),
+                    _ => Police::Used(t),
+                }),
                 Message::Player(_) => None,
             },
             _ => None,
@@ -431,5 +445,10 @@ mod tests {
         let Some(Police::Cars(got)) = Police::decode(&Police::Cars(t.clone()).encode()) else { panic!() };
         assert_eq!((got.time, got.cars[0].id, got.cars[0].driver), (9, 4, 5));
         assert!(Police::decode(&c.encode()).is_none() && Police::decode(&[TAG]).is_none() && Police::decode(&[TAG, 9, 1]).is_none());
+        let kinds = [Police::Aircraft(t.clone()), Police::Used(t.clone())].map(|p| Police::decode(&p.encode()));
+        assert!(matches!(&kinds, [Some(Police::Aircraft(a)), Some(Police::Used(u))] if a.cars.len() == 1 && u.cars[0].id == 4));
+        let h = Hits(vec![crate::people::Hit { id: 5, lost: 30, dead: true }]);
+        let Some(Police::Hits(got)) = Police::decode(&Police::Hits(h).encode()) else { panic!() };
+        assert_eq!((got.0[0].id, got.0[0].lost, got.0[0].dead), (5, 30, true));
     }
 }

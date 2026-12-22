@@ -77,7 +77,7 @@ pub(super) fn begins(data: usize, turns: Turns, is: &[u8], back: usize) -> Vec<u
     c.0
 }
 
-const ENDS_IS: [u8; 15] = [0x48, 0x8D, 0x88, 0xB0, 0, 0, 0, 0x31, 0xD2, 0x41, 0xB0, 1, 0x48, 0x89, 0xC7];
+const ENDS_IS: [u8; 15] = [0x48, 0x8D, 0x88, 0xB0, 1, 0, 0, 0x31, 0xD2, 0x41, 0xB0, 1, 0x48, 0x89, 0xC7];
 pub(super) fn ends(data: usize, turns: Turns, is: &[u8], back: usize) -> Vec<u8> {
     let mut c = Code(Vec::new());
     if turns.whole {
@@ -240,7 +240,7 @@ mod tests {
         for left in [1, 0, 0] {
             let ours = rig.run(code, &[]);
             alike(&ours, &theirs, &[]);
-            assert_eq!((ours[WAY], ours[RCX], at_them(data, TURNS).load(SeqCst)), (1, ours[RAX] + 0xB0, left));
+            assert_eq!((ours[WAY], ours[RCX], at_them(data, TURNS).load(SeqCst)), (1, ours[RAX] + 0x1B0, left));
         }
     }
 

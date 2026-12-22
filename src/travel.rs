@@ -234,7 +234,13 @@ pub fn holds() -> bool {
 }
 
 pub fn no_car() {
-    if holds() && game::exists("DISABLE_CONTROL_ACTION") {
+    if holds() {
+        bar_cars();
+    }
+}
+
+pub fn bar_cars() {
+    if game::exists("DISABLE_CONTROL_ACTION") {
         game::call("DISABLE_CONTROL_ACTION", &[0, (game::hash(ENTER) as u32).into(), 1]);
     }
 }

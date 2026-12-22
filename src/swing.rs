@@ -23,6 +23,7 @@ const APART_MS: f64 = 1200.0;
 const MOST_MS: f64 = 1000.0;
 const BEGIN_MS: f64 = 300.0;
 const STUCK_MS: f64 = 3000.0;
+const NAMED_MS: f64 = 400.0;
 const REACH: f32 = 2.5;
 const HIT_MS: f64 = 1200.0;
 
@@ -45,6 +46,10 @@ fn unpack(b: &[u8]) -> Option<(u8, At)> {
         [people::TAG, KIND, count, 2, a, b] => Some((count, At::Person(u16::from_le_bytes([a, b])))),
         _ => None,
     }
+}
+
+fn shoved(count: u8) -> Vec<u8> {
+    vec![people::TAG, KIND, count, 3, 0, 0]
 }
 
 fn swings(e: Entity) -> bool {
@@ -73,6 +78,8 @@ struct Mine {
     hit_at: Option<f64>,
     count: u8,
     again: Option<(f64, At)>,
+    open: Option<f64>,
+    told_at: Option<f64>,
 }
 
 impl Mine {
@@ -83,11 +90,23 @@ impl Mine {
         }
         let is = swings(me);
         let begins = !std::mem::replace(&mut self.was, is) && is;
-        if begins && self.hit_at.is_none_or(|t| now - t > HIT_MS) {
+        let goes_on = is && self.told_at.is_some_and(|t| now - t >= APART_MS);
+        if (begins || goes_on) && self.hit_at.is_none_or(|t| now - t > HIT_MS) {
+            self.open.get_or_insert(now);
+        }
+        if !is || self.open.is_some_and(|t| now - t > NAMED_MS) {
+            self.open = None;
+        }
+        if !is {
+            self.told_at = None;
+        }
+        if self.open.is_some() {
             let r = call(TARGET, &[me.lo, me.hi]);
             if let Some(at) = (Entity { lo: r[0], hi: r[1] }).some().and_then(who) {
+                (self.open, self.told_at) = (None, Some(now));
                 self.count = self.count.wrapping_add(1);
                 self.again = Some((now + 100.0, at));
+                crate::arms::told("swing told", &format!("{at:?}"));
                 return Some(pack(self.count, at));
             }
         }
@@ -95,6 +114,50 @@ impl Mine {
         Some(pack(self.count, at))
     }
 }
+
+#[derive(Default)]
+struct Shove {
+    was: Option<(Entity, bool)>,
+    at_them: Option<f64>,
+    again: Option<(f64, u8)>,
+    told: Option<f64>,
+}
+
+impl Shove {
+    const NEAR: f32 = 3.0;
+    const TOUCH: f32 = 1.6;
+    const AFTER_MS: f64 = 1200.0;
+
+    fn look(&mut self, now: f64, me: Entity, body: Option<Entity>, count: &mut u8) -> Option<Vec<u8>> {
+        if let Some((_, n)) = self.again.take_if(|a| now >= a.0) {
+            return Some(shoved(n));
+        }
+        let Some(e) = body.filter(|e| game::alive(*e) && !game::dead(*e)) else {
+            self.was = None;
+            return None;
+        };
+        let lies = game::limp(e);
+        let stood = self.was.replace((e, lies)) == Some((e, false));
+        let off = distance(game::position(me), game::position(e));
+        if !(off < Self::NEAR) || game::in_vehicle(me) {
+            self.at_them = None;
+            return None;
+        }
+        let r = call(TARGET, &[me.lo, me.hi]);
+        if swings(me) || (Entity { lo: r[0], hi: r[1] }) == e || off < Self::TOUCH && game::gait(me) >= 2 {
+            self.at_them = Some(now);
+        }
+        if !(stood && lies) || self.at_them.is_none_or(|t| now - t > Self::AFTER_MS) || self.told.is_some_and(|t| now - t < FALLS_MS) {
+            return None;
+        }
+        *count = count.wrapping_add(1);
+        (self.told, self.again) = (Some(now), Some((now + 100.0, *count)));
+        crate::arms::told("knocked the friend over", &format!("{off:.1} m away, swings {}", swings(me)));
+        Some(shoved(*count))
+    }
+}
+
+const FALLS_MS: f64 = 4000.0;
 
 struct Going {
     who: Entity,
@@ -109,6 +172,9 @@ pub struct Swings {
     next: Option<(At, f64)>,
     going: Option<Going>,
     last: Option<f64>,
+    shove: Shove,
+    fallen: Option<f64>,
+    fell: Option<f64>,
 }
 
 impl Swings {
@@ -116,11 +182,33 @@ impl Swings {
         works().then(|| self.mine.look(now, me, who)).flatten()
     }
 
+    pub fn shove(&mut self, now: f64, me: Entity, body: Option<Entity>) -> Option<Vec<u8>> {
+        works().then(|| self.shove.look(now, me, body, &mut self.mine.count)).flatten()
+    }
+
+    pub fn fall(&mut self, now: f64, me: Entity) {
+        if self.fallen.take_if(|t| now - *t > FRESH_MS).is_some() {
+            crate::arms::told("own fall left out", "the player was busy");
+        }
+        if self.fallen.is_some() && self.fell.is_none_or(|t| now - t >= FALLS_MS) && free(me) {
+            (self.fallen, self.fell) = (None, Some(now));
+            crate::moves::fall_over(me, false);
+            crate::arms::told("own fall by the friend", "as they saw it");
+        }
+    }
+
     pub fn hear(&mut self, p: &[u8], now: f64) {
+        if let [people::TAG, KIND, count, 3, 0, 0] = *p {
+            if self.heard.replace(count) != Some(count) {
+                self.fallen = Some(now);
+            }
+            return;
+        }
         if let Some((count, at)) = unpack(p)
             && self.heard.replace(count) != Some(count)
         {
             self.next = Some((at, now));
+            crate::arms::told("swing heard", &format!("{at:?}"));
         }
     }
 
@@ -139,7 +227,14 @@ impl Swings {
             return body == Some(g.who);
         }
         let Some((at, _)) = self.next.filter(|n| now - n.1 < FRESH_MS) else {
-            self.next = None;
+            if let Some((at, _)) = self.next.take() {
+                let why = match body {
+                    None => "their character isn't free".into(),
+                    Some(e) if !free(e) => format!("busy: steady {} down {} still {}", game::steady(e), game::down(e), game::still(e)),
+                    Some(e) => format!("{:.1?} m from whom it was for", find(at).map(|o| distance(game::position(e), game::position(o)))),
+                };
+                crate::arms::told("swing not shown", &format!("{at:?}: {why}"));
+            }
             return false;
         };
         let Some(e) = body.filter(|e| works() && self.last.is_none_or(|t| now - t >= APART_MS) && free(*e)) else { return false };
@@ -160,7 +255,7 @@ impl Swings {
     }
 
     pub fn stop(&mut self) {
-        self.next = None;
+        (self.next, self.fallen) = (None, None);
         if let Some(g) = self.going.take() {
             quit(g.who);
             call(HARM, &[]);
@@ -192,6 +287,44 @@ mod tests {
     fn fists() -> f32 {
         pretend::with(|w| w.fists)
     }
+    #[test]
+    fn a_push_is_told_once_and_one_who_just_falls_is_not() {
+        let _game = pretend::start();
+        let me = pretend::with(|w| w.me);
+        let friend = pretend::add(at(1.2));
+        let mut s = Swings::default();
+        let go = |s: &mut Swings, ms: f64| {
+            let mut out = Vec::new();
+            for _ in 0..(ms / 16.0) as u32 {
+                pretend::step(16.0);
+                out.extend(s.shove(pretend::time().unwrap().1, me, Some(friend)));
+            }
+            out
+        };
+        assert!(go(&mut s, 200.0).is_empty());
+        let ms = pretend::time().unwrap().1;
+        change(friend, |t| t.limp = ms + 500.0);
+        assert!(go(&mut s, 5000.0).is_empty());
+        let ms = pretend::time().unwrap().1;
+        change(me, |t| (t.melee, t.target) = (ms + 400.0, friend));
+        assert!(go(&mut s, 300.0).is_empty());
+        let ms = pretend::time().unwrap().1;
+        change(friend, |t| t.limp = ms + 1000.0);
+        let told = go(&mut s, 3000.0);
+        assert!(told.len() == 2 && told[0] == told[1] && told[0][3] == 3, "{told:?}");
+        assert_eq!(unpack(&told[0]), None, "older versions pass over it");
+        let mut o = Swings::default();
+        let falls = || pretend::often("_0x54B629567F80CD9A") + pretend::often("SET_PED_TO_RAGDOLL");
+        let was = falls();
+        for p in &told {
+            let now = pretend::time().unwrap().1;
+            o.hear(p, now);
+            o.fall(now, me);
+            pretend::step(16.0);
+        }
+        assert_eq!(falls() - was, 1);
+    }
+
     fn seen(s: &mut Swings, count: u8, ms: f64, e: Entity, other: Entity) -> (u32, f64) {
         let was = pretend::often(SWING);
         let mut now = pretend::time().unwrap().1;

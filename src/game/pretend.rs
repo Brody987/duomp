@@ -61,6 +61,9 @@ pub struct Thing {
     pub engine: bool,
     pub blades: f32,
     pub asleep: bool,
+    pub deck: Entity,
+    pub firm: bool,
+    pub group: u64,
     pub through: Option<Entity>,
     pub born: Option<f64>,
 }
@@ -354,6 +357,9 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
             "SET_ENTITY_COORDS_NO_OFFSET" => { (t.pos, t.asleep) = (given(args), false); [0; 2] }
             "ACTIVATE_PHYSICS" => { t.asleep &= !flies(t.model); [0; 2] }
             "IS_ENTITY_STATIC" => [t.asleep.into(), 0],
+            "IS_PED_ON_SPECIFIC_VEHICLE" => [(t.deck != Entity::default() && t.deck == Entity { lo: args[2], hi: args[3] }).into(), 0],
+            "SET_PED_CAN_RAGDOLL" => { t.firm = args[2] == 0; [0; 2] }
+            "GET_PED_RELATIONSHIP_GROUP_HASH" => [t.group, 0],
             "GET_VEHICLE_BODY_HEALTH" | "GET_VEHICLE_ENGINE_HEALTH" | "GET_VEHICLE_PETROL_TANK_HEALTH" if flies(t.model) => [f(1.0), 0],
             "SET_VEHICLE_ENGINE_ON" => { t.engine = args[2] != 0; [0; 2] }
             "_0xD33613CFE552CF8A" => [t.engine.into(), 0],

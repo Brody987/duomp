@@ -50,8 +50,8 @@ fn main() {
             }
             match duomp::police::Police::decode(&m) {
                 Some(duomp::police::Police::OnFoot(c)) => police[0] += c.people.len() as u32,
-                Some(duomp::police::Police::Cars(t)) => police[1] += t.cars.len() as u32,
-                None => {}
+                Some(duomp::police::Police::Cars(t) | duomp::police::Police::Aircraft(t)) => police[1] += t.cars.len() as u32,
+                _ => {}
             }
             match Message::decode(&m) {
                 Some(Message::Player(s)) => {

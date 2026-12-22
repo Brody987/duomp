@@ -22,13 +22,15 @@ int exact_check(byte_t *base) {
     } __except(EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
 
+// `warp`: it is somewhere else at once. Without it a small step leaves how it walks as it was (FasterMP, walk.rs,
+// set_position_light, GPL-3.0-or-later).
 // 1 moved, 0 not there or not a plain character, -1 a fault: never use it again.
-int exact_place(byte_t *base, const Ref *who, float x, float y, float z) {
+int exact_place(byte_t *base, const Ref *who, float x, float y, float z, int warp) {
     __declspec(align(16)) float at[4] = {x, y, z, 0};
     __try {
         byte_t *ped = ((Resolve)(base + RESOLVE))(who);
         if (!ped || *(byte_t **)(*(byte_t **)ped + SLOT) != base + SET_POSITION) return 0;
-        ((SetPosition)(base + SET_POSITION))(ped, at, 1, 1, 1);
+        ((SetPosition)(base + SET_POSITION))(ped, at, 1, 1, warp != 0);
         return 1;
     } __except(EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }

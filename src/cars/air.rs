@@ -81,6 +81,34 @@ pub fn left_out(mut t: Traffic) -> Traffic {
     t
 }
 
+pub fn apart(mut t: Traffic) -> (Traffic, Option<Traffic>) {
+    let craft: Vec<_> = t.cars.extract_if(.., |c| model_flies(c.model)).collect();
+    let time = t.time;
+    (t, (!craft.is_empty()).then_some(Traffic { time, cars: craft }))
+}
+
+pub fn only(t: Traffic) -> Option<Traffic> {
+    apart(t).1
+}
+
+pub fn flown_by_police(e: Entity) -> bool {
+    if !flies(e) || game::dead(e) {
+        return false;
+    }
+    let aboard = game::everyone_in(e);
+    let is = aboard.iter().any(|p| game::police(*p));
+    if !is && let Some(p) = aboard.first() {
+        static SAID: Mutex<Vec<Entity>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&e) {
+            said.truncate(50);
+            said.insert(0, e);
+            crate::arms::told("aircraft near while wanted", &format!("{:016X} flown by {:016X} of group {:08X}", game::model(e), game::model(*p), game::group(*p)));
+        }
+    }
+    is
+}
+
 fn in_air(e: Entity) -> Option<bool> {
     game::exists(IN_AIR).then(|| game::yes(game::call(IN_AIR, &[e.lo, e.hi])))
 }

@@ -20,6 +20,7 @@ mod contacts;
 pub mod events;
 mod rounds;
 mod gone;
+mod late;
 mod scheme;
 mod helpers;
 mod known;
@@ -45,7 +46,7 @@ const LOCKS: usize = 0x900;
 const FRAMES: usize = 0xB40;
 const INSIDE: usize = 0xF00;
 static DATA: AtomicUsize = AtomicUsize::new(0);
-static GUARDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static GUARDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn is_in(n: usize) -> bool {
     GUARDS[n / 64].load(Relaxed) >> (n % 64) & 1 != 0
@@ -54,7 +55,7 @@ fn went_in(n: usize) {
     GUARDS[n / 64].fetch_or(1 << (n % 64), Relaxed);
 }
 
-const NAMES: [&str; 124] = [
+const NAMES: [&str; 127] = [
     "no object to ask", "part update", "part place", "list walk", "menu opens", "menu eases", "scripts", "focus", "camera",
     "aim without a gun", "entering", "health", "part link", "part kind", "part near", "held object", "vehicle piece", "missing list",
     "model part", "linked object", "component pool", "seating", "crash camera", "wheel rim", "gone owner",
@@ -80,7 +81,7 @@ const NAMES: [&str; 124] = [
     "wheel's ground", "speed of a wheel's ground",
     "contacts begun", "contacts done", "contact gone", "body of a contact", "contact gone early",
     "round begun", "round done", "last round begun", "last round done", "first round begun", "first round done",
-    "pose parts exchanged", "event gone",
+    "pose parts exchanged", "event gone", "freed object held", "part without a shape", "answer for a free place",
 ];
 const SCRIPTS: usize = 6;
 const SHOW_GUNS: usize = 25;
@@ -591,6 +592,7 @@ fn sites(b: usize, data: usize) -> Vec<Site> {
     all.extend(rounds::sites(b, data));
     all.extend(scheme::sites(b, data));
     all.extend(gone::sites(b, data));
+    all.extend(late::sites(b, data));
     all
 }
 
@@ -1493,10 +1495,10 @@ mod tests {
 
     #[test]
     fn a_place_past_the_sixty_fourth_has_its_own_mark() {
-        assert!([63, 64, 126, 127].iter().all(|n| !is_in(*n)));
-        went_in(126);
-        assert_eq!([62, 63, 64, 126, 127].map(is_in), [false, false, false, true, false]);
-        assert!(NAMES.len() <= 126);
+        assert!([63, 64, 190, 191].iter().all(|n| !is_in(*n)));
+        went_in(190);
+        assert_eq!([62, 63, 64, 190, 191].map(is_in), [false, false, false, true, false]);
+        assert!(NAMES.len() <= 190);
     }
 
     #[test]

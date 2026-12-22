@@ -291,6 +291,30 @@ fn one_that_is_a_wreck_here_while_its_owner_flies_on_is_made_again() {
 }
 
 #[test]
+fn a_parked_plane_that_is_a_wreck_only_here_is_made_again() {
+    let _game = pretend::start();
+    let mut f = Flight::new(PLANE, [60.0, 0.0, 0.0]);
+    f.car.whole = true;
+    while f.t() < 5.0 {
+        f.frame([0.0; 3], [0.0; 3]);
+    }
+    let first = f.car.entity().unwrap();
+    change(first, |t| t.dead = true);
+    while f.t() < 12.0 {
+        f.frame([0.0; 3], [0.0; 3]);
+    }
+    let second = f.car.entity().unwrap();
+    assert!(second != first && game::seatable(second, 0));
+    f.car.whole = false;
+    change(second, |t| t.dead = true);
+    while f.t() < 60.0 {
+        f.frame([0.0; 3], [0.0; 3]);
+    }
+    assert_eq!(f.car.entity(), Some(second));
+    assert!(odd().is_empty(), "{:?}", odd());
+}
+
+#[test]
 fn an_older_friend_who_shares_his_helicopters_is_seen_in_one_and_the_street_gets_none() {
     let _game = pretend::start();
     let car = |id, model, x| Car { id, model, pos: [x, 30.0, 0.0], ..Car::default() };
@@ -328,4 +352,72 @@ fn what_flies_without_a_player_is_each_games_own() {
     assert_eq!(models, [5]);
     game::let_go(flown, Some(pilot), 20.0);
     assert_eq!(pretend::often("TASK_VEHICLE_DRIVE_WANDER"), 0);
+}
+
+#[test]
+fn what_a_player_used_is_told_of_wherever_it_stands() {
+    let _game = pretend::start();
+    let boat = pretend::add(Thing { car: true, model: pretend::BOAT, pos: [120.0, 0.0, 0.0], ..Thing::default() });
+    let heli = pretend::add(Thing { car: true, model: HELI, pos: [30.0, 0.0, 0.0], ..Thing::default() });
+    pretend::add(Thing { car: true, model: 5, pos: [40.0, 0.0, 0.0], ..Thing::default() });
+    let told = |s: &mut Sender, off: f32| {
+        let now = pretend::time().unwrap().1;
+        pretend::step(100.0);
+        let mut m: Vec<u64> = s.look(now, [off, 0.0, 0.0], [off, 0.0, 0.0], false, &[], &[]).iter().flat_map(|t| &t.cars).map(|c| c.model).collect();
+        m.sort_unstable();
+        m
+    };
+    let mut s = Sender { used: vec![boat, heli], ..Sender::default() };
+    let mut all = vec![5, HELI, pretend::BOAT];
+    all.sort_unstable();
+    assert_eq!(told(&mut s, 0.0), all);
+    s.only_used = true;
+    all.retain(|m| *m != 5);
+    assert_eq!(told(&mut s, 0.0), all);
+    assert!(told(&mut s, 900.0).is_empty(), "far off nobody sees it");
+}
+
+#[test]
+fn police_in_the_air_are_told_of_and_others_are_not() {
+    let _game = pretend::start();
+    let up = |group: &str, x: f32| {
+        let pilot = pretend::add(Thing { group: game::hash(group) & 0xFFFF_FFFF, ..Thing::default() });
+        let mut t = Thing { car: true, model: HELI, pos: [x, 0.0, 40.0], air: true, ..Thing::default() };
+        t.seats[0] = pilot;
+        pretend::add(t)
+    };
+    let (police, other) = (up("COP", 30.0), up("CIVMALE", 60.0));
+    assert!(air::flown_by_police(police) && !air::flown_by_police(other));
+    let mut s = Sender { police_only: true, ..Sender::default() };
+    let told = s.look(pretend_ms(), [0.0; 3], [0.0; 3], false, &[], &[]);
+    let cars: Vec<_> = told.iter().flat_map(|t| &t.cars).collect();
+    assert!(cars.len() == 1 && cars[0].pos[0] == 30.0, "{}", cars.len());
+    let (street, craft) = air::apart(told.into_iter().next().unwrap());
+    assert!(street.cars.is_empty() && craft.is_some_and(|c| c.cars.len() == 1));
+}
+
+#[test]
+fn a_player_on_the_friends_boat_stays_on_their_feet() {
+    let _game = pretend::start();
+    let me = pretend::with(|w| w.me);
+    let boat = pretend::add(Thing { car: true, model: pretend::BOAT, ..Thing::default() });
+    let mut d = aboard::Deck::default();
+    let go = |d: &mut aboard::Deck, ms: f64, boat: Option<Entity>| {
+        for _ in 0..(ms / 16.0) as u32 {
+            pretend::step(16.0);
+            d.look(pretend_ms(), me, boat);
+        }
+        (thing(me).firm, d.holds())
+    };
+    assert_eq!(go(&mut d, 100.0, Some(boat)), (false, false));
+    change(me, |t| t.deck = boat);
+    assert_eq!(go(&mut d, 100.0, Some(boat)), (true, true));
+    change(me, |t| t.deck = Entity::default());
+    assert_eq!(go(&mut d, 500.0, Some(boat)), (true, true));
+    assert_eq!(go(&mut d, 1000.0, Some(boat)), (false, false));
+    let until = pretend_ms() + 1000.0;
+    change(me, |t| (t.deck, t.limp) = (boat, until));
+    assert_eq!(go(&mut d, 500.0, Some(boat)), (false, false));
+    assert_eq!(go(&mut d, 1000.0, Some(boat)), (true, true));
+    assert_eq!(go(&mut d, 100.0, None), (false, false));
 }

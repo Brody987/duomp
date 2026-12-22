@@ -282,6 +282,9 @@ impl Heard {
         if steady && calm {
             let want = told.parts.health;
             v.extend((0..3).filter(|i| want[*i] > have.health[*i] + SLIGHT).map(|i| Order::Health(i, want[i])));
+            if have.fire && !told.parts.fire && !v.contains(&Order::Fire(false)) {
+                v.push(Order::Fire(false));
+            }
         }
         v
     }
@@ -577,6 +580,7 @@ struct Near {
     blow: Option<f64>,
     blown: f64,
     since: Option<f64>,
+    street: Option<(f64, f64)>,
     claim: Option<Claim>,
     rest: f64,
 }
@@ -673,6 +677,7 @@ const TOUCH: f32 = 16.0;
 const LOOSE_MS: f64 = 450.0;
 const MOST_LOOSE_MS: f64 = 1200.0;
 const MEASURE_MS: f64 = 100.0;
+const GIVES_MS: f64 = 300.0;
 
 impl Damage {
     pub fn stop(&mut self) {
@@ -712,7 +717,7 @@ impl Damage {
                 if number <= g.number {
                     return true;
                 }
-                if !g.active(now) || g.flight.done {
+                if !g.active(now) || g.flight.done && !flight.done {
                     (g.began, g.from) = (now, None);
                 }
                 (g.number, g.at, g.flight) = (number, now, flight);
@@ -921,7 +926,7 @@ impl Damage {
             });
             for (far, (key, entity, driven)) in close {
                 if self.near.iter().all(|n| n.key != key) {
-                    self.near.push(Near { key, entity, driven, far, path: Path::default(), was: None, looked: f64::MIN, touched: f64::MIN, blow: None, blown: f64::MIN, since: None, claim: None, rest: f64::MIN });
+                    self.near.push(Near { key, entity, driven, far, path: Path::default(), was: None, looked: f64::MIN, touched: f64::MIN, blow: None, blown: f64::MIN, since: None, street: None, claim: None, rest: f64::MIN });
                 }
             }
         }
@@ -934,7 +939,7 @@ impl Damage {
         let my = v.mine.filter(|_| v.driving).and_then(|e| Some((e, self.my_path.now()?.0, self.my_path.speed(50.0).map_or([0.0; 3], |s| s.0))));
         let mut loose = Vec::new();
         let mut hits = Vec::new();
-        for n in self.near.iter_mut().filter(|n| n.far < 30.0 || n.claim.is_some()) {
+        for n in self.near.iter_mut().filter(|n| n.far < 30.0 || n.claim.is_some() || n.driven && v.hosting) {
             if !w.alive(n.entity) {
                 n.claim = None;
                 continue;
@@ -963,6 +968,19 @@ impl Damage {
                     if hard || !loss.nothing() {
                         hits.push((n.key, n.entity, if hard { kick } else { [0.0; 3] }, if hard { spin } else { [0.0; 3] }, loss));
                     }
+                }
+                if v.hosting && w.collided(n.entity)
+                    && v.traffic.iter().any(|t| w.about(t.1).is_some_and(|p| distance(p, pos) < TOUCH) && w.touching(n.entity, t.1))
+                {
+                    if n.street.is_none() {
+                        w.note("the friend's car ran into the traffic here: it gives way for a moment");
+                    }
+                    n.street = Some((n.street.map_or(now, |s| s.0), now));
+                }
+                match n.street {
+                    Some((at, _)) if now - at < GIVES_MS => loose.push(n.entity),
+                    Some((_, last)) if now - last > 500.0 => n.street = None,
+                    _ => {}
                 }
                 match n.since {
                     Some(at) if now - at > MOST_LOOSE_MS => (n.since, n.rest) = (None, now + 800.0),
@@ -1265,7 +1283,7 @@ impl World for Game {
             Order::Tyre(i) => order("SET_VEHICLE_TYRE_BURST", e, &[i.into(), 0, f(1000.0)]),
             Order::Window(i) => order("REMOVE_VEHICLE_WINDOW", e, &[i.into()]),
             Order::Fire(true) if self.fires => order("START_ENTITY_FIRE", e, &[f(1.0), 0, 0]),
-            Order::Fire(false) if self.fires => order("STOP_ENTITY_FIRE", e, &[0, 0]),
+            Order::Fire(false) if self.fires => order("STOP_ENTITY_FIRE", e, &[1, 1]),
             Order::Fire(_) => {}
             Order::Fix => {
                 SETS.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|k, _| (k.0, k.1) != (e.lo, e.hi));
@@ -1730,6 +1748,29 @@ mod tests {
             assert_eq!(t.sim[0].driven, n, "and the host's is left alone");
             assert_eq!(t.sim[0].at(5).vel, [0.0; 3]);
         }
+    }
+
+    #[test]
+    fn the_friends_car_gives_way_to_a_real_one_for_a_moment() {
+        let view = |i: usize| View {
+            me: car(1), hosting: i == 0, traffic: if i == 0 { vec![(9, car(5))] } else { Vec::new() },
+            friend: (i == 0).then_some(Friend { car: car(2), drives: true, vel: [15.0, 0.0, 0.0] }), ..View::default()
+        };
+        let mut t = drivers(false);
+        t.sim[0].put(5, [8.0, 0.0, 0.0]);
+        t.frames(20, view);
+        assert!(t.sim[0].loose.is_empty());
+        t.sim[0].meet(2, 5, true);
+        t.frames(3, view);
+        assert_eq!(t.sim[0].loose, [car(2)]);
+        t.frames(60, view);
+        assert!(t.sim[0].loose.is_empty(), "their game counts, and they are still touching");
+        t.sim[0].meet(2, 5, false);
+        t.frames(40, view);
+        t.sim[0].meet(2, 5, true);
+        t.frames(3, view);
+        assert_eq!(t.sim[0].loose, [car(2)], "the next one");
+        assert_eq!(t.sim[0].driven, 0, "nothing is claimed by that");
     }
 
     #[test]

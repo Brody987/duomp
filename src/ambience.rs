@@ -280,6 +280,9 @@ struct Radio {
     song_at: f64,
     sought_at: Option<f64>,
     misses: u32,
+    songs: bool,
+    same: crate::radio::Same,
+    word: Option<Vec<u8>>,
 }
 
 impl Radio {
@@ -306,7 +309,7 @@ impl Radio {
     fn run(&mut self, now: f64, host: bool, together: bool) {
         if !together || !able(&RADIO_NEEDS) {
             if self.on || self.heard.is_some_and(|h| now - h.0 > RADIO_SILENCE_MS) {
-                *self = Radio { heard_time: self.heard_time, ..Radio::default() };
+                *self = Radio { heard_time: self.heard_time, songs: self.songs, ..Radio::default() };
             }
             return;
         }
@@ -346,11 +349,23 @@ impl Radio {
         }
         self.song_at = now;
         let key = u64::from(here.name);
-        self.clock.see(now, Song { label: game::call(SONG_LABEL, &[key])[0] as u32, at: game::unf(game::call(SONG_AT, &[key])[0]) });
+        let label = game::call(SONG_LABEL, &[key])[0] as u32;
+        self.clock.see(now, Song { label, at: game::unf(game::call(SONG_AT, &[key])[0]) });
+        if host && self.songs && able(&[SONG_LENGTH]) && let Some(s) = self.clock.song(now).filter(Song::good) {
+            let left = game::unf(game::call(SONG_LENGTH, &[key])[0]) - s.at;
+            self.word = self.same.outgoing(now, host, here.name, s.label, left);
+        }
         if host || self.misses >= 3 || !able(&[SONG_SEEK, SONG_LENGTH]) {
             return;
         }
         let Some((heard, t)) = self.heard.filter(|h| now - h.0 < RADIO_SILENCE_MS && h.1.station.same(&here)) else { return };
+        let busy = game::exists("IS_RADIO_RETUNING") && game::yes(game::call("IS_RADIO_RETUNING", &[]));
+        if self.songs && !busy && let Some(s) = t.song
+            && self.same.follow(now, here.name, label, s.label, s.at + ((now - heard) / 1000.0) as f32)
+        {
+            (self.sought_at, self.misses, self.clock) = (None, 0, Clock::default());
+            return;
+        }
         let (Some(theirs), Some(mine)) = (t.song, self.clock.song(now)) else { return };
         let theirs = Song { at: theirs.at + ((now - heard) / 1000.0) as f32, ..theirs };
         let length = game::unf(game::call(SONG_LENGTH, &[key])[0]);
@@ -380,8 +395,8 @@ impl Radio {
             t if t.pressing() => "pressing",
             _ => "idle",
         };
-        format!("radio: here {}  agreed {}  button {button}  song {}  friend's {}  bad seeks {}", show(self.dial.here),
-            show(self.dial.agreed.map(|a| a.1)), song(self.clock.song(now)), song(self.heard.and_then(|h| h.1.song)), self.misses)
+        format!("radio: here {}  agreed {}  button {button}  song {}  friend's {}  bad seeks {}  same: {}", show(self.dial.here),
+            show(self.dial.agreed.map(|a| a.1)), song(self.clock.song(now)), song(self.heard.and_then(|h| h.1.song)), self.misses, self.same.status())
     }
 }
 
@@ -610,13 +625,18 @@ pub struct Ambience {
 
 impl Ambience {
     pub fn outgoing(&mut self, now: f64, me: Entity) -> Option<Vec<u8>> {
-        self.radio.outgoing(now).or_else(|| self.rooms.outgoing(now, me))
+        self.radio.outgoing(now).or_else(|| self.radio.word.take()).or_else(|| self.rooms.outgoing(now, me))
+    }
+
+    pub fn songs(&mut self, on: bool) {
+        self.radio.songs = on;
     }
 
     pub fn hear(&mut self, now: f64, packet: &[u8]) -> bool {
         match packet {
             [TAG, RADIO, ..] => self.radio.hear(now, packet),
             [TAG, ROOM, ..] => self.rooms.hear(now, packet),
+            [TAG, 3, ..] => self.radio.same.hear(now, packet),
             [TAG, ..] => {}
             _ => return false,
         }

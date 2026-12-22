@@ -14,6 +14,43 @@ pub fn told(car: Entity, seat: i32) -> i32 {
 }
 
 #[derive(Default)]
+pub struct Deck {
+    held: Option<Entity>,
+    on: f64,
+}
+
+impl Deck {
+    const OFF_MS: f64 = 1000.0;
+
+    pub fn holds(&self) -> bool {
+        self.held.is_some()
+    }
+
+    pub fn look(&mut self, now: f64, me: Entity, boat: Option<Entity>) {
+        let boat = boat.filter(|_| !game::dead(me));
+        if boat.is_some_and(|b| game::stands_on(me, b)) {
+            self.on = now;
+        }
+        let want = boat.filter(|_| self.on > 0.0 && now - self.on < Self::OFF_MS).map(|_| me);
+        if want == self.held {
+            return;
+        }
+        if let Some(e) = self.held.filter(|e| game::can_undo(*e)) {
+            if game::down(e) || !game::still(e) {
+                return;
+            }
+            game::keeps_feet(e, false);
+        }
+        self.held = None;
+        if let Some(e) = want.filter(|e| !game::down(*e) && game::still(*e)) {
+            game::keeps_feet(e, true);
+            self.held = want;
+            crate::arms::told("on the friend's boat", "kept on their feet");
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct Carried {
     car: Option<Entity>,
     empty: Option<f64>,

@@ -691,7 +691,8 @@ fn can_sit(e: Entity, car: Entity, seat: i32) -> bool {
     let ok = seatable(car, seat) && in_seat(car, seat).is_none_or(|p| p == e) && !blind();
     static TOLD: Seldom = Seldom::new(5000.0);
     if !ok && TOLD.may(car) {
-        note(&format!("seats: seat {seat} isn't there, is taken or in a wreck: not put into it"));
+        note(&format!("seats: seat {seat} of {:016X} isn't there, is taken or in a wreck: not put into it (there {}, wreck {}, passengers {:?}, in it {:?})",
+            model(car), alive(car), dead(car), passengers(car), in_seat(car, seat)));
     }
     ok
 }
@@ -841,6 +842,13 @@ pub fn get_out_now(e: Entity) {
 }
 pub fn holds_on(e: Entity, on: bool) {
     tell("SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE", &[e.lo, e.hi, on.into()]);
+}
+pub fn keeps_feet(e: Entity, on: bool) {
+    tell("SET_PED_CAN_RAGDOLL", &[e.lo, e.hi, (!on).into()]);
+}
+pub fn stands_on(e: Entity, vehicle: Entity) -> bool {
+    const ON: &str = "IS_PED_ON_SPECIFIC_VEHICLE";
+    exists(ON) && !is_broken(ON) && yes(call(ON, &[e.lo, e.hi, vehicle.lo, vehicle.hi]))
 }
 pub fn rotation(e: Entity) -> [f32; 3] {
     let r = call("GET_ENTITY_ROTATION", &[e.lo, e.hi, 2]);
@@ -1531,6 +1539,14 @@ pub fn only_mine_to_hurt(e: Entity, on: bool) {
 }
 pub fn hurt(e: Entity, by: u16) {
     tell("APPLY_DAMAGE_TO_PED", &[e.lo, e.hi, by.into(), -1i64 as u64, 0, 0, 0, 0]);
+}
+/// The same from someone: they flee from whoever it was, or fight back (as FasterMP does it, world.rs, GPL-3.0-or-later).
+pub fn hurt_by(e: Entity, by: u16, who: Entity) {
+    tell("APPLY_DAMAGE_TO_PED", &[e.lo, e.hi, by.into(), -1i64 as u64, who.lo, who.hi, 0, 0]);
+}
+pub fn hurtable(e: Entity) -> bool {
+    const NOT: [&str; 5] = ["IS_PED_RAGDOLL", "IS_PED_CLIMBING", "IS_PED_VAULTING", "IS_PED_JUMPING", "IS_PED_GETTING_UP"];
+    !dead(e) && !NOT.into_iter().any(|n| ask(n, e, false)) && !blind() && !any_broken(&CALM)
 }
 pub fn kill(e: Entity) {
     let most = max_health(e);

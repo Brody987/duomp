@@ -11,7 +11,7 @@ const CROWD: u8 = 0;
 const HITS: u8 = 1;
 
 pub const MOST_PEOPLE: usize = 30;
-const MOST_SENT: usize = 50;
+const MOST_SENT: usize = 75;
 const AROUND: f32 = 130.0;
 const AROUND_HOST: f32 = 40.0;
 const KEEP: f32 = 1.2;
@@ -202,6 +202,7 @@ pub struct Sender {
     next: u16,
     pub police_only: bool,
     pub skip_police: bool,
+    pub held: [Option<Entity>; 2],
     pub sent: usize,
     pub hurt: u32,
     pub last_hit: String,
@@ -270,6 +271,7 @@ impl Sender {
         self.ask(now, me, here, &near, full);
         self.to_read = near.iter().map(|n| n.1).collect();
         let acts = &mut self.acts;
+        let held = self.held;
         let people = near.into_iter().map(|(_, e)| {
             let k = self.ids.get_mut(&e).expect("just seen");
             k.sent = true;
@@ -277,6 +279,8 @@ impl Sender {
             let still = k.vel[0].hypot(k.vel[1]) < 0.3;
             let act = if game::dead(e) {
                 Act::Dead
+            } else if held.contains(&Some(e)) {
+                Act::Down
             } else if limp && k.limp || still && game::knocked_out(e) {
                 Act::Down
             } else if !still && matches!(k.act, Act::Scene(_)) {
@@ -353,7 +357,7 @@ impl Sender {
         for i in 0..self.owed.len() {
             let h = self.owed[i].0;
             let Some((e, k)) = ids.iter_mut().find(|(_, k)| k.id == h.id) else { continue };
-            if game::in_story(*e) || distance(game::position(*e), here) > HURT_AROUND || game::in_vehicle(*e) || !game::steady(*e) || !game::still(*e) {
+            if game::in_story(*e) || distance(game::position(*e), here) > HURT_AROUND || game::in_vehicle(*e) || !game::hurtable(*e) || !game::still(*e) {
                 continue;
             }
             let more = k.owes(h.lost);
@@ -362,8 +366,11 @@ impl Sender {
             if h.dead {
                 game::kill(*e);
             } else {
-                game::hurt(*e, more);
                 let gap = self.friend.filter(|f| game::alive(*f)).map(|f| distance(game::position(f), game::position(*e)));
+                match self.friend.filter(|_| gap.is_some_and(|g| g < 40.0)) {
+                    Some(f) if !game::in_vehicle(f) => game::hurt_by(*e, more, f),
+                    _ => game::hurt(*e, more),
+                }
                 self.last_hit = format!("id {} hp {before} -> {} (-{more}), friend {gap:.1?} m away", h.id, game::health(*e));
             }
             self.owed.swap_remove(i);
@@ -618,6 +625,7 @@ fn on_over(age: f64, far: f32, seen: bool) -> bool {
 #[derive(Default)]
 pub struct Walkers {
     people: HashMap<u16, Shown>,
+    pub held: [Option<Entity>; 2],
     on: Vec<On>,
     on_look: crate::cars::Every,
     on_pace: crate::cars::Every,
@@ -676,6 +684,11 @@ impl Walkers {
         self.time != 0 && now - self.heard < FORGET_MS
     }
 
+    pub fn slept(&mut self, ms: f64) {
+        self.heard += ms;
+        self.people.values_mut().for_each(|s| s.heard += ms);
+    }
+
     pub fn gaps(&self) -> Vec<f32> {
         let there = self.people.values().filter_map(|s| s.entity.filter(|e| game::alive(*e)).map(|e| (e, s.who.pos)));
         there.map(|(e, p)| distance(game::position(e), p)).collect()
@@ -699,6 +712,9 @@ impl Walkers {
         self.walk_on(now, here, bin);
         self.collect(now, bin);
         for s in self.people.values_mut() {
+            if s.entity.is_some() && self.held.contains(&s.entity) {
+                continue;
+            }
             if s.drive(now, me, here, host, &mut self.fells, bin) {
                 self.reports.add(Hit { id: s.who.id, lost: s.health.lost, dead: s.health.dead });
             }
@@ -1378,7 +1394,7 @@ mod tests {
     fn a_big_crowd_arrives_whole_in_several_packets() {
         let people = (1..=MOST_SENT as u16).map(|id| Someone { id, model: 1, ..Someone::default() }).collect();
         let parts = Crowd { time: 500, people }.parts();
-        assert_eq!(parts.len(), 2);
+        assert_eq!(parts.len(), 3);
         let mut w = Walkers::default();
         for p in parts {
             w.hear(Crowd::decode(&p.encode()).unwrap(), 10.0, false);
@@ -1632,6 +1648,20 @@ mod tests {
             assert!(now - up < 100.0, "{} ms after they were up", now - up);
             pretend::remove(e);
         }
+    }
+
+    #[test]
+    fn someone_who_fights_back_is_hurt_by_the_friend_all_the_same() {
+        let _game = pretend::start();
+        let me = pretend::with(|w| w.me);
+        let now = pretend::time().unwrap().1;
+        let e = pretend::add(Thing { pos: THERE, model: 7, hp: 150, most: 150, melee: f64::MAX, ..Thing::default() });
+        let mut host = Sender::default();
+        host.look(now, me, THERE, &[], true);
+        assert!(!game::steady(e) && game::hurtable(e));
+        host.hit(&Hits(vec![Hit { id: host.ids[&e].id, lost: 40, dead: false }]), now);
+        host.settle(now, me);
+        assert_eq!(body(e).hp, 110);
     }
 
     #[test]
