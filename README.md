@@ -22,7 +22,7 @@ Anyone can download it and play. If you want something changed, open an issue or
 ## What you both need
 
 - Your own copy of the game (Xbox build 1.0.2.1) already running on a PC port. I use VODKA 0.8.1, the others are below
-- The same version of this mod. 0.3.6 and 0.3.7 can still join 0.3.8, but update if you can: the crash fixes only help whoever has them
+- The same version of this mod. 0.3.6, 0.3.7 and 0.3.8 can still join 0.3.9, but update if you can: the crash fixes only help whoever has them
 
 ## Playing on different ports
 

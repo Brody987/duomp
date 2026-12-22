@@ -21,10 +21,13 @@ mod helpers;
 mod known;
 mod more;
 mod pairs;
+mod scripts;
 pub mod step;
 pub mod tasks;
 mod third;
+mod trees;
 mod vehicles;
+mod wheels;
 
 const PAGE: usize = 0x1000;
 const CODE: usize = 4 * PAGE;
@@ -46,7 +49,7 @@ fn went_in(n: usize) {
     GUARDS[n / 64].fetch_or(1 << (n % 64), Relaxed);
 }
 
-const NAMES: [&str; 99] = [
+const NAMES: [&str; 111] = [
     "no object to ask", "part update", "part place", "list walk", "menu opens", "menu eases", "scripts", "focus", "camera",
     "aim without a gun", "entering", "health", "part link", "part kind", "part near", "held object", "vehicle piece", "missing list",
     "model part", "linked object", "component pool", "seating", "crash camera", "wheel rim", "gone owner",
@@ -67,6 +70,9 @@ const NAMES: [&str; 99] = [
     "car record", "body link", "target gone", "scene list", "own character gone", "nobody's flag",
     "part's owner", "hung on", "chain given back", "shared thing", "shared thing hung on", "car gone already", "free place", "late command",
     "events begun", "events done",
+    "late answer", "object without a kind", "no object",
+    "tasks begun", "tasks done", "destroyed task", "weapon record", "task record", "task record above", "task record below",
+    "wheel's ground", "speed of a wheel's ground",
 ];
 const SCRIPTS: usize = 6;
 const SHOW_GUNS: usize = 25;
@@ -570,6 +576,9 @@ fn sites(b: usize, data: usize) -> Vec<Site> {
     all.extend(step::sites(b, data));
     all.extend(vehicles::sites(b, data));
     all.extend(events::sites(b, data));
+    all.extend(scripts::sites(b, data));
+    all.extend(trees::sites(b, data));
+    all.extend(wheels::sites(b, data));
     all
 }
 
