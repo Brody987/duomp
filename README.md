@@ -22,7 +22,7 @@ Anyone can download it and play. If you want something changed, open an issue or
 ## What you both need
 
 - Your own copy of the game (Xbox build 1.0.2.1) already running on a PC port. I use VODKA 0.8.1, the others are below
-- The same version of this mod. 0.3.6 to 0.4.0 can still join 0.4.1, but update if you can: the crash fixes only help whoever has them
+- The same version of this mod. 0.3.6 to 0.4.4 can still join 0.4.5, but update if you can: most of the fixes need both of you on it
 
 ## Playing on different ports
 
@@ -81,32 +81,40 @@ backed up first, and **Put my own saves back** in F6 brings them back.
 **Works**
 
 - Walking, driving and riding together, with the same traffic, street people, weather and time
-- Guns, health, chat, clothes, car lights and indicators. PvP if you both turn it on
-- Police: you both get the higher number of stars. Don't want them? **No police or attackers** in F6, on both PCs
+- Guns, health, chat, clothes, car lights and indicators. PvP if the host turns it on
+- Police: you both get the higher number of stars. Don't want them? The host turns on **No police or attackers** in F6
 - Races for up to 6
 - Friends' boats follow along properly, and boats parked at the docks are left alone
+- New in 0.4.5, not tried much yet: the host's settings in F6 count for everyone. You get your own back when you leave
+- New in 0.4.4, not tried much yet: the map, the menu and dying don't disconnect you from each other, boats and aircraft you've used stay visible when they're empty, police helicopters and boats are shared, and knocking each other over shows for both
 - New in 0.4.1, not tried much yet: you see each other's punches and kicks when they're aimed at you or street people
-- New in 0.4.0, not tried much yet: helicopters and planes follow the pilot, trailers come along behind a friend's lorry, and motorbikes and bicycles stay upright. Trains, and street and police helicopters, are separate in each game
+- New in 0.4.0, not tried much yet: helicopters and planes follow the pilot, trailers come along behind a friend's lorry, and motorbikes and bicycles stay upright. Trains and street helicopters are separate in each game
 - Since 0.3.7: street people wear the same clothes for both of you, and police cars and taxis look like police cars and taxis for both of you
 
 The host and the first friend who joins share the most. Anyone after that walks around with you, chats, races and has the same weather, but doesn't share cars, people or police yet, and is just a name tag when they're in a car.
 
 **In there but off, because I haven't tried them enough**
 
-You can turn these on in `mods\duomp\online.ini` while the game is closed. Change the 0 to a 1, or add the line if it's not there. You both need the first two on.
+You can turn these on in `mods\duomp\online.ini` while the game is closed. Change the 0 to a 1, or add the line if it's not there. Only the host needs them, except the last one: that has to be on for each of you before you start the game.
+
+**Same car paint and tuning** is off too, but it has its own line in F6. The host turns it on and it counts for everyone.
 
 | Line | What it does |
 | --- | --- |
 | `share_doors=1` | A door one of you opens, kicks in or unlocks is open for everyone |
+| `share_load=1` | A body one of you carries hangs on their shoulder for both of you |
+| `share_songs=1` | The same song on the car radio, not only the same station |
 | `share_scenes=1` | You see friends sit on the ground, smoke, dance and use the phone |
 | `run_in_menus=1` | The map and pause menu don't stop the game while a friend is in it. Not in missions |
 
 **Doesn't work yet**
 
+- Garage doors that open with a button, and cash machines pulled out of walls, only change for whoever did it
+- Planes with one seat only fit one of you
 - Missions, money, traffic lights, voice lines and hair aren't shared
-- Cars your friend brings can have a different colour or different parts
+- Cars can have a different colour or different parts for your friend, unless the host turns on **Same car paint and tuning**. A car only changes while it's standing still with nobody in it
 - If your friend is more than 120 m away you only see them move, no guns or actions
-- Reloads, guns on your friend's back, falling over and taking cover are in, but I haven't confirmed them with a real friend
+- Reloads, guns on your friend's back and taking cover are in, but I haven't confirmed them with a real friend
 
 ## What it does with your stuff
 
