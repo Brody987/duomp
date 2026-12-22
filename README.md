@@ -22,7 +22,7 @@ Anyone can download it and play. If you want something changed, open an issue or
 ## What you both need
 
 - Your own copy of the game (Xbox build 1.0.2.1) already running on a PC port. I use VODKA 0.8.1, the others are below
-- The same version of this mod. 0.3.6 to 0.3.10 can still join 0.4.0, but update if you can: the crash fixes only help whoever has them
+- The same version of this mod. 0.3.6 to 0.4.0 can still join 0.4.1, but update if you can: the crash fixes only help whoever has them
 
 ## Playing on different ports
 
@@ -85,6 +85,7 @@ backed up first, and **Put my own saves back** in F6 brings them back.
 - Police: you both get the higher number of stars. Don't want them? **No police or attackers** in F6, on both PCs
 - Races for up to 6
 - Friends' boats follow along properly, and boats parked at the docks are left alone
+- New in 0.4.1, not tried much yet: you see each other's punches and kicks when they're aimed at you or street people
 - New in 0.4.0, not tried much yet: helicopters and planes follow the pilot, trailers come along behind a friend's lorry, and motorbikes and bicycles stay upright. Trains, and street and police helicopters, are separate in each game
 - Since 0.3.7: street people wear the same clothes for both of you, and police cars and taxis look like police cars and taxis for both of you
 
@@ -92,13 +93,12 @@ The host and the first friend who joins share the most. Anyone after that walks 
 
 **In there but off, because I haven't tried them enough**
 
-You can turn these on in `mods\duomp\online.ini` while the game is closed. Change the 0 to a 1, or add the line if it's not there. You both need the first three on.
+You can turn these on in `mods\duomp\online.ini` while the game is closed. Change the 0 to a 1, or add the line if it's not there. You both need the first two on.
 
 | Line | What it does |
 | --- | --- |
 | `share_doors=1` | A door one of you opens, kicks in or unlocks is open for everyone |
 | `share_scenes=1` | You see friends sit on the ground, smoke, dance and use the phone |
-| `share_swings=1` | You see each other punch |
 | `run_in_menus=1` | The map and pause menu don't stop the game while a friend is in it. Not in missions |
 
 **Doesn't work yet**

@@ -1,5 +1,4 @@
-//! The friend's punches and kicks, seen here: their character swings at whoever they swing at. Off until two players
-//! have tried it (`share_swings`).
+//! The friend's punches and kicks, seen here: their character swings at whoever they swing at.
 //!
 //! The blow itself is told and done elsewhere (vitals.rs, people.rs). The swing here is the game's own melee for one of
 //! its characters, and must not hurt anyone a second time: while it runs, blows by characters the game leads do no

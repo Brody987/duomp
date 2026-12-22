@@ -72,7 +72,6 @@ struct Settings {
     same_clothes: bool,
     run_in_menus: bool,
     same_cars: bool,
-    share_swings: bool,
     share_weather: bool,
     outfits: bool,
     /// Traffic needs no limit: the car check made 130 in this game build without a freeze.
@@ -111,7 +110,6 @@ impl Settings {
             same_clothes: on("same_clothes", true),
             run_in_menus: on("run_in_menus", false),
             same_cars: on("same_cars", true),
-            share_swings: on("share_swings", false),
             share_weather: always("share_weather", true),
             outfits: always("share_outfits", true),
             cars_proven: on("cars_proven", true),
@@ -127,7 +125,7 @@ impl Settings {
     fn save(&self, dir: &Path) {
         let mut text = format!("name={}\nlook={}\n", self.name, self.look);
         for (k, v) in [("names", self.names), ("share_time", self.share_time), ("share_traffic", self.share_traffic),
-            ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("no_police", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("share_scenes", self.share_scenes), ("auto_update", self.auto_update), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("same_clothes", self.same_clothes), ("run_in_menus", self.run_in_menus), ("same_cars", self.same_cars), ("share_doors", self.share_doors), ("share_swings", self.share_swings), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp), ("allow_bring", self.allow_bring), ("debug", self.debug)] {
+            ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("no_police", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("share_scenes", self.share_scenes), ("auto_update", self.auto_update), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("same_clothes", self.same_clothes), ("run_in_menus", self.run_in_menus), ("same_cars", self.same_cars), ("share_doors", self.share_doors), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp), ("allow_bring", self.allow_bring), ("debug", self.debug)] {
             text += &format!("{k}={}\n", v as u8);
         }
         let _ = fs::write(dir.join("online.ini"), text);
@@ -1577,9 +1575,7 @@ impl App {
             }
             if p.first() == Some(&people::TAG) {
                 if p.get(1) == Some(&swing::KIND) {
-                    if self.set.share_swings {
-                        self.swings.hear(&p, now);
-                    }
+                    self.swings.hear(&p, now);
                 } else if self.hosting {
                     if self.set.extras {
                         Hits::decode(&p).into_iter().for_each(|h| self.crowd.hit(&h, now));
@@ -1848,7 +1844,7 @@ impl App {
         }
         if let (Some(link), true) = (&self.link, status.connected) {
             self.crowd.settle(now, me);
-            if self.set.share_swings {
+            {
                 let (body, crowd, walkers, hosting) = (self.body.entity, &self.crowd, &self.walkers, self.hosting);
                 let known = |e| if hosting { crowd.id_of(e) } else { walkers.id_of(e) };
                 let who = |e| if Some(e) == body { Some(At::You) } else { known(e).map(At::Person) };
@@ -1908,7 +1904,7 @@ impl App {
 
     fn swings_here(&mut self, now: f64, friend: Option<&State>) -> bool {
         let up = friend.is_some_and(|f| f.flags & (state::DEAD | state::IN_VEHICLE | state::JUMPING) == 0) && !self.vitals.is_down();
-        let body = self.body.entity.filter(|_| up && self.set.share_swings && self.body.shown() && !self.body.moves.untouchable() && !self.body.moves.lies());
+        let body = self.body.entity.filter(|_| up && self.body.shown() && !self.body.moves.untouchable() && !self.body.moves.lies());
         let (crowd, walkers, hosting) = (&self.crowd, &self.walkers, self.hosting);
         let swings = self.swings.run(now, body, |at| match at {
             At::You => game::player(),
