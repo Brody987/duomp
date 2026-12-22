@@ -16,8 +16,6 @@ fn main() {
         ["replay-join", code, file] => return replay(Role::Join { code: code.into() }, file),
         ["punch", code, file] => return punch(code, file),
         ["ride", code] => return ride(code),
-        ["chaos", identity, file] => return chaos(Role::Host { identity: identity.into() }, Some(file)),
-        ["chaos-join", code] => return chaos(Role::Join { code: code.into() }, None),
         _ => {}
     }
     let (args, folder) = match args[..] {
@@ -37,13 +35,19 @@ fn main() {
     let (mut showing, mut shots) = (usize::MAX, 0u8);
     let mut stand = None::<([f32; 3], f32)>;
     let mut near = State { clock: [12, 0, 0], ..State::default() };
+    let races = std::env::var("BOT_RACE").ok();
+    let (mut race, mut driven, mut asked) = (duomp::referee::Talk::default(), -8.0f32, false);
     while !link.status().failed {
         let t = start.elapsed().as_secs_f32();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
         if let Some(code) = link.status().code.filter(|_| !shown) {
             println!("CODE {code}");
             shown = true;
         }
         while let Some((from, m)) = link.receive_from() {
+            if races.is_some() && race.hear(ms, from, true, &m) {
+                continue;
+            }
             match duomp::police::Police::decode(&m) {
                 Some(duomp::police::Police::OnFoot(c)) => police[0] += c.people.len() as u32,
                 Some(duomp::police::Police::Cars(t)) => police[1] += t.cars.len() as u32,
@@ -70,7 +74,8 @@ fn main() {
             (true, 0) => (8.0, 0.2),
             (true, _) => (8.0, 0.8),
         };
-        angle += turn * (t - last);
+        let passed = t - last;
+        angle += turn * passed;
         last = t;
         let (sin, cos) = angle.sin_cos();
         let me = State {
@@ -130,6 +135,28 @@ fn main() {
                     link.send(p);
                 }
             }
+        }
+        if let Some(how) = &races {
+            let status = link.status();
+            let who = duomp::referee::Who::new(&status, &me.name, |s| players.get(&s.id).map_or("?".into(), |p| p.1.clone()));
+            if let Some(model) = u64::from_str_radix(how, 16).ok().filter(|m| *m > 1 && !asked && t > 20.0) {
+                asked = true;
+                race.ask(ms, duomp::referee::Track { id: t.to_bits(), model, laps: 3, points: duomp::referee::OVAL.to_vec() });
+            }
+            race.listen(ms, &who);
+            if let Some(r) = race.run() {
+                let speed = if r.off && r.mine.done.is_none() { 41.0 - f32::from(status.me) } else { 0.0 };
+                driven = if r.off { driven + speed * passed } else { -8.0 };
+                let (at, heading) = if r.off { r.track.along(driven) } else { r.track.grid(r.slot) };
+                let vel = [-heading.sin() * speed, heading.cos() * speed, 0.0];
+                let ride = state::Ride { model: r.track.model, pos: at, rot: [0.0, 0.0, heading], vel, seat: -1, yours: false, id: 0 };
+                (me.pos, me.vel, me.heading, me.ride) = (at, vel, heading, Some(ride));
+                me.flags |= state::IN_VEHICLE;
+            }
+            let held = race.run().is_some_and(|r| r.go_at - ms < 25_000.0);
+            race.drive(ms, &who, me.pos, held);
+            race.said.drain(..).for_each(|s| println!("RACE {s}"));
+            race.out.drain(..).for_each(|p| link.send(p));
         }
         link.send(Message::Player(me).encode());
         if t as u32 / 5 > told {
@@ -330,149 +357,4 @@ fn replay(role: Role, file: &str) {
     }
     println!("played to the end");
     std::thread::sleep(Duration::from_secs(2));
-}
-
-const CHAOS: [(&str, u32); 15] = [("pass", 30), ("meet", 26), ("fall", 12), ("cover", 10), ("shoot", 14), ("looks", 14), ("cars", 24), ("die", 14), ("away", 10),
-    ("silent", 8), ("poses", 16), ("jump", 8), ("flicker", 12), ("melee", 8), ("walk", 8)];
-
-fn chaos(role: Role, file: Option<&str>) {
-    use duomp::{moves::{Action as A, Moves}, people::Crowd};
-    const PISTOL: u32 = 0x362C_337E;
-    const RIFLE: u32 = 0x5DD5_E66D;
-    const JASON: u64 = 0xFBF1_DAE4_1545_B75D;
-    const LUCIA: u64 = 0x6B13_B6B4_3F95_9856;
-    let hosting = matches!(role, Role::Host { .. });
-    let mut packets = Vec::new();
-    if let Some(file) = file {
-        let all = std::fs::read(file).expect("the file");
-        let mut rest = &all[..];
-        while let Some((head, tail)) = rest.split_first_chunk::<8>() {
-            let (ms, n) = (u32::from_le_bytes([head[0], head[1], head[2], head[3]]), u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize);
-            let Some((m, tail)) = tail.split_at_checked(n) else { break };
-            packets.push((ms, m.to_vec()));
-            rest = tail;
-        }
-    }
-    let picked = std::env::var("CHAOS").unwrap_or_default();
-    let plan: Vec<(&str, u32)> = match picked.is_empty() {
-        true => CHAOS.to_vec(),
-        false => picked.split(',').filter_map(|n| CHAOS.iter().find(|c| c.0 == n).copied()).collect(),
-    };
-    let whole: u32 = plan.iter().map(|p| p.1).sum::<u32>() * 1000;
-    let link = start(role);
-    let (began, mut shown, mut doing) = (Instant::now(), false, "");
-    let (mut me, mut cars, mut at, mut lap) = (None::<State>, Vec::<Car>::new(), 0usize, 0u32);
-    let (mut stand, mut shots, mut told) = ([0.0f32; 3], 0u8, 0);
-    let (first, last) = (packets.first().map_or(0, |p| p.0), packets.last().map_or(1, |p| p.0));
-    while !link.status().failed {
-        let ms = began.elapsed().as_millis() as u32;
-        if let Some(code) = link.status().code.filter(|_| !shown) {
-            println!("CODE {code}");
-            shown = true;
-        }
-        while let Some(m) = link.receive() {
-            match Message::decode(&m) {
-                Some(Message::Player(s)) => me = Some(s),
-                Some(Message::Traffic(t)) if !hosting => cars = t.cars,
-                _ => {}
-            }
-        }
-        let Some(p) = &me else { std::thread::sleep(Duration::from_millis(15)); continue };
-        let mut into = ms % whole;
-        let (what, long) = plan.iter().copied().find(|c| { let here = into < c.1 * 1000; if !here { into -= c.1 * 1000 } here }).expect("in the plan");
-        let t = into as f32 / 1000.0;
-        if what != doing {
-            println!("{:.0} s: {what}", ms / 1000);
-            (doing, stand) = (what, [p.pos[0] + 3.0, p.pos[1] + 2.0, p.pos[2]]);
-        }
-        while let Some((at_ms, m)) = packets.get(at) {
-            if at_ms - first + lap * (last - first + 50) > ms { break }
-            at += 1;
-            if what == "silent" { continue }
-            if let Some(Message::Traffic(mut t)) = Message::decode(m) {
-                (t.time, cars) = (ms, t.cars.clone());
-                link.send(Message::Traffic(t).encode());
-            } else if let Some(mut c) = Crowd::decode(m) {
-                c.time = ms;
-                link.send(c.encode());
-            }
-        }
-        if at >= packets.len() && !packets.is_empty() { (at, lap) = (0, lap + 1) }
-        if what == "silent" { std::thread::sleep(Duration::from_millis(33)); continue }
-        let mut m = Moves { time: ms, action: A::None, shots, ..Default::default() };
-        let mut s = State { time: ms, flags: 0, pos: stand, vel: [0.0; 3], summon: 0, wanted: 0, ride: None, model: JASON, health: 170, name: "Chaos".into(), ..p.clone() };
-        let half = (t * 2.0) as u32;
-        match what {
-            "meet" => {
-                let far = if t < 10.0 { 420.0 } else { (420.0 - (t - 10.0) * 35.0).max(4.0) };
-                s.pos[0] = p.pos[0] + far;
-                if far > 5.0 && t >= 10.0 { s.vel = [-35.0, 0.0, 0.0] }
-                if t >= 10.0 && far > 5.0 && let Some(c) = cars.first() {
-                    s.flags |= state::IN_VEHICLE;
-                    s.ride = Some(state::Ride { model: c.model, pos: s.pos, rot: [0.0, 0.0, 1.57], vel: s.vel, seat: -1, yours: false, id: 0 });
-                }
-            }
-            "pass" => {
-                let a = t * 0.35;
-                let far = 197.0 + 48.0 * a.cos();
-                s.pos = [p.pos[0] + far, p.pos[1] + 20.0 * a.sin(), p.pos[2]];
-                s.vel = [-16.8 * a.sin(), 7.0 * a.cos(), 0.0];
-                s.flags |= (1 + half as u8 / 4 % 3) << state::GAIT_SHIFT;
-                m.weapon = if half % 12 < 6 { PISTOL } else { 0 };
-                if half % 2 == 0 && into % 200 < 34 {
-                    for p in duomp::arms::pretend(m.weapon, false, &[PISTOL, RIFLE]) { link.send(p); }
-                }
-            }
-            "fall" => if (t as u32) % 4 < 2 { m.action = A::Ragdoll; s.pos[2] -= 0.0 },
-            "cover" => if (t as u32) % 5 < 4 { m.action = A::Cover; m.scenario = 1 },
-            "shoot" => {
-                (m.weapon, m.action) = (if half % 8 < 4 { PISTOL } else { RIFLE }, A::Aim);
-                m.aim = [p.pos[0] + 5.0, p.pos[1], p.pos[2] + 1.0];
-                shots = (t * 6.0) as u8;
-                (m.shots, m.reloads) = (shots, (t / 3.0) as u8);
-                s.wanted = 3;
-            }
-            "looks" => s.model = [LUCIA, JASON, 0x1234, cars.first().map_or(1, |c| c.model), LUCIA, 0, JASON][(t / 2.0) as usize % 7],
-            "cars" => if let Some(c) = cars.get((t / 4.0) as usize % cars.len().max(1)) {
-                let drive = t % 4.0;
-                if drive < 3.2 {
-                    let ahead = [-c.rot[2].sin(), c.rot[2].cos()];
-                    let v = 14.0 * drive;
-                    s.flags |= state::IN_VEHICLE;
-                    s.pos = [p.pos[0] + 6.0 + ahead[0] * v * drive / 2.0, p.pos[1] + 6.0 + ahead[1] * v * drive / 2.0, p.pos[2]];
-                    s.vel = [ahead[0] * v, ahead[1] * v, 0.0];
-                    let seat = [-1, 0, 1, 7][(t / 4.0) as usize % 4];
-                    s.ride = Some(state::Ride { model: c.model, pos: s.pos, rot: c.rot, vel: s.vel, seat, yours: false, id: c.id });
-                }
-            },
-            "die" => if t % 7.0 < 5.0 { s.flags |= state::DEAD; s.health = 0 },
-            "away" => s.pos = if half % 6 < 3 { [p.pos[0] + 3000.0, p.pos[1] + 900.0, p.pos[2] + 40.0] } else { stand },
-            "poses" => m.action = [A::HandsUp, A::Climb, A::Swim, A::Ladder, A::SkyDive, A::Parachute, A::Fall, A::Crouch][half as usize / 4 % 8],
-            "jump" => if half % 3 == 0 { s.flags |= state::JUMPING; s.vel[2] = 3.0 },
-            "flicker" => {
-                m.action = [A::Ragdoll, A::Aim, A::Cover, A::Melee, A::None, A::Crouch, A::Ragdoll, A::Cover][(t * 3.0) as usize % 8];
-                m.weapon = if half % 2 == 0 { PISTOL } else { 0 };
-                m.aim = [p.pos[0], p.pos[1] + 9.0, p.pos[2]];
-                if (t * 3.0) as u32 % 5 == 0 { s.flags |= state::JUMPING }
-            }
-            "melee" => m.action = A::Melee,
-            _ => {
-                let a = t * 0.6;
-                s.pos = [p.pos[0] + 5.0 * a.cos(), p.pos[1] + 5.0 * a.sin(), p.pos[2]];
-                (s.vel, s.heading) = ([-3.0 * a.sin(), 3.0 * a.cos(), 0.0], a);
-            }
-        }
-        let _ = long;
-        if hosting {
-            s.flags |= state::HOST;
-            if (s.pos[0] - p.pos[0]).hypot(s.pos[1] - p.pos[1]) < 250.0 { s.flags |= state::SHARED }
-        }
-        link.send(Message::Player(s).encode());
-        link.send(m.encode());
-        if ms / 5000 > told {
-            told = ms / 5000;
-            println!("{} s connected {} {what}", ms / 1000, link.status().connected);
-        }
-        std::thread::sleep(Duration::from_millis(33));
-    }
 }

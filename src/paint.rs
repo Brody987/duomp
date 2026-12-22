@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::game::{self, Entity};
 use crate::link::Log;
@@ -26,7 +27,76 @@ const ROUNDS: u8 = 5;
 const CALLS: usize = 24;
 const READS: usize = 4;
 
+/// Changing the parts of a car that moves or has someone in it crashed the game (FasterMP, pull request 353 and
+/// copy_writable in vehicle_looks.rs, GPL-3.0-or-later): one that doesn't stand empty is looked at again this
+/// often, and after so many times only now and then. One that never does keeps its look.
+const WAIT_MS: f64 = 1000.0;
+const SLOW_MS: f64 = 10_000.0;
+const WAITS: u16 = 180;
+const STANDS: f32 = 0.15;
+const REACH: f32 = 10.0;
+
 static FAILED: Mutex<Option<&str>> = Mutex::new(None);
+
+const FIRST_MS: [f64; 2] = [REST_MS, 2000.0];
+const FRIENDS_FIRST_MS: [f64; 2] = [300.0, 1000.0];
+const LOOK_MS: f64 = 100.0;
+const SETTLE_MS: f64 = 200.0;
+
+static HELD_BACK: Mutex<Vec<(Entity, [Option<Instant>; 2])>> = Mutex::new(Vec::new());
+const FIRST: usize = 0;
+pub(crate) const LANDING: usize = 1;
+
+pub(crate) fn hold_back(car: Entity, why: usize, ms: f64) {
+    let mut all = HELD_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    all.retain(|h| h.0 != car && h.1.iter().flatten().any(|t| *t > now));
+    let mut until = [None; 2];
+    until[why] = Some(now + Duration::from_millis(ms.max(0.0) as u64));
+    all.push((car, until));
+}
+fn held_back(car: Entity, why: usize) -> bool {
+    let all = HELD_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    all.iter().find(|h| h.0 == car).and_then(|h| h.1[why]).is_some_and(|t| t > Instant::now())
+}
+fn let_go(car: Entity) {
+    HELD_BACK.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.0 != car);
+}
+
+pub fn busy(car: Entity) -> bool {
+    held_back(car, LANDING)
+}
+pub fn unfitted(car: Entity) -> bool {
+    held_back(car, FIRST)
+}
+
+#[derive(Clone, Copy)]
+pub struct Copied {
+    pub key: u16,
+    pub car: Entity,
+    pub stands: bool,
+    pub used: bool,
+}
+
+pub fn kit_and_preset(car: Entity) -> Option<(u32, u32)> {
+    #[cfg(target_env = "msvc")]
+    {
+        static BASE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let base = (*BASE.get_or_init(|| {
+            // SAFETY: as in [`Real::open`].
+            crate::world::base().filter(|b| unsafe { paint_check(*b) } == 1)
+        }))?;
+        let mut out = [0u32; 2];
+        // SAFETY: the C side writes these two words, reads with faults caught, and keeps no pointer.
+        let r = game::watched("a car's parts", || unsafe { paint_kit(base, &car, out.as_mut_ptr()) }, |r| *r >= 0);
+        (r == Some(1)).then_some((out[0], out[1]))
+    }
+    #[cfg(not(target_env = "msvc"))]
+    {
+        let _ = car;
+        None
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Look {
@@ -82,6 +152,8 @@ trait Shop {
     fn fitted(&self, car: Entity) -> Result<Option<Vec<(u32, u32)>>, Doubt>;
     fn slot(&self, item: u32) -> u32;
     fn change(&self, car: Entity, item: u32, remove: bool) -> Result<bool, Doubt>;
+    fn calm(&self, car: Entity) -> bool;
+    fn alone(&self, car: Entity) -> bool;
     fn model(&self, car: Entity) -> Option<u64>;
 }
 
@@ -89,6 +161,7 @@ trait Shop {
 unsafe extern "C" {
     fn paint_check(base: usize) -> i32;
     fn paint_read(base: usize, who: &Entity, pairs: *mut u32, capacity: u32) -> i32;
+    fn paint_kit(base: usize, who: &Entity, kit_and_preset: *mut u32) -> i32;
     fn paint_change(base: usize, who: &Entity, commands: &game::ClothingCommands, item: u32, remove: i32) -> i32;
 }
 
@@ -119,20 +192,19 @@ impl Shop for Real {
     fn fitted(&self, car: Entity) -> Result<Option<Vec<(u32, u32)>>, Doubt> {
         let mut pairs = [[0u32; 2]; READ];
         // SAFETY: the C side keeps to this many pairs and keeps no pointer.
-        let n = unsafe { paint_read(self.base, &car, pairs.as_mut_ptr().cast(), READ as u32) };
-        match n {
+        let n = game::watched("a car's parts", || unsafe { paint_read(self.base, &car, pairs.as_mut_ptr().cast(), READ as u32) }, |r| *r >= 0);
+        match n.unwrap_or(-1) {
             0 => Ok(None),
-            1.. => Ok(Some(pairs[..n as usize].iter().map(|p| (p[0], p[1])).collect())),
+            n @ 1.. => Ok(Some(pairs[..n as usize].iter().map(|p| (p[0], p[1])).collect())),
             _ => Err("a car's parts could not be read"),
         }
     }
     #[cfg(target_env = "msvc")]
     fn change(&self, car: Entity, item: u32, remove: bool) -> Result<bool, Doubt> {
-        *game::LAST.lock().unwrap_or_else(|e| e.into_inner()) = ("car part", true);
+        // The hook hides a failed command: it says 1 all the same.
         // SAFETY: on the script thread, for a car this mod made that still exists.
-        let r = unsafe { paint_change(self.base, &car, &self.commands, item, remove.into()) };
-        game::LAST.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
-        if r < 0 { Err("fitting a part to a car failed") } else { Ok(r > 0) }
+        let r = game::watched("car part", || unsafe { paint_change(self.base, &car, &self.commands, item, remove.into()) }, |_| false);
+        r.filter(|r| *r >= 0).map(|r| r > 0).ok_or("fitting a part to a car failed")
     }
     #[cfg(not(target_env = "msvc"))]
     fn fitted(&self, _: Entity) -> Result<Option<Vec<(u32, u32)>>, Doubt> {
@@ -149,6 +221,26 @@ impl Shop for Real {
     fn model(&self, car: Entity) -> Option<u64> {
         game::alive(car).then(|| game::model(car))
     }
+    fn calm(&self, car: Entity) -> bool {
+        const NEEDED: [&str; 2] = ["GET_ENTITY_SPEED", "GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS"];
+        if !NEEDED.into_iter().all(game::exists) || !game::alive(car) || crate::cars::in_use(car) || game::hangs_on_a_vehicle(car) || !game::still(car) {
+            return false;
+        }
+        let seats = game::call("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[car.lo, car.hi])[0] as i32;
+        stands(game::unf(game::call("GET_ENTITY_SPEED", &[car.lo, car.hi])[0])) && (0..=32).contains(&seats)
+            && (game::DRIVER..seats).all(|s| game::in_seat(car, s).is_none())
+    }
+    fn alone(&self, car: Entity) -> bool {
+        if !["GET_VEHICLE_PED_IS_ENTERING", "GET_SEAT_PED_IS_TRYING_TO_ENTER"].into_iter().all(game::exists) {
+            return false;
+        }
+        let at = game::position(car);
+        !game::peds().into_iter().any(|p| crate::motion::distance(game::position(p), at) < REACH && game::entering(p).is_some_and(|c| c.0 == car))
+    }
+}
+
+fn stands(speed: f32) -> bool {
+    (0.0..STANDS).contains(&speed)
 }
 
 struct Ours {
@@ -171,11 +263,28 @@ struct Fit {
     orders: VecDeque<(u32, bool)>,
     matched: bool,
     gave_up: bool,
+    waits: u16,
+    given: Vec<(u32, bool)>,
+    landing: Option<f64>,
+    had: Option<Vec<(u32, u32)>>,
 }
 
 impl Fit {
     fn new(sum: u32, due: f64) -> Fit {
-        Fit { sum, due, rounds: 0, orders: VecDeque::new(), matched: false, gave_up: false }
+        Fit { sum, due, rounds: 0, orders: VecDeque::new(), matched: false, gave_up: false, waits: 0, given: Vec::new(), landing: None, had: None }
+    }
+
+    fn stop(&mut self, now: f64, first: bool) {
+        if !self.orders.is_empty() {
+            self.orders.clear();
+            self.rounds = self.rounds.saturating_sub(1);
+        }
+        if !self.given.is_empty() {
+            (self.landing, self.due) = (Some(now + ROUND_MS), now + LOOK_MS);
+            return;
+        }
+        self.waits = self.waits.saturating_add(1);
+        self.due = now + if first { LOOK_MS } else if self.waits < WAITS { WAIT_MS } else { SLOW_MS };
     }
 }
 
@@ -227,7 +336,7 @@ impl Paint {
         }
     }
 
-    pub fn run(&mut self, now: f64, cars: &[(u16, Entity)], copies: &[(u16, Entity)], log: &Log) -> Vec<Vec<u8>> {
+    pub fn run(&mut self, now: f64, cars: &[(u16, Entity)], copies: &[Copied], log: &Log) -> Vec<Vec<u8>> {
         if FAILED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             return Vec::new();
         }
@@ -248,14 +357,14 @@ impl Paint {
         }
     }
 
-    fn step(&mut self, now: f64, shop: &impl Shop, cars: &[(u16, Entity)], copies: &[(u16, Entity)], log: &Log) -> Result<Vec<Vec<u8>>, Doubt> {
+    fn step(&mut self, now: f64, shop: &impl Shop, cars: &[(u16, Entity)], copies: &[Copied], log: &Log) -> Result<Vec<Vec<u8>>, Doubt> {
         self.read(now, shop, cars)?;
         self.fit(now, shop, copies, log)?;
         Ok(self.outgoing(now))
     }
 
     fn read(&mut self, now: f64, shop: &impl Shop, cars: &[(u16, Entity)]) -> Result<(), Doubt> {
-        if now < self.read_at {
+        if now < self.read_at || !crate::turns::may(crate::turns::Job::Paint) {
             return Ok(());
         }
         self.read_at = now + 25.0;
@@ -264,14 +373,15 @@ impl Paint {
         for (key, car) in cars {
             let o = self.ours.entry(*key).or_insert(Ours { car: *car, seen: None, look: None, read_at: 0.0, sent_at: f64::MIN });
             if o.car != *car {
-                (o.car, o.seen, o.read_at) = (*car, None, 0.0);
+                (o.car, o.seen, o.look, o.read_at) = (*car, None, None, 0.0);
             }
         }
         let mut due: Vec<(u16, f64)> = cars.iter().map(|c| (c.0, self.ours[&c.0].read_at)).filter(|c| now >= c.1).collect();
         due.sort_by(|a, b| a.1.total_cmp(&b.1));
         for (key, _) in due.into_iter().take(READS) {
             let Some(o) = self.ours.get_mut(&key) else { continue };
-            o.read_at = now + if o.look.is_some() { 1000.0 } else { 500.0 };
+            let (gap, sure) = if key == MINE { (150.0, 120.0) } else { (500.0, 400.0) };
+            o.read_at = now + if o.look.is_some() { 1000.0 } else { gap };
             let Some(model) = shop.model(o.car) else { continue };
             let Some(fitted) = shop.fitted(o.car)? else { continue };
             let mut items: Vec<u32> = fitted.iter().filter(|f| f.1 != 0 && !NOT_LOOKS.contains(&f.0)).map(|f| f.1).collect();
@@ -283,7 +393,7 @@ impl Paint {
             let look = Look { model, items };
             match &o.seen {
                 Some((was, since)) if *was == look => {
-                    if now - since >= 400.0 && o.look.as_ref() != Some(&look) {
+                    if now - since >= sure && o.look.as_ref() != Some(&look) {
                         (o.look, o.sent_at) = (Some(look), f64::MIN);
                     }
                 }
@@ -312,37 +422,87 @@ impl Paint {
         out
     }
 
-    fn fit(&mut self, now: f64, shop: &impl Shop, copies: &[(u16, Entity)], log: &Log) -> Result<(), Doubt> {
-        let here: HashSet<Entity> = copies.iter().map(|c| c.1).collect();
+    fn fit(&mut self, now: f64, shop: &impl Shop, copies: &[Copied], log: &Log) -> Result<(), Doubt> {
+        let here: HashSet<Entity> = copies.iter().map(|c| c.car).collect();
         self.born.retain(|e, _| here.contains(e));
         self.fits.retain(|e, _| here.contains(e));
-        let (mut calls, mut reads) = (CALLS, READS);
-        for (key, car) in copies {
+        let friend_sends = self.held.as_ref().is_some_and(|h| now - h.1 < 5000.0);
+        let (mut calls, mut looks, mut asked) = (CALLS, READS, false);
+        for c in copies {
+            let (key, car) = (&c.key, &c.car);
+            let [rest, begin_by] = if *key == MINE { FRIENDS_FIRST_MS } else { FIRST_MS };
+            let new = !self.born.contains_key(car);
             let born = *self.born.entry(*car).or_insert(now);
+            if new && c.stands && if *key == MINE { friend_sends } else { self.theirs.contains_key(key) } {
+                hold_back(*car, FIRST, begin_by);
+            }
             let Some(t) = self.theirs.get_mut(key) else { continue };
             t.used = now;
             let sum = t.look.sum();
-            let f = self.fits.entry(*car).or_insert_with(|| Fit::new(sum, born + REST_MS));
+            let f = self.fits.entry(*car).or_insert_with(|| Fit::new(sum, born + rest));
             if f.sum != sum {
-                *f = Fit::new(sum, born + REST_MS);
+                let landed = f.given.is_empty();
+                *f = Fit::new(sum, if landed { born + rest } else { now + ROUND_MS });
             }
-            if f.gave_up || now < f.due || calls == 0 || f.orders.is_empty() && reads == 0 || shop.model(*car) != Some(t.look.model) {
+            if f.gave_up || now < f.due || looks == 0 || shop.model(*car) != Some(t.look.model) {
                 continue;
             }
+            let slots = &mut self.slots;
+            if slots.len() > 4096 {
+                slots.clear();
+            }
+            let mut missing = |have: &[(u32, u32)]| {
+                slots.extend(have.iter().map(|h| (h.1, h.0)));
+                orders(&t.look.items, have, &mut |i| *slots.entry(i).or_insert_with(|| shop.slot(i)))
+            };
+            if let Some(until) = f.landing {
+                looks -= 1;
+                let have = shop.fitted(*car)?.unwrap_or_default();
+                let there: HashSet<u32> = have.iter().map(|h| h.1).collect();
+                let landed = f.given.iter().all(|(i, off)| there.contains(i) != *off);
+                if landed {
+                    hold_back(*car, LANDING, SETTLE_MS);
+                }
+                if landed || now >= until {
+                    f.matched = !have.is_empty() && missing(&have).is_empty();
+                    if f.matched && *key == MINE {
+                        log(&format!("car colours: the friend's car is like theirs, {} parts", t.look.items.len()));
+                    }
+                    f.due = if f.matched { now + 5000.0 } else { until.max(now + SETTLE_MS) };
+                    f.given.clear();
+                    f.landing = None;
+                } else {
+                    f.due = now + LOOK_MS;
+                }
+                continue;
+            }
+            if calls < CALLS {
+                continue;
+            }
+            looks -= 1;
+            let first = now < born + begin_by;
+            let late = c.used && !first && f.given.is_empty();
+            if !c.stands || late || !shop.calm(*car) {
+                f.stop(now, first);
+                continue;
+            }
+            f.waits = 0;
             if f.orders.is_empty() {
-                reads -= 1;
                 let Some(have) = shop.fitted(*car)? else {
-                    f.due = now + 1000.0;
+                    f.due = now + if first { LOOK_MS } else { 1000.0 };
                     continue;
                 };
-                let slots = &mut self.slots;
-                slots.extend(have.iter().map(|h| (h.1, h.0)));
-                f.orders = orders(&t.look.items, &have, &mut |i| *slots.entry(i).or_insert_with(|| shop.slot(i)));
+                if *key == MINE && first && f.had.as_ref() != Some(&have) {
+                    (f.had, f.due) = (Some(have), now + LOOK_MS);
+                    continue;
+                }
+                f.orders = missing(&have);
                 if f.orders.is_empty() {
                     if !f.matched && *key == MINE {
                         log(&format!("car colours: the friend's car is like theirs, {} parts", t.look.items.len()));
                     }
                     (f.matched, f.due) = (true, now + 5000.0);
+                    let_go(*car);
                     continue;
                 }
                 f.matched = false;
@@ -353,18 +513,29 @@ impl Paint {
                     log(&format!("car colours: car {key} model {:016X} still differs in {} of {} parts: {}", t.look.model, f.orders.len(),
                         t.look.items.len(), some.join(", ")));
                     f.orders.clear();
+                    let_go(*car);
                     continue;
                 }
                 f.rounds += 1;
             }
+            if std::mem::replace(&mut asked, true) {
+                continue;
+            }
+            if !shop.alone(*car) {
+                f.stop(now, first);
+                continue;
+            }
+            hold_back(*car, LANDING, ROUND_MS);
             while calls > 0 && let Some((item, remove)) = f.orders.pop_front() {
                 calls -= 1;
-                if !shop.change(*car, item, remove)? {
+                if shop.change(*car, item, remove)? {
+                    f.given.push((item, remove));
+                } else {
                     f.orders.clear();
                 }
             }
             if f.orders.is_empty() {
-                f.due = now + ROUND_MS;
+                (f.landing, f.due) = (Some(now + ROUND_MS), now + LOOK_MS);
             }
         }
         Ok(())
@@ -396,6 +567,10 @@ mod tests {
         Arc::new(|_| {})
     }
 
+    fn parked(key: u16, n: u64) -> Copied {
+        Copied { key, car: e(n), stands: true, used: false }
+    }
+
     const SLOTS: u32 = 150;
 
     #[derive(Default)]
@@ -404,6 +579,10 @@ mod tests {
         refuses: Vec<u32>,
         calls: Cell<usize>,
         breaks: bool,
+        taken: RefCell<HashSet<Entity>>,
+        near: RefCell<HashSet<Entity>>,
+        scans: Cell<usize>,
+        lost: bool,
     }
     impl Garage {
         fn car(&self, n: u64, kind: u32) {
@@ -427,7 +606,12 @@ mod tests {
             item / 1000
         }
         fn change(&self, car: Entity, item: u32, remove: bool) -> Result<bool, Doubt> {
+            assert!(self.calm(car), "never changed while it moves or has someone in it");
+            assert!(!self.near.borrow().contains(&car), "nor while someone gets in");
             self.calls.set(self.calls.get() + 1);
+            if self.lost {
+                return Ok(true);
+            }
             let mut cars = self.cars.borrow_mut();
             let c = cars.get_mut(&car).unwrap();
             if remove {
@@ -437,14 +621,21 @@ mod tests {
             }
             Ok(true)
         }
+        fn calm(&self, car: Entity) -> bool {
+            !self.taken.borrow().contains(&car)
+        }
+        fn alone(&self, car: Entity) -> bool {
+            self.scans.set(self.scans.get() + 1);
+            !self.near.borrow().contains(&car)
+        }
         fn model(&self, car: Entity) -> Option<u64> {
             self.cars.borrow().contains_key(&car).then_some(7)
         }
     }
 
-    fn play(a: &mut Paint, b: &mut Paint, g: &Garage, ms: std::ops::Range<u32>, cars: &[(u16, Entity)], copies: &[(u16, Entity)], mut keep: impl FnMut() -> bool) {
+    fn play(a: &mut Paint, b: &mut Paint, g: &Garage, ms: std::ops::Range<u32>, cars: &[(u16, Entity)], copies: &[Copied], mut keep: impl FnMut() -> bool) {
         for t in ms.step_by(16) {
-            let (now, before) = (f64::from(t), g.calls.get());
+            let (now, before, scans) = (f64::from(t), g.calls.get(), g.scans.get());
             for p in a.step(now, g, cars, &[], &quiet()).unwrap() {
                 assert!(p.len() < 1000);
                 if keep() {
@@ -458,6 +649,8 @@ mod tests {
                 }
             }
             assert!(g.calls.get() - before <= CALLS);
+            assert!(g.scans.get() - scans <= 1, "everybody is asked once a frame at most");
+            assert!(g.scans.get() == scans || g.calls.get() > before || !g.near.borrow().is_empty(), "and only for a part that is changed");
         }
     }
 
@@ -470,7 +663,7 @@ mod tests {
             g.car(1000 + n, 20);
             g.set(1000 + n, 151, 151_001);
             cars.push((n as u16, e(n)));
-            copies.push((n as u16, e(1000 + n)));
+            copies.push(parked(n as u16, 1000 + n));
         }
         let mut x = 1u32;
         let (mut a, mut b) = (Paint::default(), Paint::default());
@@ -495,14 +688,202 @@ mod tests {
         g.car(1, 1);
         g.car(2, 2);
         let (mut a, mut b) = (Paint::default(), Paint::default());
-        play(&mut a, &mut b, &g, 0..20_000, &[(MINE, e(1))], &[(MINE, e(2))], || true);
+        play(&mut a, &mut b, &g, 0..20_000, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
         let calls = g.calls.get();
         assert_eq!(calls, SLOTS as usize + usize::from(ROUNDS) - 1);
         assert_eq!(g.cars.borrow()[&e(2)][&1], 1002, "its own body stays");
-        play(&mut a, &mut b, &g, 20_000..30_000, &[(MINE, e(1))], &[(MINE, e(2))], || true);
+        play(&mut a, &mut b, &g, 20_000..30_000, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
         assert_eq!(g.calls.get(), calls);
         g.set(2, 1, 1001);
         assert!(g.same(1, 2), "all else is right");
+    }
+
+    #[test]
+    fn a_car_that_moves_or_has_someone_in_it_waits_and_is_fitted_once_it_stands_empty() {
+        let g = Garage::default();
+        g.car(1, 1);
+        g.car(2, 2);
+        g.taken.borrow_mut().insert(e(2));
+        let (mut a, mut b) = (Paint::default(), Paint::default());
+        play(&mut a, &mut b, &g, 0..200_000, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
+        assert_eq!(g.calls.get(), 0, "it keeps its look");
+        assert!(b.fits[&e(2)].waits >= WAITS && b.fits[&e(2)].due > 200_000.0);
+        assert_eq!((b.fits.len(), b.born.len()), (1, 1));
+        g.taken.borrow_mut().clear();
+        play(&mut a, &mut b, &g, 200_000..216_000, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
+        assert!(g.same(1, 2) && b.fits[&e(2)].waits == 0);
+    }
+
+    #[test]
+    fn someone_getting_in_halfway_stops_it_at_once_and_costs_no_round() {
+        let g = Garage::default();
+        g.car(1, 1);
+        g.car(2, 2);
+        let (mut a, mut b) = (Paint::default(), Paint::default());
+        let mut t = 0;
+        while g.calls.get() == 0 {
+            play(&mut a, &mut b, &g, t..t + 16, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
+            t += 16;
+        }
+        assert_eq!(g.calls.get(), CALLS);
+        for _ in 0..20 {
+            g.taken.borrow_mut().insert(e(2));
+            let calls = g.calls.get();
+            play(&mut a, &mut b, &g, t..t + 1600, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
+            assert_eq!(g.calls.get(), calls);
+            g.taken.borrow_mut().clear();
+            t += 1600;
+            if !g.same(1, 2) {
+                play(&mut a, &mut b, &g, t..t + 1100, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
+                t += 1104;
+            }
+        }
+        assert!(g.same(1, 2) && !b.fits[&e(2)].gave_up);
+    }
+
+    #[test]
+    fn one_car_is_changed_in_a_frame() {
+        let g = Garage::default();
+        let (mut a, mut b) = (Paint::default(), Paint::default());
+        for n in 1..=5u64 {
+            g.car(n, 1);
+            g.car(100 + n, 2);
+            g.set(n, 9, 9001);
+            let same = g.cars.borrow()[&e(n)].clone();
+            g.cars.borrow_mut().insert(e(100 + n), same);
+            g.set(100 + n, 9, 9002);
+        }
+        let cars: Vec<_> = (1..=5u64).map(|n| (n as u16, e(n))).collect();
+        let copies: Vec<_> = (1..=5u64).map(|n| parked(n as u16, 100 + n)).collect();
+        for t in 0..400 {
+            let calls = g.calls.get();
+            play(&mut a, &mut b, &g, t * 16..t * 16 + 1, &cars, &copies, || true);
+            assert!(g.calls.get() - calls <= 1);
+        }
+        assert!((1..=5).all(|n| g.same(n, 100 + n)));
+    }
+
+    #[test]
+    fn only_a_speed_that_is_one_and_next_to_nothing_counts_as_standing() {
+        assert!(stands(0.0) && stands(0.149));
+        for v in [0.15, 20.0, -0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!stands(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn nobody_is_put_into_a_copy_while_its_parts_are_on_their_way() {
+        let (new, fitted) = (e(900_001), e(900_002));
+        assert!(!busy(new) && !unfitted(new));
+        hold_back(new, FIRST, 60_000.0);
+        hold_back(fitted, LANDING, 60_000.0);
+        assert!(!busy(new) && unfitted(new) && busy(fitted) && !unfitted(fitted));
+        hold_back(new, LANDING, 60_000.0);
+        assert!(busy(new) && !unfitted(new));
+        let_go(new);
+        assert!(!busy(new) && !unfitted(new) && busy(fitted));
+        hold_back(fitted, LANDING, 0.0);
+        assert!(!busy(fitted));
+    }
+
+    #[test]
+    fn the_friends_new_car_is_fitted_while_they_wait_beside_it_and_that_is_soon_over() {
+        let g = Garage::default();
+        g.car(910_001, 1);
+        g.car(910_002, 2);
+        let copy = Copied { used: true, ..parked(MINE, 910_002) };
+        let (mut a, mut b) = (Paint::default(), Paint::default());
+        play(&mut a, &mut b, &g, 0..16, &[(MINE, e(910_001))], &[copy], || true);
+        assert!(unfitted(copy.car), "waited for before it is known what it looks like");
+        play(&mut a, &mut b, &g, 16..900, &[(MINE, e(910_001))], &[copy], || true);
+        assert!(g.same(910_001, 910_002) && b.fits[&copy.car].matched && !unfitted(copy.car));
+        g.set(910_001, 3, 3008);
+        play(&mut a, &mut b, &g, 912..30_000, &[(MINE, e(910_001))], &[copy], || true);
+        assert!(!g.same(910_001, 910_002));
+        play(&mut a, &mut b, &g, 30_000..45_000, &[(MINE, e(910_001))], &[parked(MINE, 910_002)], || true);
+        assert!(g.same(910_001, 910_002));
+    }
+
+    #[test]
+    fn what_the_friends_car_looks_like_comes_too_late_and_they_no_longer_wait() {
+        let g = Garage::default();
+        g.car(1, 1);
+        g.car(2, 2);
+        let copy = Copied { used: true, ..parked(MINE, 2) };
+        let mut p = Paint::default();
+        for t in 0..1000u32 {
+            if t == 70 {
+                p.hear(1120.0, &Look { model: 7, items: vec![1001] }.encode(MINE));
+            }
+            p.step(f64::from(t) * 16.0, &g, &[], &[copy], &quiet()).unwrap();
+        }
+        assert_eq!(g.calls.get(), 0);
+    }
+
+    #[test]
+    fn a_copy_someone_waits_for_gets_one_round_and_is_free_again_in_time() {
+        let g = Garage { lost: true, ..Garage::default() };
+        g.car(2, 2);
+        for (key, all) in [(MINE, 2500), (9, 3500)] {
+            let mut p = Paint::default();
+            let before = g.calls.get();
+            let copy = Copied { used: true, ..parked(key, 2) };
+            let mut last = 0;
+            for t in (0..60_000u32).step_by(16) {
+                if t % 1600 == 0 {
+                    p.hear(f64::from(t), &Look { model: 7, items: (1..=100).map(|s| s * 1000).collect() }.encode(key));
+                }
+                p.step(f64::from(t), &g, &[], &[copy], &quiet()).unwrap();
+                if p.fits[&copy.car].landing.is_some() || !p.fits[&copy.car].given.is_empty() {
+                    last = t;
+                }
+            }
+            assert_eq!(g.calls.get() - before, SLOTS as usize);
+            assert!(last > 0 && f64::from(last) + SETTLE_MS < f64::from(all), "{last}");
+        }
+    }
+
+    #[test]
+    fn nothing_more_is_given_once_the_other_games_car_drives_off() {
+        let g = Garage::default();
+        g.car(2, 2);
+        let mut p = Paint::default();
+        let (stands, drives) = (parked(9, 2), Copied { stands: false, used: true, ..parked(9, 2) });
+        let mut t = 0;
+        let mut run = |p: &mut Paint, copy: Copied, frames: u32| {
+            for _ in 0..frames {
+                p.hear(f64::from(t), &Look { model: 7, items: (1..=SLOTS).map(|s| s * 1000 + 1).collect() }.encode(9));
+                p.step(f64::from(t), &g, &[], &[copy], &quiet()).unwrap();
+                t += 16;
+                if copy.stands && g.calls.get() > 0 {
+                    break;
+                }
+            }
+            g.calls.get()
+        };
+        assert_eq!(run(&mut p, stands, 500), CALLS);
+        assert_eq!(run(&mut p, drives, 2000), CALLS, "not one more");
+        assert!(p.fits[&e(2)].landing.is_none() && p.fits[&e(2)].given.is_empty());
+        let mut p = Paint::default();
+        assert_eq!(run(&mut p, drives, 2000), CALLS);
+    }
+
+    #[test]
+    fn someone_on_the_way_in_stops_it_and_the_cars_that_need_nothing_ask_nobody() {
+        let g = Garage::default();
+        g.car(1, 1);
+        g.car(2, 2);
+        g.near.borrow_mut().insert(e(2));
+        let (mut a, mut b) = (Paint::default(), Paint::default());
+        play(&mut a, &mut b, &g, 0..20_000, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
+        assert_eq!(g.calls.get(), 0);
+        assert!(g.scans.get() > 0 && !b.fits[&e(2)].gave_up);
+        g.near.borrow_mut().clear();
+        play(&mut a, &mut b, &g, 20_000..30_000, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
+        assert!(g.same(1, 2));
+        let scans = g.scans.get();
+        play(&mut a, &mut b, &g, 30_000..60_000, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
+        assert_eq!(g.scans.get(), scans);
     }
 
     #[test]
@@ -531,7 +912,7 @@ mod tests {
         for round in 1..3 {
             let mut b = Paint::default();
             g.car(2, 2);
-            play(&mut a, &mut b, &g, round * 20_000..round * 20_000 + 10_000, &[(MINE, e(1))], &[(MINE, e(2))], || true);
+            play(&mut a, &mut b, &g, round * 20_000..round * 20_000 + 10_000, &[(MINE, e(1))], &[parked(MINE, 2)], || true);
             assert!(g.same(1, 2));
         }
     }
@@ -543,7 +924,7 @@ mod tests {
         let mut p = Paint::default();
         p.hear(0.0, &Look { model: 8, items: vec![1001] }.encode(MINE));
         for t in 0..1000 {
-            p.step(f64::from(t) * 16.0, &g, &[], &[(MINE, e(2))], &quiet()).unwrap();
+            p.step(f64::from(t) * 16.0, &g, &[], &[parked(MINE, 2)], &quiet()).unwrap();
         }
         assert_eq!(g.calls.get(), 0);
         assert!(p.step(20_000.0, &Garage { breaks: true, ..g }, &[(1, e(2))], &[], &quiet()).is_err());

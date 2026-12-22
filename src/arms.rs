@@ -616,10 +616,14 @@ pub fn give(e: Entity, weapon: u32) {
     }
 }
 
+pub fn keep(e: Entity) {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain(|g| g.0 != e);
+}
+
 /// One a round, and only in rounds of a script that may own things (larp-coop's finding).
 fn give_waiting() {
     let mut all = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    all.retain(|g| game::alive(g.0));
+    all.retain(|g| game::alive(g.0) && !game::scene_has(g.0));
     if all.is_empty() || !exists(GIVE) || !game::owns_things() {
         return;
     }
@@ -743,6 +747,17 @@ mod tests {
         assert_eq!(a.wear.step(1e9, &[7], &[], [0; 2]), None, "given up on this one");
         a.meet(new);
         assert_eq!(a.wear.step(1e9, &[7], &[], [0; 2]), Some((7, true)));
+    }
+
+    #[test]
+    fn nothing_waits_for_someone_a_scene_has() {
+        let [sits, stands] = [901, 902].map(|n| Entity { lo: n, hi: 9 });
+        [(sits, 1), (stands, 1), (sits, 2), (sits, 2)].into_iter().for_each(|(e, w)| give(e, w));
+        let waits = |e: Entity| WAITING.lock().unwrap().iter().filter(|g| g.0 == e).count();
+        assert_eq!((waits(sits), waits(stands)), (2, 1));
+        keep(sits);
+        assert_eq!((waits(sits), waits(stands)), (0, 1));
+        keep(stands);
     }
 
     #[test]

@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+use crate::safely;
+
 const MANAGER: usize = 0x99A_AD30;
 const LISTS: [(usize, usize); 3] = [(0x2F60, 0x3428), (0x30F8, 0x3440), (0x3290, 0x3458)];
 
@@ -22,33 +24,31 @@ pub fn bytes(at: usize, n: usize) -> Option<Vec<u8>> {
     (ok != 0 && got == n).then_some(v)
 }
 
-const SCRIPTS_LOCK: usize = 0xAAD_44E0;
-const GIVE_BACK: usize = 0x4D9_DAB0;
-const GIVE_BACK_IS: [u8; 24] = [
-    0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10, 0x75, 0x2A, 0x49, 0xB8, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0x44, 0x8D, 0x48, 0xFF, 0x48, 0x89,
-];
-
-fn held(words: [u32; 5]) -> Option<(u32, u32)> {
-    (words[1] != u32::MAX && (1..100).contains(&words[4])).then_some((words[1], words[4]))
-}
-
-pub fn free_scripts_lock() -> String {
-    let Some(b) = base() else { return "another build of the game".into() };
-    let look = || read::<5>(b + SCRIPTS_LOCK).and_then(held);
-    let Some(first) = look() else { return "the scripts' lock is free".into() };
-    for _ in 0..25 {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        if look() != Some(first) {
-            return "the scripts' lock is in use by others".into();
+pub fn code(at: usize, n: usize) -> Option<Vec<u8>> {
+    let mut v = bytes(at, n)?;
+    for i in 0..n.saturating_sub(8) {
+        if let Some((was, _)) = own_place(at + i, &v[i..i + 9]) {
+            v[i..i + 9].copy_from_slice(&was);
         }
     }
-    if bytes(b + GIVE_BACK, GIVE_BACK_IS.len()).is_none_or(|now| now != GIVE_BACK_IS) {
-        return "the scripts' lock is stuck, and what frees it isn't as expected".into();
+    Some(v)
+}
+fn own_place(at: usize, now: &[u8]) -> Option<([u8; 9], u32)> {
+    if now[0] != 0xE8 || now[5..9] != [0x0F, 0x1F, 0x40, 0] {
+        return None;
     }
-    // SAFETY: the game's own function, checked to be there; it takes the lock's address and nothing else.
-    let give_back: extern "win64" fn(usize) = unsafe { std::mem::transmute(b + GIVE_BACK) };
-    (0..first.1).for_each(|_| give_back(b + SCRIPTS_LOCK));
-    format!("the scripts' lock was stuck {} deep, given back", first.1)
+    let to = (at + 5).wrapping_add_signed(i32::from_le_bytes(now[1..5].try_into().ok()?) as isize);
+    let b = bytes(to, 17)?;
+    let mov = b[0] == 0x65 && b[1] & 0xFB == 0x48 && b[2] == 0x8B && b[3] & 0xC7 == 4 && b[4..9] == [0x25, 0x58, 0, 0, 0];
+    let lea = b[9] & 0xFA == 0x48 && b[10] == 0x8D && b[11] & 0xC0 == 0x80 && b[16] == 0xC3;
+    (mov && lea).then(|| (std::array::from_fn(|i| b[i]), u32::from_le_bytes([b[12], b[13], b[14], b[15]])))
+}
+pub fn thread_place(at: usize) -> Option<u32> {
+    let now = bytes(at, 9)?;
+    match own_place(at, &now) {
+        Some((_, place)) => (place < 0x4000 && place % 8 == 0).then_some(place),
+        None => (now[0] == 0x65 && now[4..] == [0x25, 0x58, 0, 0, 0]).then_some(0),
+    }
 }
 
 const PHYSICS: usize = 0xA95_DEE0;
@@ -72,6 +72,22 @@ pub fn physics_at_work() -> bool {
 
 const OBJECT: usize = 0x35_0170;
 const ANIMATED: usize = 0x4D9_FA40;
+const MUST_KNOW: [&str; 2] = ["the look-up of an entity", "the look-up of a body's moves"];
+pub fn must_know(name: &str) -> bool {
+    MUST_KNOW.contains(&name)
+}
+pub fn blind() -> bool {
+    MUST_KNOW.iter().any(|n| crate::game::is_broken(n))
+}
+
+fn found(base: usize, e: &crate::game::Entity) -> Option<usize> {
+    // SAFETY: the game's own look-up, at its place in the one build `base` accepts. It only reads, 16 bytes of `e`.
+    unsafe { safely::call(MUST_KNOW[0], base + OBJECT, [std::ptr::from_ref(e) as u64]) }.map(|a| a as usize)
+}
+fn animated(base: usize, id: u32) -> Option<usize> {
+    // SAFETY: as in [`found`]; it takes the number only.
+    unsafe { safely::call(MUST_KNOW[1], base + ANIMATED, [id.into()]) }.map(|a| a as usize)
+}
 
 fn parts(rows: [u32; 4]) -> impl Iterator<Item = u8> {
     rows.into_iter().flat_map(u32::to_le_bytes).take(12).enumerate().filter(|(i, p)| i % 6 != 0 && *p < 30).map(|(_, p)| p)
@@ -79,8 +95,7 @@ fn parts(rows: [u32; 4]) -> impl Iterator<Item = u8> {
 
 fn object(e: crate::game::Entity) -> Option<(usize, u32)> {
     let base = base()?;
-    // SAFETY: the game's own look-up, at its place in the one build `base` accepts. It only reads.
-    let object = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const crate::game::Entity) -> usize>(base + OBJECT)(&e) };
+    let object = found(base, &e)?;
     let id = read::<1>(object.checked_add(0x9C).filter(|_| object != 0)?)?[0];
     Some((object, id))
 }
@@ -99,7 +114,7 @@ pub fn gun_of(e: crate::game::Entity) -> Option<usize> {
     }
     let (_, id) = object(e)?;
     // SAFETY: the game's own look-up, its bytes just checked. It only reads, and gives 0 for anything else.
-    Some(unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u32) -> usize>(base + GUN)(id) }).filter(|g| *g != 0)
+    unsafe { safely::call("the look-up of a gun", base + GUN, [id.into()]) }.map(|g| g as usize).filter(|g| *g != 0)
 }
 
 const CONTROLS: usize = 0x4EC_2D10;
@@ -115,16 +130,51 @@ pub fn steerable(e: crate::game::Entity) -> bool {
         }
         let (_, id) = object(e)?;
         // SAFETY: the game's own look-up, its first bytes just checked. It only reads.
-        Some(unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u32) -> usize>(base + CONTROLS)(id) } != 0)
+        unsafe { safely::call("the look-up of a car's controls", base + CONTROLS, [id.into()]) }.map(|c| c != 0)
     }
     look(e).unwrap_or(false)
 }
 
+const HURT: usize = 0x111_DC50;
+const HURT_WALK: usize = 0x524_5750;
+const HURT_ONE: usize = 0x58;
+const HURT_COUNT: usize = 0x370;
+pub fn hurt_by(e: crate::game::Entity) -> Option<Vec<usize>> {
+    static SAME: OnceLock<bool> = OnceLock::new();
+    let base = base()?;
+    let same = *SAME.get_or_init(|| {
+        bytes(base + HURT, 29).is_some_and(|b| b == [
+            0xB8, 0x11, 0x05, 0, 0, 0x48, 0x8D, 0x15, 0x54, 0x17, 0xAA, 0x09, 0xC4, 0xE2, 0x78, 0xF7, 0xC1, 0x4C, 0x69, 0xC0, 0x38, 0x02, 0, 0, 0x41, 0x8B, 0x44, 0x10, 0x14,
+        ]) && bytes(base + HURT_WALK, 41).is_some_and(|b| b == [
+            0x48, 0x85, 0xC9, 0x74, 0x24, 0x8B, 0x81, 0x70, 0x03, 0, 0, 0x4C, 0x6B, 0xC0, 0x58, 0x49, 0x01, 0xC8, 0x8D, 0x48, 0x01, 0xFF, 0xC9, 0x85, 0xC9, 0x7E, 0x0E,
+            0x49, 0x8D, 0x40, 0xA8, 0x49, 0x39, 0x50, 0xB0, 0x49, 0x89, 0xC0, 0x75, 0xED, 0xC3,
+        ])
+    });
+    if !same {
+        return None;
+    }
+    let (_, id) = object(e)?;
+    // SAFETY: the game's own look-up, its bytes just checked. It only reads, and gives 0 for one without.
+    let hurt = unsafe { safely::call("the look-up of who hurt it", base + HURT, [id.into()]) }? as usize;
+    culprits(&bytes(pointer(hurt.checked_add(0x10).filter(|_| hurt != 0)?)?, HURT_COUNT + 4)?)
+}
+
+fn culprits(list: &[u8]) -> Option<Vec<usize>> {
+    let n = u32::from_le_bytes(list.get(HURT_COUNT..HURT_COUNT + 4)?.try_into().ok()?) as usize;
+    let who = |i: usize| list[i * HURT_ONE + 8..][..8].try_into().map_or(0, usize::from_le_bytes);
+    (n <= HURT_COUNT / HURT_ONE).then(|| (0..n).map(who).filter(|w| *w != 0).collect())
+}
+
 const TAKE_OFF: usize = 0x3F3_0D40;
+pub enum Off {
+    Not,
+    Taken,
+    Cant,
+}
 /// Takes a vehicle about to be deleted off the list of half-made ones: a deleted one would hold its
-/// place there for good (ReVIved-MP's veh_pending_drop, GPL-3.0). Whether it was still on it.
-pub fn take_off(e: crate::game::Entity) -> bool {
-    fn look(e: crate::game::Entity) -> Option<bool> {
+/// place there for good (ReVIved-MP's veh_pending_drop, GPL-3.0).
+pub fn take_off(e: crate::game::Entity) -> Off {
+    fn look(e: crate::game::Entity) -> Option<Off> {
         static SAME: OnceLock<bool> = OnceLock::new();
         let base = base()?;
         let manager = pointer(base + MANAGER)?;
@@ -145,38 +195,34 @@ pub fn take_off(e: crate::game::Entity) -> bool {
             return None;
         }
         // SAFETY: the game's own function, checked just now; it takes the list's lock itself.
-        unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(usize, usize)>(base + TAKE_OFF)(manager, object) };
-        Some(true)
+        let did = unsafe { safely::call("taking a car off the list of unfinished ones", base + TAKE_OFF, [manager as u64, object as u64]) };
+        Some(if did.is_some() { Off::Taken } else { Off::Cant })
     }
-    look(e).unwrap_or(false)
+    look(e).unwrap_or(Off::Not)
 }
 
 pub fn moves_at_work(e: crate::game::Entity) -> bool {
     fn look(e: crate::game::Entity) -> Option<bool> {
         let base = base()?;
-        // SAFETY: the game's own look-ups, at their places in the one build `base` accepts. They only read.
-        let object = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const crate::game::Entity) -> usize>(base + OBJECT)(&e) };
+        let object = found(base, &e)?;
         let id = read::<1>(object.checked_add(0x9C).filter(|_| object != 0)?)?[0];
-        // SAFETY: as above.
-        let moves = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u32) -> usize>(base + ANIMATED)(id) };
+        let moves = animated(base, id)?;
         let rows = read::<4>(moves.checked_add(0x18).filter(|_| moves != 0)?)?;
         Some(parts(rows).any(|p| {
             let state = pointer(moves + 0xA0 + usize::from(p) * 8).and_then(|t| read::<1>(t + 0x38 + 0xC5));
             state.is_some_and(|s| s[0] & 0xFFFF != 0)
         }))
     }
-    look(e).unwrap_or(false)
+    look(e).unwrap_or_else(blind)
 }
 
 #[cfg(feature = "dev")]
 pub fn moves_line(e: crate::game::Entity) -> String {
     let Some(base) = base() else { return "?".into() };
-    // SAFETY: as in [`moves_at_work`].
-    let object = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const crate::game::Entity) -> usize>(base + OBJECT)(&e) };
+    let Some(object) = found(base, &e) else { return "?".into() };
     if object == 0 { return "none".into() }
     let id = read::<1>(object + 0x9C).map_or(0, |i| i[0]);
-    // SAFETY: as above.
-    let moves = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u32) -> usize>(base + ANIMATED)(id) };
+    let Some(moves) = animated(base, id) else { return "?".into() };
     if moves == 0 { return "no moves".into() }
     let Some(rows) = read::<4>(moves + 0x18) else { return "?".into() };
     let state = |p: u8| if p >= 30 { "--".to_string() } else {
@@ -278,11 +324,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_lock_nobody_has_is_free() {
-        assert_eq!(held([0, u32::MAX, 0, 0, 0]), None);
-        assert_eq!(held([3, 7, 0, 0, 1]), Some((7, 1)));
-        assert_eq!([0, 5000].map(|n| held([1, 7, 0, 0, n])), [None; 2]);
-        assert_eq!(free_scripts_lock(), "another build of the game");
+    fn code_vodka_changed_for_the_threads_reads_as_the_file_has_it() {
+        let file = [0x48, 0x8B, 0x19, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0, 0x48, 0x89, 0xCE];
+        let lines = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0, 0x48, 0x8D, 0x80, 0x70, 0, 0, 0, 0xC3];
+        let r9 = [0x65, 0x4C, 0x8B, 0x0C, 0x25, 0x58, 0, 0, 0, 0x4D, 0x8D, 0x89, 0x70, 0, 0, 0, 0xC3];
+        for (lines, file) in [(lines, file), (r9, std::array::from_fn(|i| if (3..12).contains(&i) { r9[i - 3] } else { file[i] }))] {
+            let mut all = lines.to_vec();
+            all.resize(32, 0xCC);
+            all.extend(file);
+            let at = all.as_ptr() as usize;
+            assert_eq!((code(at + 32, 15).unwrap(), thread_place(at + 35)), (file.to_vec(), Some(0)), "as the file has it");
+            all[35..40].copy_from_slice(&[0xE8, 0xD8, 0xFF, 0xFF, 0xFF]);
+            all[40..44].copy_from_slice(&[0x0F, 0x1F, 0x40, 0]);
+            assert_eq!((code(at + 32, 15).unwrap(), thread_place(at + 35)), (file.to_vec(), Some(0x70)), "as VODKA has it");
+            assert_ne!(bytes(at + 32, 15).unwrap(), file);
+            all[16] = 0xC2;
+            assert_ne!(code(at + 32, 15).unwrap(), file);
+            assert_eq!(thread_place(at + 35), None);
+        }
+    }
+
+    #[test]
+    fn who_hurt_it_is_read_from_a_sound_list_only() {
+        let list = |n: u32| {
+            let mut b = vec![0u8; HURT_COUNT + 4];
+            for (i, who) in [0x1000u64, 0, 0x3000].into_iter().enumerate() {
+                b[i * HURT_ONE + 8..][..8].copy_from_slice(&who.to_le_bytes());
+            }
+            b[HURT_COUNT..].copy_from_slice(&n.to_le_bytes());
+            b
+        };
+        assert_eq!(culprits(&list(0)), Some(vec![]));
+        assert_eq!(culprits(&list(1)), Some(vec![0x1000]));
+        assert_eq!(culprits(&list(3)), Some(vec![0x1000, 0x3000]));
+        assert!(culprits(&list(10)).is_some() && culprits(&list(11)).is_none() && culprits(&list(u32::MAX)).is_none());
+        assert!(culprits(&list(1)[..HURT_COUNT + 3]).is_none() && culprits(&[]).is_none());
     }
 
     #[test]

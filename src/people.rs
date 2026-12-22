@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::cars::Bin;
 use crate::game::{self, Created, Creating, Entity};
+use crate::looks;
 use crate::motion::{LOST, Move, decide, distance, wrap};
 use crate::state::State;
 
@@ -15,6 +16,7 @@ const AROUND: f32 = 130.0;
 const AROUND_HOST: f32 = 40.0;
 const KEEP: f32 = 1.2;
 const FORGET_MS: f64 = 1500.0;
+const MOST_KNOWN: usize = 400;
 const CLOSE: f32 = 40.0;
 const WRONG_MS: f64 = 5000.0;
 const KNOCK_MS: u32 = 8000;
@@ -199,6 +201,8 @@ pub struct Sender {
     pub last_hit: String,
     pub acts: [u32; 9],
     pub friend: Option<Entity>,
+    looked_at: f64,
+    to_read: Vec<Entity>,
 }
 
 #[derive(Default)]
@@ -214,6 +218,7 @@ struct Known {
     act: Act,
     asked_at: f64,
     lost: u16,
+    look: looks::Telling,
 }
 
 const HURT_AROUND: f32 = 60.0;
@@ -225,6 +230,9 @@ impl Sender {
     }
 
     pub fn look(&mut self, now: f64, me: Entity, friend: [f32; 3], not: &[Entity], full: bool) -> Crowd {
+        if now - std::mem::replace(&mut self.looked_at, now) > 2000.0 {
+            self.ids.values_mut().for_each(|k| k.look.say_again());
+        }
         let here = game::position(me);
         let mut near = Vec::new();
         for e in game::peds() {
@@ -252,6 +260,7 @@ impl Sender {
         nearest(&mut near);
         self.sent = near.len();
         self.ask(now, me, here, &near, full);
+        self.to_read = near.iter().map(|n| n.1).collect();
         let acts = &mut self.acts;
         let people = near.into_iter().map(|(_, e)| {
             let k = self.ids.get_mut(&e).expect("just seen");
@@ -281,6 +290,30 @@ impl Sender {
             let k = self.ids.get_mut(&e).expect("just seen");
             (k.asked_at, k.act) = (now, if distance(k.pos, here) < ASK_AROUND { up_to(e, me, self.friend) } else { Act::Up });
         }
+    }
+
+    fn read_looks(&mut self, now: f64) {
+        let near = std::mem::take(&mut self.to_read);
+        if !looks::on() {
+            return;
+        }
+        let unread: Vec<Entity> = near.into_iter().filter(|e| self.ids.get(e).is_some_and(|k| k.look.unread(now))).take(looks::READ_AT_ONCE).collect();
+        for e in unread.into_iter().filter(|e| game::alive(*e)) {
+            let k = self.ids.get_mut(&e).expect("just seen");
+            k.look.read(now, looks::of(e, k.model));
+        }
+    }
+
+    pub fn looks_in_turn(&mut self, now: f64, whose: u8) -> Option<looks::Keys> {
+        if self.to_read.is_empty() || !crate::turns::may(crate::turns::Job::Clothes) {
+            return None;
+        }
+        self.looks(now, whose)
+    }
+
+    pub fn looks(&mut self, now: f64, whose: u8) -> Option<looks::Keys> {
+        self.read_looks(now);
+        looks::tell(now, whose, self.ids.values_mut().filter(|k| k.sent).map(|k| (k.id, k.model, &mut k.look)))
     }
 
     pub fn hit(&mut self, hits: &Hits, me: Entity) {
@@ -409,6 +442,14 @@ impl Posed {
     }
 }
 
+fn rival(act: Act, host: Option<Entity>, busy: bool, player: Entity) -> Option<Entity> {
+    match act {
+        Act::Brawl => host.filter(|_| !busy),
+        Act::BrawlYou => Some(player),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 struct Health {
     last: Option<u16>,
@@ -470,6 +511,8 @@ struct Shown {
     lost: bool,
     who: Someone,
     heard: f64,
+    since: f64,
+    look: Option<u32>,
     entity: Option<Entity>,
     tries: u32,
     retry_at: f64,
@@ -489,11 +532,50 @@ struct Making {
     model: u64,
     since: f64,
     what: Creating,
+    look: Option<u32>,
+}
+
+const MOST_ON: usize = 8;
+const ON_NEAR: f32 = 50.0;
+const ON_MS: f64 = 30_000.0;
+const ON_MOST_MS: f64 = 60_000.0;
+const ON_WAIT_MS: f64 = 500.0;
+const ON_SAME: f32 = 4.0;
+
+/// Someone the host's game took away beside this player, who walks on here (FasterMP hands them to the game
+/// that still sees them, npcs.rs, GPL-3.0-or-later). They stay this mod's and go into the bin in the end: the
+/// game's own people are hidden here, and deleting one of those crashed it.
+struct On {
+    id: u16,
+    model: u64,
+    entity: Entity,
+    since: f64,
+}
+
+struct Left {
+    act: Act,
+    walking: bool,
+    lying: bool,
+    speed: f32,
+    far: f32,
+}
+
+impl Left {
+    fn strolls(&self) -> bool {
+        self.act == Act::Up && self.walking && !self.lying && (0.5..2.2).contains(&self.speed) && self.far < ON_NEAR
+    }
+}
+
+fn on_over(age: f64, far: f32, seen: bool) -> bool {
+    age > ON_MOST_MS || far > 2.0 * ON_NEAR || !seen && (age > ON_MS || far > 1.4 * ON_NEAR)
 }
 
 #[derive(Default)]
 pub struct Walkers {
     people: HashMap<u16, Shown>,
+    on: Vec<On>,
+    on_look: crate::cars::Every,
+    on_pace: crate::cars::Every,
     time: u32,
     heard: f64,
     pace: crate::cars::Pace,
@@ -501,6 +583,8 @@ pub struct Walkers {
     making: Vec<Making>,
     reports: Reports,
     own: Own,
+    looks: looks::Heard,
+    trust: looks::Trust,
     pub keep_own: bool,
     pub keep_police: bool,
 }
@@ -526,14 +610,20 @@ impl Walkers {
         }
         (self.time, self.heard) = (c.time, now);
         for who in c.people {
+            let room = self.people.len() < MOST_KNOWN;
             match self.people.get_mut(&who.id) {
                 Some(s) if s.who.model == who.model => (s.who, s.heard) = (who, now),
                 Some(_) => {}
+                None if !room => {}
                 None => {
                     self.people.insert(who.id, Shown::new(who, now));
                 }
             }
         }
+    }
+
+    pub fn hear_looks(&mut self, k: &looks::Keys, now: f64) {
+        self.looks.hear(k, now);
     }
 
     pub fn active(&self, now: f64) -> bool {
@@ -560,13 +650,7 @@ impl Walkers {
     #[allow(clippy::too_many_arguments)]
     pub fn run(&mut self, now: f64, me: Entity, ahead: [f32; 3], host: Option<Entity>, not: &[Entity], wait: bool, bin: &mut Bin) {
         let here = game::position(me);
-        self.people.retain(|_, s| {
-            let keep = now - s.heard < FORGET_MS;
-            if !keep {
-                s.entity.into_iter().for_each(|e| bin.add(e, false));
-            }
-            keep
-        });
+        self.walk_on(now, here, bin);
         self.collect(now, bin);
         for s in self.people.values_mut() {
             if s.drive(now, me, here, host, bin) {
@@ -579,6 +663,7 @@ impl Walkers {
                 s.retry_at = now + 500.0;
             }
         }
+        self.check_look(now);
         let active = self.active(now);
         if active {
             if !self.keep_own {
@@ -588,13 +673,73 @@ impl Walkers {
                 self.start(now, ahead);
             }
         }
-        let made = |e| self.people.values().any(|s| s.entity == Some(e));
+        let made = |e| self.people.values().any(|s| s.entity == Some(e)) || self.on.iter().any(|o| o.entity == e);
         let (keep, police) = (self.keep_own, self.keep_police);
         self.own.run(now, active && !keep, here, |e| e == me || host == Some(e) || not.contains(&e) || made(e) || police && game::police(e));
     }
 
+    fn check_look(&mut self, now: f64) {
+        let Some(s) = self.people.values_mut().find(|s| s.look.is_some() && now - s.made_at > 2000.0) else { return };
+        let (Some(key), Some(e)) = (s.look.take(), s.entity) else { return };
+        if game::alive(e)
+            && let Some(wears) = looks::of(e, s.who.model)
+        {
+            self.trust.seen(s.who.model, key, wears);
+        }
+    }
+
     pub fn made(&self) -> Vec<Entity> {
-        self.people.values().filter_map(|s| s.entity).collect()
+        self.people.values().filter_map(|s| s.entity).chain(self.on.iter().map(|o| o.entity)).collect()
+    }
+
+    fn walk_on(&mut self, now: f64, here: [f32; 3], bin: &mut Bin) {
+        let active = self.active(now) && !self.keep_own;
+        let people = &mut self.people;
+        self.on.retain(|o| match people.get_mut(&o.id).filter(|s| s.who.model == o.model) {
+            None => true,
+            Some(s) => {
+                if s.entity.is_none() && game::alive(o.entity) && distance(game::position(o.entity), s.who.pos) < ON_SAME {
+                    s.made(o.entity, now);
+                } else {
+                    bin.add(o.entity, false);
+                }
+                false
+            }
+        });
+        if !active || self.on_look.may(now, 200.0) {
+            let short = !self.on.is_empty() && crate::world::movements_left().is_some_and(|n| n <= 280);
+            self.on.retain(|o| {
+                if !game::alive(o.entity) {
+                    return false;
+                }
+                let pos = game::position(o.entity);
+                let keep = active && !short && !on_over(now - o.since, distance(pos, here), game::on_screen(pos).is_some());
+                if !keep {
+                    bin.add(o.entity, false);
+                }
+                keep
+            });
+        }
+        let (on, pace) = (&mut self.on, &mut self.on_pace);
+        people.retain(|id, s| {
+            let late = now - s.heard - FORGET_MS;
+            if late < 0.0 {
+                return true;
+            }
+            let Some(e) = s.entity else { return false };
+            if active && late < ON_WAIT_MS && on.len() < MOST_ON && s.strolls_off(e, here) {
+                if !game::still(e) || !pace.may(now, 100.0) {
+                    return true;
+                }
+                if !by_a_vehicle(game::position(e)) && stroll(e) {
+                    crate::arms::told("person walks on here", &format!("{} do", on.len() + 1));
+                    on.push(On { id: *id, model: s.who.model, entity: e, since: now });
+                    return false;
+                }
+            }
+            bin.add(e, false);
+            false
+        });
     }
 
     fn collect(&mut self, now: f64, bin: &mut Bin) {
@@ -602,17 +747,23 @@ impl Walkers {
         while let Some(i) = self.making.iter().position(|m| now - m.since > crate::cars::TOO_LONG_MS && matches!(m.what.poll(), Created::Waiting)) {
             let m = self.making.remove(i);
             people.get_mut(&m.id).into_iter().for_each(|s| s.retry_at = now + 10_000.0);
+            m.look.into_iter().for_each(|k| self.trust.never_came(m.model, k));
             crate::cars::too_late(m.what, m.model);
         }
+        let trust = &mut self.trust;
         self.making.retain(|m| {
             let who = people.get_mut(&m.id).filter(|s| s.who.model == m.model && s.entity.is_none());
             match m.what.poll() {
                 Created::Waiting => return true,
-                Created::Failed => who.into_iter().for_each(|s| s.retry_at = now + 3000.0),
+                Created::Failed => {
+                    who.into_iter().for_each(|s| s.retry_at = now + 3000.0);
+                    m.look.into_iter().for_each(|k| trust.refused(m.model, k));
+                }
                 Created::Done(e) => match who {
                     Some(s) => {
                         game::passer_by(e);
                         s.made(e, now);
+                        s.look = m.look;
                     }
                     None => bin.add(e, false),
                 },
@@ -626,12 +777,16 @@ impl Walkers {
             return;
         }
         self.next_at = now + 30.0;
+        if !self.on.is_empty() && self.count().0 + self.on.len() + self.making.len() >= MOST_SENT {
+            return;
+        }
         if crate::world::movements_left().is_some_and(|n| n <= 280) {
             return;
         }
         let far = |s: &Shown| distance(s.who.pos, here);
-        let making = &self.making;
-        let wanting = self.people.values_mut().filter(|s| s.entity.is_none() && now >= s.retry_at && !making.iter().any(|m| m.id == s.who.id));
+        let (making, looks) = (&self.making, &self.looks);
+        let ready = |s: &Shown| !looks::on() || looks.ready(s.who.id, s.who.model, s.since, now);
+        let wanting = self.people.values_mut().filter(|s| s.entity.is_none() && now >= s.retry_at && ready(s) && !making.iter().any(|m| m.id == s.who.id));
         let Some(s) = wanting.min_by(|a, b| far(a).total_cmp(&far(b))) else { return };
         if !game::person_model(s.who.model) {
             s.retry_at = now + 60_000.0;
@@ -639,18 +794,52 @@ impl Walkers {
         }
         game::load_model(s.who.model);
         s.refused(now);
-        if let Some(what) = game::create(s.who.model, s.who.pos, s.who.heading) {
+        let key = looks.of(s.who.id, s.who.model).filter(|k| self.trust.may(s.who.model, *k));
+        let mut look = None;
+        let made = game::create_as(s.who.model, s.who.pos, s.who.heading, || {
+            let words = looks::chosen(s.who.model, key?);
+            look = key.filter(|_| words.is_some());
+            words
+        });
+        if let Some(what) = made {
             self.pace.begin(now);
-            self.making.push(Making { id: s.who.id, model: s.who.model, since: now, what });
+            self.making.push(Making { id: s.who.id, model: s.who.model, since: now, what, look });
         }
     }
 }
 
+fn by_a_vehicle(at: [f32; 3]) -> bool {
+    crate::cars::any_near(at, 2.5)
+}
+
+fn stroll(e: Entity) -> bool {
+    const ASK: &str = "TASK_WANDER_STANDARD";
+    if !game::exists(ASK) || !game::still(e) || game::in_vehicle(e) || !game::steady(e) {
+        return false;
+    }
+    game::ordered(e);
+    // As FasterMP, ReVIved-MP and Kerosene ask it in this build.
+    game::call(ASK, &[e.lo, e.hi, game::f(10.0), 10]);
+    true
+}
+
 impl Shown {
+    fn strolls_off(&self, e: Entity, me: [f32; 3]) -> bool {
+        let w = &self.who;
+        let left = |far| Left { act: w.act, walking: self.doing == Doing::Walking, lying: self.lying.0, speed: w.vel[0].hypot(w.vel[1]), far };
+        if !left(0.0).strolls() || !game::alive(e) {
+            return false;
+        }
+        let pos = game::position(e);
+        left(distance(pos, me)).strolls() && !game::in_vehicle(e) && game::steady(e) && !game::falling(e) && game::on_screen(pos).is_some()
+    }
+
     fn new(who: Someone, now: f64) -> Shown {
         Shown {
             who,
             heard: now,
+            since: now,
+            look: None,
             entity: None,
             tries: 0,
             retry_at: 0.0,
@@ -684,11 +873,12 @@ impl Shown {
         if distance(self.who.pos, me) > CLOSE && now - self.moved_at < 50.0 {
             return false;
         }
-        if game::alive(e) && (now - self.made_at < 300.0 || !game::still(e)) {
+        let there = game::alive(e);
+        if there && (now - self.made_at < 300.0 || !game::still(e)) {
             return false;
         }
         self.moved_at = now;
-        if !game::alive(e) {
+        if !there {
             (self.entity, self.retry_at) = (None, now + 2000.0);
             return false;
         }
@@ -779,11 +969,11 @@ impl Shown {
             }
             p.ending = None;
         }
-        let rival = match wanted {
-            Act::Brawl => host,
-            Act::BrawlYou => Some(player),
-            _ => None,
-        };
+        let busy = wanted == Act::Brawl && host.is_some_and(game::scene_has);
+        if busy {
+            p.tries = 0;
+        }
+        let rival = rival(wanted, host, busy, player);
         let rival = rival.filter(|r| distance(game::position(*r), here) < 5.0);
         if !p.act.posed() || wanted.fight() && rival.is_none() {
             return false;
@@ -1051,6 +1241,40 @@ mod tests {
     }
 
     #[test]
+    fn only_a_plain_walker_close_by_walks_on_without_the_host() {
+        let left = || Left { act: Act::Up, walking: true, lying: false, speed: 1.4, far: 20.0 };
+        assert!(left().strolls());
+        for act in [Act::Down, Act::Dead, Act::Scene(9), Act::Cower, Act::Surrender, Act::Flee, Act::Brawl, Act::BrawlYou] {
+            assert!(!Left { act, ..left() }.strolls(), "{act:?}");
+        }
+        assert!(!Left { walking: false, ..left() }.strolls() && !Left { lying: true, ..left() }.strolls());
+        for speed in [0.0, 0.4, 2.3, 7.0, f32::NAN] {
+            assert!(!Left { speed, ..left() }.strolls(), "{speed}");
+        }
+        assert!(!Left { far: 51.0, ..left() }.strolls() && !Left { far: f32::NAN, ..left() }.strolls());
+    }
+
+    #[test]
+    fn who_walked_on_goes_out_of_view_and_in_the_end_always() {
+        assert!(!on_over(1000.0, 10.0, true) && !on_over(29_000.0, 60.0, false));
+        assert!(!on_over(31_000.0, 10.0, true), "not before their eyes");
+        assert!(on_over(31_000.0, 10.0, false) && on_over(61_000.0, 10.0, true));
+        assert!(on_over(1000.0, 71.0, false) && !on_over(1000.0, 71.0, true) && on_over(1000.0, 101.0, true));
+    }
+
+    #[test]
+    fn who_is_no_longer_heard_of_is_forgotten_and_nobody_unmade_walks_on() {
+        let c = |time, ids: &[u16]| Crowd { time, people: ids.iter().map(|id| Someone { id: *id, model: 1, vel: [1.4, 0.0], ..Someone::default() }).collect() };
+        let (mut w, mut bin) = (Walkers::default(), Bin::default());
+        w.hear(c(100, &[1, 2]), 0.0, true);
+        w.hear(c(200, &[2]), 1400.0, true);
+        w.walk_on(1499.0, [0.0; 3], &mut bin);
+        assert_eq!(w.count().1, 2);
+        w.walk_on(1500.0, [0.0; 3], &mut bin);
+        assert_eq!((w.people.keys().copied().collect::<Vec<_>>(), w.on.len(), bin.len()), (vec![2], 0, 0));
+    }
+
+    #[test]
     fn a_big_crowd_arrives_whole_in_several_packets() {
         let people = (1..=MOST_SENT as u16).map(|id| Someone { id, model: 1, ..Someone::default() }).collect();
         let parts = Crowd { time: 500, people }.parts();
@@ -1080,6 +1304,17 @@ mod tests {
         assert_eq!(orders(Act::Scene(7), |_| true), [(0, Order::Scene(7))]);
         assert_eq!(orders(Act::Scene(7), |tries| tries == 2), [(0, Order::Scene(7)), (13, Order::Spot(7))]);
         assert_eq!(orders(Act::Scene(7), |_| false), [(0, Order::Scene(7)), (13, Order::Spot(7)), (26, Order::GiveUp)]);
+    }
+
+    #[test]
+    fn nobody_is_sent_to_fight_someone_in_a_scene() {
+        let [host, player] = [1, 2].map(|n| Entity { lo: n, hi: 1 });
+        assert_eq!(rival(Act::Brawl, Some(host), false, player), Some(host));
+        assert_eq!(rival(Act::Brawl, Some(host), true, player), None);
+        assert_eq!(rival(Act::BrawlYou, Some(host), true, player), Some(player));
+        assert_eq!(rival(Act::Up, Some(host), false, player), None);
+        let p = Posed { act: Act::Brawl, ..Posed::default() };
+        assert_eq!(p.next(1.0, false), Some(Order::Brawl));
     }
 
     #[test]
@@ -1117,6 +1352,26 @@ mod tests {
         assert!(h.see(0, 150, true) && h.dead && !h.see(0, 150, true));
         h.start_over();
         assert!(!h.see(90, 150, false) && h.lost == 80 && !h.dead);
+    }
+
+    #[test]
+    fn looks_are_told_of_those_shared_and_known_beside_the_crowd() {
+        let mut s = Sender::default();
+        for id in 1..=40u16 {
+            let mut k = Known { id, model: 7, sent: id <= 30, ..Known::default() };
+            if id != 5 {
+                k.look.read(0.0, Some(Some(u32::from(id) + 100)));
+            }
+            s.ids.insert(Entity { lo: id.into(), hi: 1 }, k);
+        }
+        let mut w = Walkers::default();
+        for look in 0..5 {
+            s.looks(f64::from(look) * 90.0, looks::STREET).into_iter().for_each(|k| w.hear_looks(&looks::Keys::decode(&k.encode()).unwrap(), 0.0));
+        }
+        for id in 1..=40u16 {
+            assert_eq!(w.looks.of(id, 7), (id <= 30 && id != 5).then_some(u32::from(id) + 100), "{id}");
+        }
+        assert_eq!((HEAD, EACH, TAG, CROWD, HITS), (18, 24, 5, 0, 1));
     }
 
     #[test]

@@ -184,6 +184,7 @@ pub struct Chat {
     sent_at: f64,
     peers: Vec<Peer>,
     expected: usize,
+    fewer_at: Option<f64>,
 }
 
 struct Peer {
@@ -200,7 +201,7 @@ impl Chat {
     pub fn new(name: &str, paste: fn() -> Option<String>) -> Chat {
         Chat {
             name: clean_name(name), paste, draft: None, accent: None, lines: VecDeque::new(), shown_at: f64::MIN,
-            hold_until: f64::MIN, me: session(), waiting: VecDeque::new(), first: 1, sent_at: f64::MIN, peers: Vec::new(), expected: 1,
+            hold_until: f64::MIN, me: session(), waiting: VecDeque::new(), first: 1, sent_at: f64::MIN, peers: Vec::new(), expected: 1, fewer_at: None,
         }
     }
 
@@ -211,11 +212,15 @@ impl Chat {
     pub fn start_over(&mut self) {
         (self.me, self.first) = (session(), 1);
         self.waiting.clear();
-        self.peers.clear();
+        self.peers.iter_mut().for_each(|q| (q.acked, q.owe, q.heard_at) = (0, false, f64::MIN));
+        (self.expected, self.fewer_at) = (1, None);
     }
 
-    pub fn expect(&mut self, others: usize) {
-        self.expected = others.max(1);
+    pub fn expect(&mut self, others: usize, now: f64) {
+        let others = others.max(1);
+        if others >= self.expected || now - *self.fewer_at.get_or_insert(now) >= LATE_MS {
+            (self.expected, self.fewer_at) = (others, None);
+        }
     }
 
     pub fn typing(&self) -> bool {
@@ -758,7 +763,7 @@ mod tests {
     #[test]
     fn in_a_lobby_everyone_hears_everyone_once_and_lines_wait_for_all() {
         let mut c: Vec<Chat> = ["H", "A", "B", "C"].map(chat).into_iter().collect();
-        c.iter_mut().for_each(|c| c.expect(3));
+        c.iter_mut().for_each(|c| c.expect(3, 0.0));
         let mut now = 0.0;
         let round = |c: &mut Vec<Chat>, now: &mut f64, deaf: Option<usize>| {
             *now += 400.0;
@@ -784,6 +789,42 @@ mod tests {
         assert_eq!(got[3], ["a1", "b1", "h1"]);
         assert!(c.iter().all(|c| heard(c).len() == 3), "each line once");
         assert!(c.iter().all(|c| c.waiting.is_empty()), "everyone said they have them");
+    }
+
+    #[test]
+    fn a_line_waits_for_who_stays_when_another_leaves() {
+        let (mut host, mut a, mut b, mut now) = (chat("H"), chat("A"), chat("B"), 0.0);
+        host.expect(2, now);
+        write(&mut host, "one", now);
+        for _ in 0..3 {
+            settle(&mut host, &mut a, &mut now);
+            settle(&mut host, &mut b, &mut now);
+        }
+        write(&mut host, "two", now);
+        let p = host.outgoing(now);
+        p.iter().for_each(|p| assert!(a.hear(p, now)));
+        host.expect(1, now);
+        a.outgoing(now).iter().for_each(|p| assert!(host.hear(p, now)));
+        for _ in 0..3 {
+            settle(&mut host, &mut b, &mut now);
+        }
+        assert_eq!(heard(&b), ["one", "two"]);
+        assert!(host.waiting.is_empty());
+        host.expect(1, now + LATE_MS);
+        assert_eq!(host.expected, 1);
+    }
+
+    #[test]
+    fn who_leaves_and_comes_back_at_once_sees_no_line_twice() {
+        let (mut host, mut a, mut b, mut now) = (chat("H"), chat("A"), chat("B"), 0.0);
+        host.expect(2, now);
+        write(&mut host, "one", now);
+        settle(&mut host, &mut a, &mut now);
+        a.start_over();
+        write(&mut a, "back", now);
+        settle(&mut host, &mut a, &mut now);
+        settle(&mut host, &mut b, &mut now);
+        assert_eq!((heard(&a), heard(&host)), (vec!["one"], vec!["back"]));
     }
 
     #[test]

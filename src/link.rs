@@ -1,14 +1,43 @@
-use std::{fs, path::{Path, PathBuf}, sync::{Arc, Mutex, mpsc as std_mpsc}, time::Duration};
+use std::{fs, path::{Path, PathBuf}, sync::{Arc, Mutex, mpsc as std_mpsc}, time::{Duration, Instant}};
 
 use anyhow::{Context, Result, bail, ensure};
 use data_encoding::BASE32_NOPAD;
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, endpoint::{Connection, ConnectionError, presets}};
+use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, endpoint::{Connection, ConnectionError, QuicTransportConfig, VarInt, presets}};
 use tokio::{sync::{Notify, mpsc}, time::{sleep, timeout}};
 
 use crate::{handover::Desk, state::VERSION};
 
 const ALPN: &[u8] = b"duomp/1";
 pub type Secret = [u8; 8];
+
+const SILENT_DIRECT: u32 = 10;
+const SILENT_RELAY: u32 = 20;
+const ALIVE: Duration = Duration::from_secs(3);
+
+fn patience() -> QuicTransportConfig {
+    QuicTransportConfig::builder().max_idle_timeout(Some(VarInt::from_u32(SILENT_RELAY * 1000).into()))
+        .keep_alive_interval(ALIVE).default_path_keep_alive_interval(ALIVE).build()
+}
+
+#[derive(Default)]
+struct Quiet { seen: u64, looks: u32 }
+
+impl Quiet {
+    fn gone(&mut self, came: u64, direct: bool) -> bool {
+        self.looks = if came == self.seen { self.looks + 1 } else { 0 };
+        self.seen = came;
+        self.looks >= if direct { SILENT_DIRECT } else { SILENT_RELAY }
+    }
+}
+
+async fn silence(conn: &Connection) {
+    let mut quiet = Quiet::default();
+    loop {
+        sleep(Duration::from_secs(1)).await;
+        let direct = conn.paths().iter().any(|p| p.is_selected() && p.is_ip());
+        if quiet.gone(conn.stats().udp_rx.datagrams, direct) { return }
+    }
+}
 
 pub fn code(id: EndpointId, secret: &Secret) -> String {
     let mut raw = id.as_bytes().to_vec();
@@ -83,41 +112,82 @@ pub const HOST_ID: Id = 0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seat { pub id: Id, pub serial: u16 }
 
+#[derive(Clone, Copy)]
+struct Sitting { serial: u16, who: u64, turn: u32 }
+
+const TURN_KEPT: Duration = Duration::from_secs(60);
+const TURN_AGAIN: Duration = Duration::from_secs(300);
+const CODE_KEPT: Duration = Duration::from_secs(180);
+const MOST_AWAY: usize = 16;
+
 #[derive(Default)]
 pub struct Lobby {
-    seats: [Option<(u16, u64)>; MOST_PLAYERS],
+    seats: [Option<Sitting>; MOST_PLAYERS],
     serial: u16,
+    turn: u32,
+    away: Vec<(Sitting, Instant)>,
+    given: Vec<(u64, Instant)>,
 }
 
 impl Lobby {
-    pub fn take(&mut self, who: u64) -> Option<(Seat, Option<Seat>)> {
-        let old = (1..MOST_PLAYERS).find(|&i| self.seats[i].is_some_and(|s| s.1 == who));
-        let old = old.map(|i| Seat { id: i as Id, serial: self.seats[i].take().expect("found").0 });
+    pub fn take(&mut self, who: u64) -> Option<(Seat, Option<Seat>)> { self.take_at(who, Instant::now()) }
+
+    fn take_at(&mut self, who: u64, now: Instant) -> Option<(Seat, Option<Seat>)> {
+        let old = (1..MOST_PLAYERS).find(|&i| self.seats[i].is_some_and(|s| s.who == who));
+        let was = old.map(|i| (i, self.seats[i].take().expect("found")));
         let Some(id) = (1..MOST_PLAYERS).find(|&i| self.seats[i].is_none()) else { return None };
+        self.given.retain(|g| now - g.1 < TURN_AGAIN);
+        let turn = was.map(|w| w.1.turn).or_else(|| {
+            let turn = self.away.iter().find(|a| a.0.who == who && now - a.1 < TURN_KEPT)?.0.turn;
+            if self.given.iter().any(|g| g.0 == who) { return None }
+            if self.given.len() == MOST_AWAY { self.given.remove(0); }
+            self.given.push((who, now));
+            Some(turn)
+        });
+        self.away.retain(|a| a.0.who != who);
+        let turn = turn.unwrap_or_else(|| { self.turn += 1; self.turn });
         self.serial = self.serial.wrapping_add(1).max(1);
-        self.seats[id] = Some((self.serial, who));
-        Some((Seat { id: id as Id, serial: self.serial }, old))
+        self.seats[id] = Some(Sitting { serial: self.serial, who, turn });
+        Some((Seat { id: id as Id, serial: self.serial }, was.map(|(i, s)| Seat { id: i as Id, serial: s.serial })))
     }
 
-    pub fn leave(&mut self, seat: Seat) -> bool {
-        let at = self.seats.get_mut(usize::from(seat.id)).filter(|_| seat.id != HOST_ID);
-        match at {
-            Some(s) if s.is_some_and(|s| s.0 == seat.serial) => { *s = None; true }
-            _ => false,
-        }
+    pub fn leave(&mut self, seat: Seat) -> bool { self.free(seat).is_some() }
+
+    fn free(&mut self, seat: Seat) -> Option<Sitting> {
+        self.seats.get_mut(usize::from(seat.id)).filter(|_| seat.id != HOST_ID)?.take_if(|s| s.serial == seat.serial)
+    }
+
+    fn lose(&mut self, seat: Seat, now: Instant) -> bool {
+        let Some(s) = self.free(seat) else { return false };
+        self.away.retain(|a| now - a.1 < CODE_KEPT);
+        if self.away.len() == MOST_AWAY { self.away.remove(0); }
+        self.away.push((s, now));
+        true
+    }
+
+    fn throw_out(&mut self, seat: Seat) -> bool {
+        let away = self.away.len();
+        self.away.retain(|a| a.0.serial != seat.serial);
+        self.leave(seat) || self.away.len() < away
+    }
+
+    fn forget_away(&mut self) { self.away.clear(); }
+
+    fn knows(&self, who: u64, now: Instant) -> bool {
+        self.seats.iter().flatten().any(|s| s.who == who) || self.away.iter().any(|a| a.0.who == who && now - a.1 < CODE_KEPT)
     }
 
     pub fn holds(&self, seat: Seat) -> bool {
-        self.seats.get(usize::from(seat.id)).is_some_and(|s| s.is_some_and(|s| s.0 == seat.serial))
+        self.seats.get(usize::from(seat.id)).is_some_and(|s| s.is_some_and(|s| s.serial == seat.serial))
     }
 
     pub fn seats(&self) -> Vec<Seat> {
-        let others = self.seats.iter().enumerate().filter_map(|(i, s)| s.map(|s| Seat { id: i as Id, serial: s.0 }));
+        let others = self.seats.iter().enumerate().filter_map(|(i, s)| s.map(|s| Seat { id: i as Id, serial: s.serial }));
         std::iter::once(Seat::default()).chain(others).collect()
     }
 
     pub fn primary(&self) -> Option<Id> {
-        (1..MOST_PLAYERS).filter_map(|i| self.seats[i].map(|s| (s.0, i as Id))).min().map(|s| s.1)
+        (1..MOST_PLAYERS).filter_map(|i| self.seats[i].map(|s| (s.turn, i as Id))).min().map(|s| s.1)
     }
 
     pub fn relay_to(&self, from: Id, packet: &[u8]) -> Vec<Id> {
@@ -187,7 +257,7 @@ impl Link {
         std::thread::spawn(move || {
             let run = async {
                 let pipe = Pipe { orders: told, outbox, inlet, shared: s.clone(), desk: parcels, token: game_token() };
-                tokio::select! { r = go(role, pipe) => r, _ = halt.notified() => Ok(()) }
+                go(role, pipe, &halt).await
             };
             let done = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
                 .context("no network thread").and_then(|rt| {
@@ -239,9 +309,15 @@ impl Pipe {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let saves = self.desk.clone().serve(conn.clone(), false, self.shared.log.clone());
         tokio::pin!(saves);
+        let quiet = silence(conn);
+        tokio::pin!(quiet);
         let (mut primary, mut dropped) = (false, 0u32);
         loop {
             tokio::select! {
+                () = &mut quiet => {
+                    conn.close(0u32.into(), SILENT);
+                    break;
+                }
                 () = &mut saves => {}
                 Some(packet) = self.outbox.recv() => {
                     if primary || crate::state::kind::from_anyone(&packet) {
@@ -292,25 +368,35 @@ pub fn game_token() -> u64 {
     *TOKEN.get_or_init(|| RandomState::new().hash_one(std::time::Instant::now()))
 }
 
+const SILENT: &[u8] = b"silent";
+
 struct Bye(Connection);
 impl Drop for Bye { fn drop(&mut self) { self.0.close(0u32.into(), b"bye") } }
 
-async fn go(role: Role, pipe: Pipe) -> Result<()> {
+async fn stay(ep: Endpoint, halt: &Notify, work: impl Future<Output = Result<()>>) -> Result<()> {
+    let r = tokio::select! { r = work => r, () = halt.notified() => Ok(()) };
+    let _ = timeout(Duration::from_secs(1), ep.close()).await;
+    r
+}
+
+async fn go(role: Role, pipe: Pipe, halt: &Notify) -> Result<()> {
     pipe.shared.say("Going online...");
     match role {
         Role::Host { identity: file } => {
             let (key, secret) = identity(&file)?;
-            let ep = Endpoint::builder(presets::N0).secret_key(key.clone()).alpns(vec![ALPN.to_vec()]).bind().await?;
-            pipe.shared.status.lock().unwrap().code = Some(code(ep.id(), &secret));
-            if timeout(Duration::from_secs(20), ep.online()).await.is_err() {
-                pipe.shared.say("No relay answered: check this PC's internet");
-            }
-            host_kept(ep, secret, Some((file, key)), pipe).await
+            let ep = Endpoint::builder(presets::N0).secret_key(key.clone()).alpns(vec![ALPN.to_vec()]).transport_config(patience()).bind().await?;
+            stay(ep.clone(), halt, async move {
+                pipe.shared.status.lock().unwrap().code = Some(code(ep.id(), &secret));
+                if timeout(Duration::from_secs(20), ep.online()).await.is_err() {
+                    pipe.shared.say("No relay answered: check this PC's internet");
+                }
+                host_kept(ep, secret, Some((file, key)), pipe).await
+            }).await
         }
         Role::Join { code } => {
             let (id, secret) = parse_code(&code)?;
-            let ep = Endpoint::builder(presets::N0).bind().await?;
-            join(ep, id.into(), secret, pipe).await
+            let ep = Endpoint::builder(presets::N0).transport_config(patience()).bind().await?;
+            stay(ep.clone(), halt, join(ep, id.into(), secret, pipe)).await
         }
     }
 }
@@ -325,8 +411,14 @@ async fn let_in(conn: &Connection, hub: &Mutex<Hub>) -> Result<Seat> {
     let (mut send, mut recv) = conn.accept_bi().await?;
     let mut got = [0; 10];
     recv.read_exact(&mut got).await?;
-    let same = |h: &Hub| got[2..10].iter().zip(&h.secret).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
-    let mut answer = if !same(&hub.lock().unwrap()) { WRONG_CODE } else if got[..2] != VERSION.to_le_bytes() { WRONG_VERSION } else { OK };
+    let is = |secret: &Secret| got[2..10].iter().zip(secret).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
+    let same = |h: &Hub| is(&h.secret);
+    let old = |h: &Hub| h.old.iter().any(is);
+    let right_version = got[..2] == VERSION.to_le_bytes();
+    let mut answer = {
+        let h = hub.lock().unwrap();
+        if same(&h) { if right_version { OK } else { WRONG_VERSION } } else if right_version && old(&h) { OK } else { WRONG_CODE }
+    };
     let mut token = [0; 8];
     if answer == OK {
         recv.read_exact(&mut token).await?;
@@ -334,7 +426,8 @@ async fn let_in(conn: &Connection, hub: &Mutex<Hub>) -> Result<Seat> {
     let mut seat = None;
     if answer == OK {
         let mut h = hub.lock().unwrap();
-        match if same(&h) { h.lobby.take(u64::from_le_bytes(token)) } else { answer = WRONG_CODE; None } {
+        let token = u64::from_le_bytes(token);
+        match if same(&h) || (old(&h) && h.lobby.knows(token, Instant::now())) { h.lobby.take(token) } else { answer = WRONG_CODE; None } {
             Some((s, old)) => {
                 if let Some(old) = old.and_then(|o| h.players.remove(&o.id)) {
                     old.1.close(1u32.into(), b"joined again");
@@ -352,9 +445,12 @@ async fn let_in(conn: &Connection, hub: &Mutex<Hub>) -> Result<Seat> {
     bail!(match answer { WRONG_CODE => "wrong code", FULL => "the lobby is full (6 players)", _ => "a different Duomp version" })
 }
 
+const MOST_OLD: usize = 8;
+
 #[derive(Default)]
 struct Hub {
     secret: Secret,
+    old: Vec<Secret>,
     moved: bool,
     lobby: Lobby,
     players: std::collections::BTreeMap<Id, (u16, Connection)>,
@@ -426,12 +522,18 @@ async fn host_kept(ep: Endpoint, secret: Secret, kept: Option<(PathBuf, SecretKe
                 Some(order) = orders.recv() => {
                     let mut h = hub.lock().unwrap();
                     if let Order::Kick(seat) = order {
-                        if !h.lobby.leave(seat) { continue }
-                        if let Some((_, c)) = h.players.remove(&seat.id) { c.close(KICKED.into(), b"kicked") }
+                        if !h.lobby.throw_out(seat) { continue }
+                        if h.players.get(&seat.id).is_some_and(|p| p.0 == seat.serial) && let Some((_, c)) = h.players.remove(&seat.id) { c.close(KICKED.into(), b"kicked") }
                         if h.desk == Some(seat) { h.desk = None }
                         (shared.log)(&format!("lobby: player {} was thrown out", seat.id));
+                    } else {
+                        h.lobby.forget_away();
+                        h.old.clear();
                     }
-                    (h.secret, h.moved) = (fresh_secret(), true);
+                    let was = std::mem::replace(&mut h.secret, fresh_secret());
+                    if h.old.len() == MOST_OLD { h.old.remove(0); }
+                    h.old.push(was);
+                    h.moved = true;
                     let saved = kept.as_ref().map_or(Ok(()), |(file, key)| keep(file, key, &h.secret));
                     (shared.log)(&format!("lobby: another join code from now on, written down {}", saved.is_ok()));
                     shared.status.lock().unwrap().code = Some(code(id, &h.secret));
@@ -457,6 +559,7 @@ async fn serve(conn: Connection, seat: Seat, hub: Arc<Mutex<Hub>>, shared: Share
     let log = shared.log.clone();
     let has_desk = {
         let mut h = hub.lock().unwrap();
+        if !h.lobby.holds(seat) { return conn.close(1u32.into(), b"not in") }
         h.players.insert(seat.id, (seat.serial, conn.clone()));
         let free = h.desk.is_none_or(|d| !h.lobby.holds(d));
         if free { h.desk = Some(seat) }
@@ -496,11 +599,12 @@ async fn serve(conn: Connection, seat: Seat, hub: Arc<Mutex<Hub>>, shared: Share
             }
         }
     };
-    tokio::select! { () = reading => {}, () = &mut extras => {} }
-    conn.close(0u32.into(), b"bye");
+    tokio::select! { () = reading => {}, () = &mut extras => {}, () = silence(&conn) => {} }
+    let goodbye = matches!(conn.close_reason(), Some(ConnectionError::ApplicationClosed(c)) if c.reason[..] != *SILENT);
+    conn.close(0u32.into(), SILENT);
     let why = conn.closed().await;
     let mut h = hub.lock().unwrap();
-    if h.lobby.leave(seat) {
+    if if goodbye { h.lobby.leave(seat) } else { h.lobby.lose(seat, Instant::now()) } {
         h.players.remove(&seat.id);
     }
     if h.desk == Some(seat) { h.desk = None }
@@ -574,11 +678,83 @@ mod tests {
         assert_ne!(again.serial, seats[1].serial);
         assert!(!l.holds(seats[1]) && l.holds(again));
         assert!(l.leave(seats[0]));
+        assert_eq!(l.primary(), Some(2));
+        assert!(l.leave(again));
         assert_eq!(l.primary(), Some(4), "the one longest in, not the lowest number");
         let (back, _) = l.take(who(1)).unwrap();
         assert_eq!((back.id, l.primary()), (1, Some(4)));
         assert!(l.leave(back));
         assert!(!l.leave(Seat::default()) && !l.leave(Seat { id: 9, serial: 1 }));
+    }
+
+    #[test]
+    fn whose_line_broke_has_their_turn_back_but_not_who_left_or_was_thrown_out() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut l = Lobby::default();
+        let seats: Vec<Seat> = (1..=3).map(|n| l.take_at(n, t).unwrap().0).collect();
+        assert!(l.lose(seats[0], at(0)) && !l.lose(seats[0], at(0)));
+        assert_eq!(l.primary(), Some(2));
+        assert_eq!(l.take_at(4, at(5)).unwrap().0.id, 1);
+        assert!(l.knows(1, at(20)) && !l.knows(9, at(20)));
+        let (back, old) = l.take_at(1, at(20)).unwrap();
+        assert_eq!((back.id, old, l.primary()), (4, None, Some(4)));
+        assert_ne!(back.serial, seats[0].serial);
+        assert!(l.lose(back, at(30)));
+        assert!(l.knows(1, at(200)) && !l.knows(1, at(211)));
+        let (back, _) = l.take_at(1, at(100)).unwrap();
+        assert_eq!((back.id, l.primary()), (4, Some(2)));
+        assert!(l.leave(back) && !l.knows(1, at(101)));
+        assert!(l.throw_out(seats[1]) && !l.knows(2, at(101)));
+        assert!(l.lose(seats[2], at(101)) && l.knows(3, at(102)));
+        assert!(l.throw_out(seats[2]) && !l.knows(3, at(102)));
+        assert!(!l.throw_out(seats[2]) && !l.throw_out(Seat::default()));
+        let (six, _) = l.take_at(6, at(103)).unwrap();
+        let (seven, _) = l.take_at(7, at(103)).unwrap();
+        assert!(l.lose(six, at(104)));
+        l.forget_away();
+        assert!(!l.knows(6, at(104)) && l.knows(7, at(104)) && l.leave(seven));
+        let (five, _) = l.take_at(5, at(110)).unwrap();
+        assert!(!l.throw_out(Seat { id: five.id, serial: seats[1].serial }) && l.holds(five));
+        for n in 100..200 {
+            let s = l.take_at(n, at(120)).unwrap().0;
+            assert!(l.lose(s, at(120)));
+        }
+        assert_eq!(l.away.len(), MOST_AWAY);
+    }
+
+    #[test]
+    fn a_bad_line_gives_the_first_place_back_once_and_not_to_and_fro() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut l = Lobby::default();
+        let mut one = l.take_at(1, t).unwrap().0;
+        let two = l.take_at(2, t).unwrap().0;
+        let mut first = vec![l.primary()];
+        for n in 0..9 {
+            assert!(l.lose(one, at(n * 30)));
+            first.push(l.primary());
+            one = l.take_at(1, at(n * 30 + 10)).unwrap().0;
+            first.push(l.primary());
+        }
+        first.dedup();
+        assert_eq!(first, [Some(1), Some(2), Some(1), Some(2)], "back once, and then it stays");
+        assert!(l.lose(two, at(1000)) && l.primary() == Some(1));
+        l.take_at(2, at(1010)).unwrap();
+        assert_eq!(l.primary(), Some(2));
+        assert_eq!(l.given.len(), 1, "old ones are forgotten");
+    }
+
+    #[test]
+    fn a_relay_has_twice_the_time_of_a_direct_line() {
+        let run = |direct: bool, came: &dyn Fn(u64) -> u64| {
+            let mut q = Quiet::default();
+            (1..100).find(|&second| q.gone(came(second), direct))
+        };
+        assert_eq!((run(true, &|s| s.min(30)), run(false, &|s| s.min(30))), (Some(40), Some(50)));
+        let gap = |long: u64| move |s: u64| if s < 30 { s } else { s.max(30 + long) - long };
+        assert_eq!((run(false, &gap(12)), run(true, &gap(8))), (None, None));
+        assert!(run(true, &gap(12)).is_some());
     }
 
     #[test]
@@ -589,6 +765,7 @@ mod tests {
         assert_eq!(l.relay_to(2, &player), [1, 3, 4]);
         assert_eq!(l.relay_to(1, &player), [2, 3, 4]);
         assert!(l.relay_to(2, &[2, 0, 0]).is_empty());
+        assert_eq!(l.relay_to(2, &[crate::state::kind::DOORS, 1]), [1, 3, 4]);
         assert_eq!(from_client(2, &stamp(2, &player)), Some(&player[..]));
         for forged in [stamp(1, &player), stamp(0, &player), stamp(9, &player), vec![2], vec![]] {
             assert_eq!(from_client(2, &forged), None, "{forged:?}");
@@ -620,7 +797,186 @@ mod tests {
     }
 
     async fn local() -> Endpoint {
+        Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).transport_config(patience()).bind().await.unwrap()
+    }
+
+    async fn released() -> Endpoint {
         Endpoint::builder(presets::Minimal).alpns(vec![ALPN.to_vec()]).bind().await.unwrap()
+    }
+
+    struct Freezer { say: mpsc::UnboundedSender<Duration>, out: mpsc::Sender<Vec<u8>>, state: Shared }
+
+    impl Freezer {
+        fn start(to: EndpointAddr, old: bool) -> Freezer {
+            let (say, mut told) = mpsc::unbounded_channel::<Duration>();
+            let (p, out, inbox, state) = pipe();
+            std::thread::spawn(move || {
+                let _inbox = inbox;
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                rt.block_on(async {
+                    let ep = if old { released().await } else { local().await };
+                    tokio::spawn(join(ep, to, [3; 8], p));
+                    while let Some(time) = told.recv().await { std::thread::sleep(time) }
+                });
+            });
+            Freezer { say, out, state }
+        }
+        fn freeze(&self, seconds: u64) { self.say.send(Duration::from_secs(seconds)).unwrap() }
+        async fn seat(&self) -> Seat {
+            until(|| {
+                let s = self.state.status.lock().unwrap();
+                s.players.iter().copied().find(|p| s.connected && p.id == s.me && p.id != HOST_ID)
+            }).await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_short_freeze_keeps_the_place_and_one_gone_without_a_word_is_out_in_twelve_seconds() {
+        let h = local().await;
+        let to = loopback(&h);
+        let (p, _h_out, h_in, h_state) = pipe();
+        tokio::spawn(host(h, [3; 8], p));
+        let first = Freezer::start(to.clone(), false);
+        let one = first.seat().await;
+        let second = Freezer::start(to.clone(), true);
+        let two = second.seat().await;
+        let (p, _out, _in, third) = pipe();
+        tokio::spawn(join(local().await, to.clone(), [3; 8], p));
+        until(|| (third.status.lock().unwrap().me == 3).then_some(())).await;
+        let seats = || h_state.status.lock().unwrap().players.clone();
+        until(|| (seats().len() == 4).then_some(())).await;
+        assert_eq!((one.id, two.id, h_state.status.lock().unwrap().primary), (1, 2, Some(1)));
+
+        first.freeze(3);
+        second.freeze(3);
+        for _ in 0..60 {
+            sleep(Duration::from_millis(100)).await;
+            assert!(seats().contains(&one) && seats().contains(&two));
+        }
+        until_heard(&first.out, &h_in, b"back").await;
+        assert!((seats().contains(&one), first.seat().await == one, second.seat().await == two) == (true, true, true));
+
+        first.freeze(40);
+        second.freeze(40);
+        let began = std::time::Instant::now();
+        until(|| (!seats().contains(&one) && !seats().contains(&two)).then_some(())).await;
+        let took = began.elapsed();
+        assert!(took > Duration::from_secs(8) && took < Duration::from_secs(13), "{took:?}");
+        until(|| (third.status.lock().unwrap().primary == Some(3)).then_some(())).await;
+        assert!(third.status.lock().unwrap().connected);
+        let (p, _o, _i, new) = pipe();
+        tokio::spawn(join(local().await, to, [3; 8], p));
+        until(|| (new.status.lock().unwrap().me == 1).then_some(())).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_code_lets_back_in_whose_line_broke_and_never_who_was_thrown_out() {
+        let h = local().await;
+        let to = loopback(&h);
+        let (mut p, _h_out, _h_in, h_state) = pipe();
+        let (tell, orders) = mpsc::unbounded_channel();
+        p.orders = orders;
+        tokio::spawn(host(h, [3; 8], p));
+        let first = Freezer::start(to.clone(), false);
+        let one = first.seat().await;
+        let second = Freezer::start(to.clone(), false);
+        let two = second.seat().await;
+        let kicked = async |token: u64| {
+            let mut p = pipe().0;
+            p.token = token;
+            timeout(Duration::from_secs(15), join(local().await, to.clone(), [3; 8], p)).await.unwrap().unwrap_err().to_string()
+        };
+        let (mut p, _out, _in, third) = pipe();
+        p.token = 33;
+        tokio::spawn(join(local().await, to.clone(), [3; 8], p));
+        until(|| (third.status.lock().unwrap().me == 3).then_some(())).await;
+        let seats = || h_state.status.lock().unwrap().players.clone();
+        let three = until(|| seats().into_iter().find(|s| s.id == 3)).await;
+
+        first.freeze(14);
+        second.freeze(14);
+        sleep(Duration::from_secs(1)).await;
+        tell.send(Order::Kick(three)).unwrap();
+        until(|| (!seats().contains(&three)).then_some(())).await;
+        assert!(kicked(33).await.contains("code is wrong"), "the one thrown out, with the old code");
+        assert!(kicked(44).await.contains("code is wrong"), "a new game, with the old code");
+        until(|| (seats().len() == 1).then_some(())).await;
+        tell.send(Order::Kick(two)).unwrap();
+
+        let back = until(|| seats().into_iter().find(|s| s.id != HOST_ID)).await;
+        until(|| { let s = first.state.status.lock().unwrap(); (s.connected && s.moved == h_state.status.lock().unwrap().code).then_some(()) }).await;
+        assert!(back.serial != one.serial && h_state.status.lock().unwrap().primary == Some(back.id));
+        sleep(Duration::from_secs(4)).await;
+        assert_eq!(seats(), [Seat::default(), back], "the second stays out");
+        assert!(kicked(33).await.contains("code is wrong"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_code_shuts_out_who_is_away_and_keeps_who_is_in() {
+        let h = local().await;
+        let to = loopback(&h);
+        let (mut p, _h_out, _h_in, h_state) = pipe();
+        let (tell, orders) = mpsc::unbounded_channel();
+        p.orders = orders;
+        tokio::spawn(host(h, [3; 8], p));
+        let (away, short) = (Freezer::start(to.clone(), false), Freezer::start(to.clone(), false));
+        let (gone, stays) = (away.seat().await, short.seat().await);
+        let (p, _out, _in, third) = pipe();
+        tokio::spawn(join(local().await, to.clone(), [3; 8], p));
+        until(|| (third.status.lock().unwrap().me == 3).then_some(())).await;
+        let seats = || h_state.status.lock().unwrap().players.clone();
+        until(|| (seats().len() == 4).then_some(())).await;
+        away.freeze(14);
+        until(|| (!seats().contains(&gone)).then_some(())).await;
+        short.freeze(13);
+        sleep(Duration::from_secs(1)).await;
+        assert!(seats().contains(&stays));
+        tell.send(Order::NewCode).unwrap();
+        until(|| (third.status.lock().unwrap().moved.is_some() && third.status.lock().unwrap().moved == h_state.status.lock().unwrap().code).then_some(())).await;
+        assert!(third.status.lock().unwrap().connected && seats().contains(&stays));
+        until(|| (!seats().contains(&stays)).then_some(())).await;
+        until(|| (seats().len() == 3).then_some(())).await;
+        until(|| { let s = short.state.status.lock().unwrap(); (s.connected && s.moved == h_state.status.lock().unwrap().code).then_some(()) }).await;
+        assert!(!away.state.status.lock().unwrap().connected && third.status.lock().unwrap().connected);
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(seats().len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_released_game_at_either_end_stays_in_and_leaving_is_known_at_once() {
+        let one = async |h: Endpoint, f: Endpoint| {
+            let to = loopback(&h);
+            let (p, h_out, h_in, h_state) = pipe();
+            tokio::spawn(host(h, [3; 8], p));
+            let (p, f_out, f_in, f_state) = pipe();
+            let halt = Arc::new(Notify::new());
+            let stop = halt.clone();
+            tokio::spawn(async move { stay(f.clone(), &stop, join(f, to, [3; 8], p)).await });
+            until_heard(&f_out, &h_in, b"hello").await;
+            let seats = || h_state.status.lock().unwrap().players.clone();
+            let was = seats();
+            sleep(Duration::from_secs(15)).await;
+            assert!(was.len() == 2 && seats() == was && f_state.status.lock().unwrap().connected);
+            until_heard(&h_out, &f_in, b"still here").await;
+            halt.notify_one();
+            let began = std::time::Instant::now();
+            until(|| (seats().len() == 1).then_some(())).await;
+            assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+        };
+        tokio::join!(one(local().await, released().await), one(released().await, local().await), one(local().await, local().await));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signs_of_life_keep_a_silent_line() {
+        let one = async |a: Endpoint, b: Endpoint| {
+            let to = loopback(&a);
+            let door = tokio::spawn(async move { (a.accept().await.unwrap().await.unwrap(), a) });
+            let there = b.connect(to, ALPN).await.unwrap();
+            let (here, _a) = door.await.unwrap();
+            sleep(Duration::from_secs(u64::from(SILENT_RELAY) + 3)).await;
+            assert!(there.close_reason().is_none() && here.close_reason().is_none());
+        };
+        tokio::join!(one(local().await, local().await), one(local().await, released().await), one(released().await, local().await));
     }
 
     type Inbox = std_mpsc::Receiver<(Id, Vec<u8>)>;

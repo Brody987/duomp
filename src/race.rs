@@ -1,361 +1,269 @@
-use crate::cars::Wheels;
+use crate::cars::{self, Wheels};
 use crate::game::{self, Align, DRIVER, Entity};
+use crate::link::Id;
+use crate::referee::{How, OVAL, Progress, Talk, Track, Who, clock, distance2};
 
-pub const TAG: u8 = 21;
 pub const LAPS: u8 = 3;
-/// The oval of Gellhorn Raceway, start line first, about 1.2 km round (the user wanted one set loop,
-/// 2026-12-21). The points are FasterMP's, driven there by them (apps/sixm-server/resources/race/
-/// races.luau, GPL-3.0-or-later): of its long route, the six on the raceway itself.
-const OVAL: [[f32; 3]; 6] = [
-    [-6720.85, 2212.74, 17.94],
-    [-6818.67, 2097.52, 17.92],
-    [-6937.61, 2080.54, 17.92],
-    [-6910.36, 2238.68, 17.92],
-    [-6687.36, 2504.31, 17.92],
-    [-6574.38, 2390.24, 17.92],
-];
-const HIT: f32 = 22.0;
-const LEAD_MS: f64 = 30_000.0;
-const LATE_MOST_MS: f64 = 60_000.0;
-const SEND_MS: f64 = 300.0;
-const RESULTS_MS: f64 = 12_000.0;
-const WAIT_MOST_MS: f64 = 180_000.0;
-const GONE_MS: f64 = 15_000.0;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Track {
-    pub id: u32,
-    pub model: u64,
-    pub laps: u8,
-    pub points: Vec<[f32; 3]>,
-}
-
-impl Track {
-    fn total(&self) -> u16 {
-        u16::from(self.laps) * self.points.len() as u16
-    }
-    fn next(&self, passed: u16) -> [f32; 3] {
-        self.points[(passed as usize + 1) % self.points.len()]
-    }
-    fn grid(&self, slot: u8) -> ([f32; 3], f32) {
-        let (a, b) = (self.points[0], self.points[1]);
-        let heading = heading_to(a, b);
-        let (fx, fy) = (-heading.sin(), heading.cos());
-        let side = if slot % 2 == 0 { -2.6 } else { 2.6 };
-        let back = 8.0 + 7.0 * f32::from(slot / 2);
-        ([a[0] - fx * back + fy * side, a[1] - fy * back - fx * side, a[2] + 0.5], heading)
-    }
-}
-
-fn heading_to(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (-(b[0] - a[0])).atan2(b[1] - a[1])
-}
-
-fn distance2(a: [f32; 3], b: [f32; 3]) -> f32 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Progress {
-    passed: u16,
-    done: Option<u32>,
-}
-
-enum Heard {
-    Track(Track, u32),
-    Progress(u32, Progress),
-    Stop(u32),
-}
-
-fn encode_track(t: &Track, left_ms: u32) -> Vec<u8> {
-    let mut b = vec![TAG, 1];
-    b.extend(t.id.to_le_bytes());
-    b.extend(t.model.to_le_bytes());
-    b.push(t.laps);
-    b.extend(left_ms.to_le_bytes());
-    b.push(t.points.len() as u8);
-    t.points.iter().flatten().for_each(|v| b.extend(v.to_le_bytes()));
-    b
-}
-
-fn encode_progress(id: u32, p: Progress) -> Vec<u8> {
-    let mut b = vec![TAG, 2];
-    b.extend(id.to_le_bytes());
-    b.extend(p.passed.to_le_bytes());
-    b.extend(p.done.unwrap_or(0).to_le_bytes());
-    b
-}
-
-fn encode_stop(id: u32) -> Vec<u8> {
-    let mut b = vec![TAG, 3];
-    b.extend(id.to_le_bytes());
-    b
-}
-
-fn decode(p: &[u8]) -> Option<Heard> {
-    let mut r = p.strip_prefix(&[TAG])?;
-    let mut take = |n: usize| -> Option<&[u8]> {
-        let (a, b) = r.split_at_checked(n)?;
-        r = b;
-        Some(a)
-    };
-    let u32_ = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap_or_default());
-    match take(1)?[0] {
-        1 => {
-            let id = u32_(take(4)?);
-            let model = u64::from_le_bytes(take(8)?.try_into().ok()?);
-            let laps = take(1)?[0];
-            let left = u32_(take(4)?);
-            let n = take(1)?[0] as usize;
-            if !(2..=32).contains(&n) || !(1..=9).contains(&laps) || left > 60_000 {
-                return None;
-            }
-            let mut points = Vec::with_capacity(n);
-            for _ in 0..n {
-                let raw = take(12)?;
-                let v: [f32; 3] = std::array::from_fn(|i| f32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap_or_default()));
-                if !v.iter().all(|c| c.abs() <= 50_000.0) {
-                    return None;
-                }
-                points.push(v);
-            }
-            Some(Heard::Track(Track { id, model, laps, points }, left))
-        }
-        2 => {
-            let id = u32_(take(4)?);
-            let passed = u16::from_le_bytes(take(2)?.try_into().ok()?);
-            let done = u32_(take(4)?);
-            Some(Heard::Progress(id, Progress { passed, done: (done > 0).then_some(done) }))
-        }
-        3 => Some(Heard::Stop(u32_(take(4)?))),
-        _ => None,
-    }
-}
-
-fn standings(all: &mut [(String, Progress)]) {
-    all.sort_by(|a, b| match (a.1.done, b.1.done) {
-        (Some(x), Some(y)) => x.cmp(&y),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => b.1.passed.cmp(&a.1.passed),
-    });
-}
-
-fn clock(ms: u32) -> String {
-    format!("{}:{:02}.{:02}", ms / 60_000, ms / 1000 % 60, ms % 1000 / 10)
-}
+const CLEAR_MS: f64 = 10_000.0;
+const PLACES: u8 = 6;
+const THERE: f32 = 30.0;
+const AWAY: f32 = 60.0;
+const MISSION_MS: f64 = 500.0;
+const LEFT_FAR: f32 = 150.0;
+const MOST_LEFT: usize = 4;
 
 #[derive(Default)]
 pub struct Race {
     pub start_asked: bool,
     pub stop_asked: bool,
-    track: Option<Track>,
-    starter: bool,
-    slot: u8,
-    go_at: f64,
+    talk: Talk,
+    id: Option<u32>,
     wheels: Wheels,
-    car: Option<Entity>,
-    going: Option<f64>,
-    there: Option<f64>,
+    way: Boarding,
     ground_at: f64,
-    seated: f64,
-    held: bool,
-    off: bool,
-    mine: Progress,
-    finished_at: f64,
-    theirs: Option<(Progress, f64)>,
-    over_at: Option<f64>,
+    mission: (f64, u32),
     blip: Option<(i32, u16)>,
-    sent_at: f64,
-    ended: Vec<u32>,
-    inbox: Vec<Heard>,
     old_blips: Vec<i32>,
     beam: Option<(Option<i32>, u16)>,
     old_beams: Vec<i32>,
+    left: Vec<Entity>,
+    pub trash: Vec<Entity>,
+}
+
+#[derive(Default)]
+struct Boarding {
+    car: Option<Entity>,
+    going: Option<f64>,
+    there: Option<f64>,
+    seated: f64,
+    behind: bool,
+}
+
+struct Sight<'a> {
+    riding: Option<Entity>,
+    off: f32,
+    low: bool,
+    making: bool,
+    alive: &'a dyn Fn(Entity) -> bool,
+    steady: &'a dyn Fn() -> bool,
+    road: &'a dyn Fn() -> bool,
+    clear: &'a dyn Fn() -> bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Next {
+    Wait,
+    Hold,
+    GetOut,
+    Go,
+    Arrived,
+    Up,
+    Make,
+    Lost,
+    Behind,
+    Sit,
+}
+
+impl Boarding {
+    fn next(&self, now: f64, s: &Sight) -> Next {
+        if self.car.is_some_and(|c| !(s.alive)(c)) {
+            return Next::Lost;
+        }
+        let again = self.going.is_none_or(|at| now - at > 2500.0);
+        match s.riding {
+            Some(c) if Some(c) == self.car => return Next::Hold,
+            Some(_) => return if again && (s.steady)() { Next::GetOut } else { Next::Wait },
+            None => {}
+        }
+        let Some(there) = self.there.filter(|_| s.off <= AWAY) else {
+            return if s.off < THERE { Next::Arrived } else if again && (s.steady)() { Next::Go } else { Next::Wait };
+        };
+        if s.low && (s.steady)() {
+            return Next::Up;
+        }
+        match self.car {
+            Some(_) if now - self.seated > 2000.0 && (s.steady)() => Next::Sit,
+            Some(_) => Next::Wait,
+            None if s.making => Next::Make,
+            None if now - there <= 1500.0 || !(s.road)() => Next::Wait,
+            None if (s.clear)() => Next::Make,
+            None if now - there > CLEAR_MS && !self.behind => Next::Behind,
+            None => Next::Wait,
+        }
+    }
+}
+
+fn barred(mission: Option<String>, known_car: impl FnOnce() -> bool) -> Option<(String, &'static str)> {
+    if let Some(why) = mission {
+        return Some((why, "No race during a mission"));
+    }
+    (!known_car()).then(|| ("this game hasn't the car".into(), "The race is in a car your game doesn't have: you're not in it"))
 }
 
 impl Race {
+    pub fn placing(&self) -> bool {
+        self.talk.run().is_some_and(|r| !r.off)
+    }
+
     pub fn on(&self) -> bool {
-        self.track.is_some()
+        self.talk.run().is_some()
     }
 
-    pub fn hear(&mut self, p: &[u8]) -> bool {
-        if p.first() != Some(&TAG) {
-            return false;
-        }
-        if let Some(h) = decode(p).filter(|_| self.inbox.len() < 32) {
-            self.inbox.push(h);
-        }
-        true
+    pub fn hear(&mut self, now: f64, from: Id, partner: bool, p: &[u8]) -> bool {
+        self.talk.hear(now, from, partner, p)
     }
 
-    pub fn run(&mut self, now: f64, me: Entity, friend_here: bool) -> (Vec<Vec<u8>>, Option<String>) {
-        let mut out = Vec::new();
-        let mut say = None;
+    pub fn run(&mut self, now: f64, me: Entity, who: &Who, friend_in: Option<Entity>) -> (Vec<Vec<u8>>, Vec<String>) {
         self.old_blips.retain(|b| !game::remove_blip(*b));
         self.old_beams.retain(|b| !game::remove_checkpoint(*b));
-        for h in std::mem::take(&mut self.inbox) {
-            match h {
-                Heard::Track(t, left) if self.track.is_none() && !self.ended.contains(&t.id) => {
-                    game::note(&format!("race: joined race {:08x}, {} checkpoints, car {:016X}, green in {left} ms", t.id, t.points.len(), t.model));
-                    say = Some("Your friend started a race: 3 laps at Gellhorn Raceway".into());
-                    self.begin(t, false, 1, now + f64::from(left));
-                }
-                Heard::Track(..) => {}
-                Heard::Progress(id, p) if self.track.as_ref().is_some_and(|t| t.id == id) => self.theirs = Some((p, now)),
-                Heard::Progress(..) => {}
-                Heard::Stop(id) if self.track.as_ref().is_some_and(|t| t.id == id) => {
-                    say = Some("Your friend stopped the race".into());
-                    self.end("stopped by the other player");
-                }
-                Heard::Stop(_) => {}
-            }
-        }
         if std::mem::take(&mut self.stop_asked) {
-            if let Some(t) = &self.track {
-                out.push(encode_stop(t.id));
-                say = Some("Race stopped".into());
-                self.end("stopped from the menu");
-            }
+            self.talk.stop(now);
         }
-        if std::mem::take(&mut self.start_asked) && self.track.is_none() {
-            match make_track(me) {
+        if std::mem::take(&mut self.start_asked) && !self.on() {
+            let mission = crate::missions::why();
+            match barred(mission, || true).map_or_else(|| make_track(me), |(why, say)| {
+                game::note(&format!("race: {why}"));
+                Err(say)
+            }) {
                 Ok(t) => {
-                    game::note(&format!("race: started race {:08x}: {} checkpoints, car {:016X}", t.id, t.points.len(), t.model));
-                    say = Some("Race at Gellhorn Raceway in 30 seconds: 3 laps".into());
-                    self.begin(t, true, 0, now + LEAD_MS);
+                    game::note(&format!("race: wanted here: {:08x}, car {:016X}", t.id, t.model));
+                    self.talk.ask(now, t);
                 }
                 Err(why) => {
                     game::note(&format!("race: not started: {why}"));
-                    say = Some(why.into());
+                    self.talk.said.push(why.into());
                 }
             }
         }
-        let Some(t) = self.track.clone() else { return (out, say) };
+        self.talk.listen(now, who);
+        let new = self.talk.run().filter(|r| Some(r.track.id) != self.id).map(|r| r.track.model);
+        if let Some((why, say)) = new.and_then(|model| barred(crate::missions::why(), || game::vehicle_model(model))) {
+            self.talk.drop_out(&why, Some(say));
+        }
+        if self.placing() && game::race_off() {
+            self.talk.drop_out("the game failed in what takes the player there", Some("You're out of the race: the game failed in what takes you there. Restart it to race again"));
+        }
+        self.keep_up();
+        if self.placing() && now - self.mission.0 > MISSION_MS {
+            let why = crate::missions::why();
+            self.mission = (now, if why.is_some() { self.mission.1 + 1 } else { 0 });
+            if let Some(why) = why.filter(|_| self.mission.1 >= 2) {
+                self.talk.drop_out(&why, Some("A mission starts: you're out of the race"));
+                self.keep_up();
+            }
+        }
         let here = game::position(me);
-        if !self.off {
-            self.prepare(now, me, here, &t);
-            if now >= self.go_at && self.held {
-                self.off = true;
-                game::note(&format!("race: green light, {:.1} s after it was due", (now - self.go_at) / 1000.0));
-            } else if now > self.go_at + LATE_MOST_MS {
-                self.end("never got into the race car");
-                return (out, Some("Couldn't get you to the race, sorry".into()));
-            }
-        } else if self.mine.done.is_none() && self.mine.passed < t.total() && distance2(here, t.next(self.mine.passed)) < HIT {
-            self.mine.passed += 1;
-            let k = t.points.len() as u16;
-            game::note(&format!("race: checkpoint {} of {}", self.mine.passed, t.total()));
-            if self.mine.passed == t.total() {
-                let ms = (now - self.go_at) as u32;
-                self.mine.done = Some(ms);
-                self.finished_at = now;
-                game::note(&format!("race: finished in {}", clock(ms)));
-                say = Some(format!("Finished! {}", clock(ms)));
-            } else if self.mine.passed % k == 0 {
-                say = Some(format!("Lap {} of {}", self.mine.passed / k + 1, t.laps));
-            }
+        let riding = game::ride(me).map(|r| r.0);
+        let at = self.talk.run().map(|r| (r.track.clone(), r.slot, r.off));
+        let held = match &at {
+            Some((t, slot, false)) if !crate::travel::holds() => self.prepare(now, me, here, riding, t, *slot),
+            _ => false,
+        };
+        self.talk.drive(now, who, here, held);
+        self.keep_up();
+        if let Some(r) = self.talk.run() {
+            let (t, want) = (r.track.clone(), r.mine.done.is_none().then_some(r.mine.passed));
+            self.mark(&t, want);
         }
-        self.mark(&t);
-        let theirs = self.theirs.filter(|(_, at)| friend_here && now - at < GONE_MS).map(|(p, _)| p);
-        if self.over_at.is_none() && self.mine.done.is_some() && (theirs.is_none_or(|p| p.done.is_some()) || now - self.finished_at > WAIT_MOST_MS) {
-            self.over_at = Some(now);
-            say = Some("Race over".into());
-            game::note("race: over");
-        }
-        if self.over_at.is_some_and(|at| now - at > RESULTS_MS) {
-            self.end("results shown");
-            return (out, say);
-        }
-        if now - self.sent_at >= SEND_MS {
-            self.sent_at = now;
-            out.push(encode_progress(t.id, self.mine));
-            if self.starter && now < self.go_at {
-                out.push(encode_track(&t, (self.go_at - now) as u32));
-            }
-        }
-        (out, say)
+        self.tidy(here, riding, friend_in, matches!(at, Some((_, _, false))));
+        (std::mem::take(&mut self.talk.out), std::mem::take(&mut self.talk.said))
     }
 
-    fn begin(&mut self, t: Track, starter: bool, slot: u8, go_at: f64) {
-        self.end("");
-        (self.track, self.starter, self.slot, self.go_at) = (Some(t), starter, slot, go_at);
+    fn keep_up(&mut self) {
+        let id = self.talk.run().map(|r| r.track.id);
+        if id == self.id {
+            return;
+        }
+        self.old_blips.extend(self.blip.take().map(|b| b.0));
+        self.old_beams.extend(self.beam.take().and_then(|b| b.0));
+        let was = std::mem::take(&mut self.wheels);
+        self.left.extend(was.give_up());
+        if self.left.len() > MOST_LEFT {
+            self.trash.push(self.left.remove(0));
+        }
+        (self.id, self.way, self.ground_at, self.mission) = (id, Boarding::default(), 0.0, (0.0, 0));
+    }
+
+    fn tidy(&mut self, here: [f32; 3], riding: Option<Entity>, friend_in: Option<Entity>, another: bool) {
+        let trash = &mut self.trash;
+        self.left.retain(|e| {
+            if !game::alive(*e) {
+                return false;
+            }
+            let keep = keeps(*e, riding, friend_in, cars::in_use(*e), another, distance2(game::position(*e), here));
+            if !keep {
+                trash.push(*e);
+            }
+            keep
+        });
     }
 
     pub fn world_gone(&mut self) {
-        (self.blip, self.beam) = (None, None);
+        self.talk.drop_out("the game loaded", None);
+        (self.blip, self.beam, self.wheels) = (None, None, Wheels::default());
         self.old_blips.clear();
         self.old_beams.clear();
-        if self.on() {
-            self.end("the game loaded");
-        }
+        self.left.clear();
+        self.trash.clear();
     }
 
     pub fn leave(&mut self) {
-        if self.on() {
-            self.end("left the game");
-        }
+        self.talk.leave();
     }
 
-    fn end(&mut self, why: &str) {
-        if let Some((b, _)) = self.blip.take() {
-            self.old_blips.push(b);
-        }
-        if let Some(t) = self.track.take() {
-            self.ended.push(t.id);
-            game::note(&format!("race: ended ({why})"));
-        }
-        if let Some((Some(b), _)) = self.beam.take() {
-            self.old_beams.push(b);
-        }
-        let (ended, old_blips, old_beams) = (std::mem::take(&mut self.ended), std::mem::take(&mut self.old_blips), std::mem::take(&mut self.old_beams));
-        *self = Race { ended, old_blips, old_beams, ..Race::default() };
-    }
-
-    fn prepare(&mut self, now: f64, me: Entity, here: [f32; 3], t: &Track) {
-        let (spot, heading) = t.grid(self.slot);
-        let riding = game::ride(me).map(|r| r.0);
-        if riding.is_some() && riding == self.car {
-            game::push(riding.unwrap_or_default(), [0.0; 3]);
-            self.held = true;
-            return;
-        }
-        self.held = false;
-        let out = if self.slot % 2 == 0 { -4.0 } else { 4.0 };
+    fn prepare(&mut self, now: f64, me: Entity, here: [f32; 3], riding: Option<Entity>, t: &Track, slot: u8) -> bool {
+        let slot = if self.way.behind { slot + PLACES } else { slot };
+        let (spot, heading) = t.grid(slot);
+        let out = if slot % 2 == 0 { -4.0 } else { 4.0 };
         let by = [spot[0] + heading.cos() * out, spot[1] + heading.sin() * out, spot[2] + 0.5];
-        if now - self.ground_at > 300.0 {
+        let sight = Sight {
+            riding, off: distance2(here, by), low: here[2] < by[2] - 2.5, making: self.wheels.busy(),
+            alive: &game::alive, steady: &|| game::steady(me), road: &|| game::road_there(me), clear: &|| !taken(spot, heading),
+        };
+        let next = self.way.next(now, &sight);
+        if next != Next::Hold && now - self.ground_at > 300.0 {
             self.ground_at = now;
             game::load_ground(by);
         }
-        let Some(there) = self.there else {
-            if distance2(here, by) < 30.0 {
-                self.there = Some(now);
-                game::note("race: at the grid");
-            } else if self.going.is_none_or(|at| now - at > 2500.0) && game::steady(me) {
-                self.going = Some(now);
-                if riding.is_some() { game::get_out_now(me) } else { game::place(me, by) }
+        match next {
+            Next::Wait => {}
+            Next::Hold => game::push(riding.unwrap_or_default(), [0.0; 3]),
+            Next::GetOut => {
+                self.way.going = Some(now);
+                game::get_out_now(me);
             }
-            return;
-        };
-        if riding.is_none() && here[2] < by[2] - 2.5 && game::steady(me) {
-            game::place(me, by);
-            return;
-        }
-        match self.car.filter(|c| game::alive(*c)) {
-            None if now - there > 1500.0 && game::road_there(me) => {
+            Next::Go => {
+                (self.way.going, self.way.there) = (Some(now), None);
+                game::place(me, by);
+            }
+            Next::Arrived => {
+                self.way.there = Some(now);
+                game::note("race: at the grid");
+            }
+            Next::Up => game::place(me, by),
+            Next::Make => {
                 self.wheels.make(now, t.model, spot, heading);
                 if let Some(c) = self.wheels.entity {
                     game::note(&format!("race: car made at {:.0} {:.0}", spot[0], spot[1]));
                     game::face(c, heading);
-                    (self.car, self.seated) = (Some(c), now - 1000.0);
+                    (self.way.car, self.way.seated) = (Some(c), now - 1000.0);
                 }
             }
-            Some(c) if now - self.seated > 2000.0 && game::steady(me) => {
-                self.seated = now;
-                game::sit(me, c, DRIVER);
+            Next::Lost => {
+                game::note("race: the race car is gone, another one");
+                self.wheels = Wheels::default();
+                (self.way.car, self.way.there) = (None, Some(now));
             }
-            _ => {}
+            Next::Behind => {
+                game::note("race: something stands on the place for good: one behind the grid");
+                (self.way.behind, self.way.there, self.way.going) = (true, None, None);
+            }
+            Next::Sit => {
+                self.way.seated = now;
+                game::sit(me, self.way.car.unwrap_or_default(), DRIVER);
+            }
         }
+        next == Next::Hold
     }
 
     fn light(&mut self, t: &Track, want: Option<u16>) {
@@ -373,8 +281,7 @@ impl Race {
         }
     }
 
-    fn mark(&mut self, t: &Track) {
-        let want = (self.mine.done.is_none()).then_some(self.mine.passed);
+    fn mark(&mut self, t: &Track, want: Option<u16>) {
         self.light(t, want);
         if self.blip.map(|b| b.1) == want {
             return;
@@ -394,18 +301,19 @@ impl Race {
         }
     }
 
-    pub fn draw(&self, now: f64, me: &str, friend: Option<&str>, menu_open: bool) {
-        let Some(t) = &self.track else { return };
-        if now < self.go_at {
-            let left = ((self.go_at - now) / 1000.0).ceil() as u32;
+    pub fn draw(&self, now: f64, menu_open: bool) {
+        let Some(r) = self.talk.run() else { return };
+        let t = &r.track;
+        if now < r.go_at {
+            let left = ((r.go_at - now) / 1000.0).ceil() as u32;
             if left <= 3 {
                 game::text(&left.to_string(), 0.5, 0.3, 0.9, 0xFFD2_3CFF, Align::Centre);
             } else {
                 game::text(&format!("Race starts in {left}"), 0.5, 0.12, 0.5, 0xFFFF_FFFF, Align::Centre);
             }
-        } else if !self.off {
+        } else if !r.off {
             game::text("Getting you to the race...", 0.5, 0.12, 0.5, 0xFFFF_FFFF, Align::Centre);
-        } else if now - self.go_at < 1200.0 {
+        } else if now - r.go_at < 1200.0 {
             game::text("GO!", 0.5, 0.3, 0.9, 0x5AFF_5AFF, Align::Centre);
         }
         if menu_open {
@@ -413,21 +321,21 @@ impl Race {
         }
         let k = t.points.len() as u16;
         let lap = |p: Progress| (p.passed / k + 1).min(u16::from(t.laps));
-        let mut all = vec![(me.to_string(), self.mine)];
-        if let (Some(name), Some((p, _))) = (friend, self.theirs) {
-            all.push((name.to_string(), p));
-        }
-        standings(&mut all);
-        let mut lines = vec![if self.over_at.is_some() {
+        let mut lines = vec![if r.over.is_some() {
             "RACE OVER".to_string()
-        } else if self.mine.done.is_some() {
+        } else if r.mine.done.is_some() {
             "Finished: waiting for the others".to_string()
         } else {
-            format!("Lap {}/{}   checkpoint {}/{}", lap(self.mine), t.laps, self.mine.passed % k + 1, k)
+            format!("Lap {}/{}   checkpoint {}/{}", lap(r.mine), t.laps, r.mine.passed % k + 1, k)
         }];
-        for (i, (name, p)) in all.iter().enumerate() {
-            let how = p.done.map_or(format!("lap {}/{}", lap(*p), t.laps), clock);
-            lines.push(format!("{}. {}   {how}", i + 1, name));
+        for (i, (name, how, p)) in r.board().iter().enumerate() {
+            let far = match (p.done, how) {
+                (Some(ms), _) => clock(ms),
+                (None, How::Out) => "out".into(),
+                (None, How::Silent) => "no answer".into(),
+                (None, How::In) => format!("lap {}/{}", lap(*p), t.laps),
+            };
+            lines.push(format!("{}. {name}   {far}", i + 1));
         }
         let (x, y, row) = (0.015, 0.30, 0.027);
         game::rect(x, y, 0.2, 0.012 + row * lines.len() as f32, 0x0000_00A0);
@@ -436,6 +344,20 @@ impl Race {
             game::text(l, x + 0.006, y + 0.004 + row * i as f32, 0.34, colour, Align::Left);
         }
     }
+}
+
+fn keeps(e: Entity, riding: Option<Entity>, friend_in: Option<Entity>, in_use: bool, another: bool, off: f32) -> bool {
+    riding == Some(e) || friend_in == Some(e) || in_use || !another && off < LEFT_FAR
+}
+
+fn blocks(at: [f32; 3], spot: [f32; 3], heading: f32) -> bool {
+    let (dx, dy) = (at[0] - spot[0], at[1] - spot[1]);
+    let (sin, cos) = heading.sin_cos();
+    (dy * cos - dx * sin).abs() < 6.0 && (dx * cos + dy * sin).abs() < 2.5 && (at[2] - spot[2]).abs() < 5.0
+}
+
+fn taken(spot: [f32; 3], heading: f32) -> bool {
+    game::vehicles().into_iter().filter(|e| game::alive(*e)).any(|e| blocks(game::position(e), spot, heading))
 }
 
 fn make_track(me: Entity) -> Result<Track, &'static str> {
@@ -457,63 +379,89 @@ fn make_track(me: Entity) -> Result<Track, &'static str> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_oval_is_one_loop_all_turning_one_way() {
-        let n = OVAL.len();
-        let way = |i: usize| heading_to(OVAL[i % n], OVAL[(i + 1) % n]);
-        let turns: Vec<f32> = (0..n).map(|i| crate::motion::wrap(way(i + 1) - way(i))).collect();
-        assert!(turns.iter().all(|t| *t < 0.0), "{turns:?}");
-        assert!((turns.iter().sum::<f32>() + std::f32::consts::TAU).abs() < 0.01, "{turns:?}");
-        (0..n).for_each(|i| assert!(distance2(OVAL[i], OVAL[(i + 1) % n]) > HIT * 4.0));
+    const RACER: Entity = Entity { lo: 1, hi: 0 };
+    const OTHER: Entity = Entity { lo: 2, hi: 0 };
+
+    fn there() -> Sight<'static> {
+        Sight { riding: None, off: 1.0, low: false, making: false, alive: &|_| true, steady: &|| true, road: &|| true, clear: &|| true }
+    }
+    fn way() -> Boarding {
+        Boarding { there: Some(0.0), ..Boarding::default() }
     }
 
     #[test]
-    fn messages_round_trip_and_junk_is_refused() {
-        let t = Track { id: 7, model: 0x1234_5678_9ABC_DEF0, laps: 3, points: vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]] };
-        match decode(&encode_track(&t, 9000)) {
-            Some(Heard::Track(u, 9000)) => assert_eq!(u, t),
-            _ => panic!("track"),
+    fn a_rematch_begins_with_getting_out_also_right_at_the_line() {
+        let in_a_car = || Sight { riding: Some(OTHER), ..there() };
+        assert_eq!(Boarding::default().next(0.0, &in_a_car()), Next::GetOut);
+        assert_eq!(Boarding { going: Some(0.0), ..way() }.next(2000.0, &in_a_car()), Next::Wait);
+        assert_eq!(way().next(60_000.0, &in_a_car()), Next::GetOut);
+        assert_eq!(Boarding { car: Some(RACER), ..way() }.next(60_000.0, &in_a_car()), Next::GetOut);
+        assert_eq!(Boarding { car: Some(RACER), ..way() }.next(60_000.0, &Sight { steady: &|| false, ..in_a_car() }), Next::Wait);
+        assert_eq!(Boarding::default().next(0.0, &Sight { off: 900.0, ..there() }), Next::Go);
+        assert_eq!(Boarding::default().next(0.0, &there()), Next::Arrived);
+        assert_eq!(way().next(1000.0, &there()), Next::Wait);
+        assert_eq!(way().next(1600.0, &there()), Next::Make);
+        assert_eq!(Boarding { car: Some(RACER), ..way() }.next(9000.0, &there()), Next::Sit);
+        assert_eq!(Boarding { car: Some(RACER), ..way() }.next(9000.0, &Sight { riding: Some(RACER), ..there() }), Next::Hold);
+    }
+
+    #[test]
+    fn no_car_is_made_inside_another() {
+        let full = || Sight { clear: &|| false, ..there() };
+        assert_eq!(way().next(9000.0, &full()), Next::Wait);
+        assert_eq!(way().next(10_001.0, &full()), Next::Behind);
+        assert_eq!(Boarding { behind: true, ..way() }.next(60_000.0, &full()), Next::Wait);
+        assert_eq!(way().next(1600.0, &Sight { making: true, ..full() }), Next::Make);
+    }
+
+    #[test]
+    fn taken_off_the_grid_they_come_back() {
+        let far = || Sight { off: 800.0, ..there() };
+        assert_eq!(way().next(5000.0, &far()), Next::Go);
+        assert_eq!(Boarding { car: Some(RACER), ..way() }.next(5000.0, &far()), Next::Go, "not seated from afar");
+        assert_eq!(way().next(5000.0, &Sight { off: 45.0, ..there() }), Next::Make, "a few steps aside don't count");
+    }
+
+    #[test]
+    fn a_race_car_that_vanished_is_let_go_of() {
+        let gone = Sight { alive: &|_| false, ..there() };
+        assert_eq!(Boarding { car: Some(RACER), ..way() }.next(5000.0, &gone), Next::Lost);
+        assert_eq!(Boarding { there: Some(5000.0), ..way() }.next(5016.0, &there()), Next::Wait);
+        assert_eq!(Boarding { there: Some(5000.0), ..way() }.next(6600.0, &there()), Next::Make);
+    }
+
+    #[test]
+    fn a_mission_or_an_unknown_car_keeps_a_player_out() {
+        assert!(barred(Some("a mission runs".into()), || true).is_some_and(|b| b.1.contains("mission")));
+        assert!(barred(None, || false).is_some_and(|b| b.1.contains("car")));
+        assert_eq!(barred(None, || true), None);
+    }
+
+    #[test]
+    fn a_car_somebody_has_is_never_taken_away() {
+        let far = LEFT_FAR + 1.0;
+        assert!(keeps(RACER, Some(RACER), None, false, true, 0.0));
+        assert!(keeps(RACER, None, Some(RACER), false, true, far), "the friend drives it far from here");
+        assert!(keeps(RACER, None, None, true, true, far));
+        assert!(!keeps(RACER, Some(OTHER), Some(OTHER), false, false, far));
+        assert!(keeps(RACER, None, None, false, false, 20.0) && !keeps(RACER, None, None, false, true, 20.0));
+    }
+
+    #[test]
+    fn a_car_in_the_way_is_seen_lengthwise_and_the_next_place_is_not_in_the_way() {
+        let t = Track { id: 1, model: 1, laps: LAPS, points: OVAL.to_vec() };
+        for slot in 0..2 * PLACES {
+            let (spot, heading) = t.grid(slot);
+            let at = |ahead: f32, beside: f32| [spot[0] - heading.sin() * ahead + heading.cos() * beside, spot[1] + heading.cos() * ahead + heading.sin() * beside, spot[2]];
+            for p in [at(0.0, 0.0), at(4.0, 0.0), at(-5.5, 1.0), at(5.0, -2.0)] {
+                assert!(blocks(p, spot, heading), "{slot} {p:?}");
+            }
+            for p in [at(7.0, 0.0), at(0.0, 3.0), at(4.0, -3.0)] {
+                assert!(!blocks(p, spot, heading), "{slot} {p:?}");
+            }
+            for other in (0..2 * PLACES).filter(|o| *o != slot) {
+                assert!(!blocks(t.grid(other).0, spot, heading), "{slot} {other}");
+            }
         }
-        match decode(&encode_progress(7, Progress { passed: 5, done: Some(61_000) })) {
-            Some(Heard::Progress(7, p)) => assert_eq!(p, Progress { passed: 5, done: Some(61_000) }),
-            _ => panic!("progress"),
-        }
-        assert!(matches!(decode(&encode_stop(7)), Some(Heard::Stop(7))));
-        assert!(decode(&[TAG, 1, 0, 0]).is_none());
-        let mut bad = encode_track(&t, 9000);
-        bad.truncate(bad.len() - 2);
-        assert!(decode(&bad).is_none());
-    }
-
-    #[test]
-    fn grid_spots_are_behind_the_line_side_by_side() {
-        let t = Track { id: 1, model: 1, laps: 3, points: vec![[0.0, 0.0, 0.0], [0.0, 100.0, 0.0], [100.0, 100.0, 0.0]] };
-        let (a, h) = t.grid(0);
-        let (b, _) = t.grid(1);
-        assert!(a[1] < -5.0 && b[1] < -5.0, "behind: {a:?} {b:?}");
-        assert!((distance2(a, b) - 5.2).abs() < 0.01);
-        assert!(crate::motion::wrap(h - heading_to([0.0; 3], [0.0, 100.0, 0.0])).abs() < 1e-4);
-    }
-
-    #[test]
-    fn checkpoints_go_round_and_finish_on_the_line() {
-        let t = Track { id: 1, model: 1, laps: 3, points: vec![[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]] };
-        assert_eq!(t.total(), 12);
-        assert_eq!(t.next(0), [1.0, 0.0, 0.0]);
-        assert_eq!(t.next(3), [0.0; 3]);
-        assert_eq!(t.next(11), [0.0; 3]);
-    }
-
-    #[test]
-    fn standings_put_the_finished_first_by_time() {
-        let mut all = vec![
-            ("a".to_string(), Progress { passed: 10, done: None }),
-            ("b".to_string(), Progress { passed: 24, done: Some(90_000) }),
-            ("c".to_string(), Progress { passed: 24, done: Some(80_000) }),
-            ("d".to_string(), Progress { passed: 12, done: None }),
-        ];
-        standings(&mut all);
-        assert_eq!(all.iter().map(|a| a.0.as_str()).collect::<String>(), "cbda");
-        assert_eq!(clock(83_456), "1:23.45");
     }
 }

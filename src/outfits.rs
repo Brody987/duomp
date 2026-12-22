@@ -122,6 +122,11 @@ enum Change {
     Remove(Piece),
 }
 
+// Equip first. Never strip a default shirt or trousers just because a snapshot lacks them, except a
+// top when the snapshot has trousers and no top: the player is bare-chested.
+// Only clear obsolete accessories or garments with a confirmed same-category replacement.
+// A piece the copy won't take (it is in `skip` by now) keeps the old clothes on, but no longer the old hat,
+// glasses or bag: one refused garment kept those on for good (FasterMP #38, outfit.rs, GPL-3.0-or-later).
 fn difference(want: &Outfit, have: &Outfit, skip: &[Change]) -> Option<Change> {
     if want.model != have.model || want.items.is_empty() {
         return None;
@@ -139,7 +144,7 @@ fn difference(want: &Outfit, have: &Outfit, skip: &[Change]) -> Option<Change> {
         return Some(Change::Wear(piece));
     }
     if !want.items.iter().all(|id| have.items.contains(id)) {
-        return None;
+        return extra(want, have, skip);
     }
     let worn = |c: std::ops::RangeInclusive<u8>| want.items.iter().any(|p| p.category().is_some_and(|k| c.contains(&k)));
     let bare = worn(10..=14) && !worn(0..=9);
@@ -148,9 +153,8 @@ fn difference(want: &Outfit, have: &Outfit, skip: &[Change]) -> Option<Change> {
             continue;
         }
         let Some(cat) = id.category() else { continue };
-        if cat == 31
+        if accessory(cat)
             || bare && cat <= 6
-            || (17..=28).contains(&cat)
             || want
                 .items
                 .iter()
@@ -160,6 +164,25 @@ fn difference(want: &Outfit, have: &Outfit, skip: &[Change]) -> Option<Change> {
         }
     }
     None
+}
+
+/// Hats, helmets, masks, glasses, headphones, jewellery, watches, gloves, bags, body armour, and the tails
+/// of costumes: what comes off without undressing anybody. The numbers are Kerosene's categories.
+fn accessory(category: u8) -> bool {
+    matches!(category, 17..=28 | 31)
+}
+
+fn extra(want: &Outfit, have: &Outfit, skip: &[Change]) -> Option<Change> {
+    if !want.items.iter().any(|p| p.category().is_some_and(|c| (7..=14).contains(&c))) {
+        return None;
+    }
+    let refused = |c| want.items.iter().any(|p| p.category() == Some(c) && !have.items.contains(p));
+    let gone = have.items.iter().find(|p| {
+        p.category().is_some_and(|c| accessory(c) && !refused(c))
+            && !want.items.iter().any(|w| w.id == p.id)
+            && !skip.contains(&Change::Remove(**p))
+    });
+    gone.map(|p| Change::Remove(*p))
 }
 
 #[cfg(target_env = "msvc")]
@@ -207,7 +230,7 @@ impl Engine {
     fn read(&self, e: Entity) -> Result<Option<Outfit>, &'static str> {
         let mut ids = vec![0; 512];
         // SAFETY: the C reader bounds the count by this buffer length and retains no pointers.
-        let count = unsafe { wardrobe_read(self.base, &e, ids.as_mut_ptr(), ids.len() as u32) };
+        let count = game::watched("reading an outfit", || unsafe { wardrobe_read(self.base, &e, ids.as_mut_ptr(), ids.len() as u32) }, |r| *r >= 0).unwrap_or(-1);
         if count < 0 {
             return Err("component read failed");
         }
@@ -345,14 +368,14 @@ impl Sync {
         extras: bool,
         log: &Log,
     ) -> Option<Vec<u8>> {
-        if FAILED.load(Relaxed) || now < self.next_fit {
+        if FAILED.load(Relaxed) || now < self.next_fit || !crate::turns::may(crate::turns::Job::Outfit) {
             return None;
         }
         self.next_fit = now + 250.0;
         match self.step(now, me, target, testing, extras, log) {
             Ok(packet) => packet,
             Err(reason) => {
-                FAILED.store(true, Relaxed);
+                FAILED.store(!cfg!(test), Relaxed);
                 self.notice = Some("Clothes disabled for this session.");
                 log(&format!("outfits disabled for this session: {reason}"));
                 None
@@ -417,6 +440,10 @@ impl Sync {
         {
             return Ok(packet);
         }
+        if !game::still(e) {
+            self.next_fit = now;
+            return Ok(packet);
+        }
         let engine = self.engine.as_ref().unwrap();
         let Some(have) = engine.read(e)? else {
             return Ok(packet);
@@ -455,10 +482,8 @@ impl Sync {
         if game::player() != Some(me) || !game::alive(e) || game::model(e) != want.model {
             return Ok(packet);
         }
-        *game::LAST.lock().unwrap_or_else(|e| e.into_inner()) = ("outfit change", true);
-        let result = engine.apply(e, change, request, extras);
-        game::LAST.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
-        match result {
+        let result = game::watched("outfit change", || engine.apply(e, change, request, extras), |r| *r > 0);
+        match result.unwrap_or(-1) {
             0 => {
                 log(&format!("outfits: {change:?} refused"));
                 fit.skip.push(change);
@@ -685,6 +710,39 @@ mod tests {
         assert_eq!(difference(&want, &look(&[shirt, item(10, 0)]), &[]), None);
         assert_eq!(difference(&want, &Outfit { model: 2, ..have }, &[]), None);
         assert_eq!(difference(&want, &want, &[]), None);
+    }
+    #[test]
+    fn a_refused_garment_keeps_clothes_on_but_not_hats_glasses_and_bags() {
+        let (jacket, pants) = (item(4, 0), item(10, 0));
+        let (old, old_pants, shoes) = (item(4, 1), item(10, 1), item(15, 0));
+        let extras = [item(17, 0), item(20, 0), item(27, 0)];
+        let want = look(&[jacket, pants]);
+        let mut have = look(&[old, old_pants, shoes, extras[0], extras[1], extras[2], pants]);
+        assert_eq!(difference(&want, &have, &[]), Some(Change::Wear(jacket)));
+        let mut skip = vec![Change::Wear(jacket)];
+        for off in extras {
+            assert_eq!(difference(&want, &have, &skip), Some(Change::Remove(off)));
+            have.items.retain(|p| *p != off);
+        }
+        assert_eq!(difference(&want, &have, &skip), None);
+        have.items.extend(extras);
+        skip.push(Change::Remove(extras[0]));
+        assert_eq!(difference(&want, &have, &skip), Some(Change::Remove(extras[1])));
+    }
+    #[test]
+    fn an_accessory_stays_when_its_own_replacement_is_refused_or_they_still_wear_it() {
+        let (jacket, pants, hat, new_hat, glasses) = (item(4, 0), item(10, 0), item(17, 0), item(17, 1), item(20, 0));
+        let have = look(&[pants, hat, glasses]);
+        let skip = [Change::Wear(jacket), Change::Wear(new_hat)];
+        assert_eq!(difference(&look(&[jacket, pants, new_hat, glasses]), &have, &skip), None);
+        assert_eq!(difference(&look(&[jacket, pants, hat, glasses]), &have, &skip), None);
+        assert_eq!(difference(&look(&[jacket, pants, new_hat]), &have, &skip), Some(Change::Remove(glasses)));
+    }
+    #[test]
+    fn a_read_without_anything_on_the_legs_takes_nothing_off() {
+        let (jacket, shoes, hat) = (item(4, 0), item(15, 0), item(17, 0));
+        let have = look(&[shoes, hat]);
+        assert_eq!(difference(&look(&[jacket, shoes]), &have, &[Change::Wear(jacket)]), None);
     }
     #[cfg(target_env = "msvc")]
     #[test]

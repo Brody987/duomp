@@ -6,28 +6,58 @@
 //! crash_cam.rs, slow_time.rs and code_patch.rs, https://github.com/traidy2222/FasterMP, GPL-3.0-or-later). Ours are written in one go
 //! with the other threads stopped once, and every guard counts how often it was needed.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, GetThreadContext};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCache, GetThreadContext, IMAGE_RUNTIME_FUNCTION_ENTRY, ReadProcessMemory, RtlAddFunctionTable, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect, VirtualQuery};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, GetThreadId, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, WaitForSingleObject,
+};
+
+mod helpers;
+mod more;
+mod pairs;
+pub mod tasks;
+mod third;
 
 const PAGE: usize = 0x1000;
+const CODE: usize = 2 * PAGE;
 const ONE: u8 = 0x7C;
+const COUNTS: usize = 0x100;
 const KEEP: usize = 0x800;
 const FRIEND: usize = 0x840;
 const GUN: usize = 0x870;
 const SLOTS: usize = 6;
+const LOCKS: usize = 0x900;
+const FRAMES: usize = 0xB40;
 static DATA: AtomicUsize = AtomicUsize::new(0);
-static GUARDS: AtomicU32 = AtomicU32::new(0);
+static GUARDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-const NAMES: [&str; 28] = [
+fn is_in(n: usize) -> bool {
+    GUARDS[n / 64].load(Relaxed) >> (n % 64) & 1 != 0
+}
+fn went_in(n: usize) {
+    GUARDS[n / 64].fetch_or(1 << (n % 64), Relaxed);
+}
+
+const NAMES: [&str; 74] = [
     "no object to ask", "part update", "part place", "list walk", "menu opens", "menu eases", "scripts", "focus", "camera",
     "aim without a gun", "entering", "health", "part link", "part kind", "part near", "held object", "vehicle piece", "missing list",
     "model part", "linked object", "component pool", "seating", "crash camera", "wheel rim", "gone owner",
     "guns shown", "friend's rounds", "freed helper",
+    "torn down object", "contacts given back", "owner map", "owner map reader", "record owner", "update handle", "ranked parts",
+    "task link", "task link twin", "missing movement",
+    "owner map writer", "owner map cleaning", "owner map walk", "owner map second walk",
+    "update kind", "update part",
+    "model record", "part body", "torn down seat", "torn down seat's end", "listener's owner", "aimed at", "late handle", "changed link",
+    "shorter list", "aim list", "handbrake", "vehicle controls", "map marks", "ground check", "world unload",
+    "seat taken", "seat taken's end", "seat in use", "seat in use's end", "aim list taken down",
+    "nobody's action",
+    "destroyed helper", "destroyed helper 2", "destroyed helper 3", "destroyed helper 4", "destroyed helper 5",
+    "pair lined up", "pair worked on",
+    "tasks being given", "events in use",
 ];
 const SCRIPTS: usize = 6;
 const SHOW_GUNS: usize = 25;
@@ -41,21 +71,22 @@ struct Site {
     at: usize,
     expect: &'static [u8],
     code: Vec<u8>,
-    out: Option<(usize, &'static [u8])>,
+    out: Vec<(usize, &'static [u8])>,
+    framed: usize,
 }
 
 impl Site {
     fn out(mut self, at: usize, expect: &'static [u8]) -> Site {
-        self.out = Some((at, expect));
+        self.out.push((at, expect));
         self
     }
     fn as_expected(&self) -> bool {
         let is = |at: usize, b: &[u8]| crate::world::bytes(at, b.len()).is_some_and(|now| now == b);
-        is(self.at, self.expect) && self.out.is_none_or(|(at, b)| is(at, b))
+        is(self.at, self.expect) && self.out.iter().all(|(at, b)| is(*at, b))
     }
 }
 
-fn jump(to: usize) -> [u8; 14] {
+pub(crate) fn jump(to: usize) -> [u8; 14] {
     let mut j = [0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     j[6..].copy_from_slice(&(to as u64).to_le_bytes());
     j
@@ -99,7 +130,7 @@ impl Code {
         self.put(&[0x59])
     }
     fn counted(&mut self, n: usize) {
-        self.put(&[0xF0, 0xFF, 0x41, n as u8 * 4]);
+        self.put(&[0xF0, 0xFF, 0x81]).put(&((COUNTS + n * 4) as u32).to_le_bytes());
     }
     fn head(&mut self, data: usize) {
         self.put(&[0x9C, 0x51, 0x48, 0xB9]).put(&data.to_le_bytes());
@@ -478,10 +509,10 @@ const PART_B: [u8; 15] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 
 const EASES: [u8; 22] = [0xC5, 0xFA, 0x10, 0x56, 0x04, 0xC5, 0xF2, 0x5C, 0xCA, 0xC4, 0xE2, 0x79, 0xA9, 0xCA, 0xC5, 0xFA, 0x11, 0x0D, 0x6D, 0xF9, 0xE6, 0x04];
 const CAMERA: [u8; 20] = [0xC5, 0xFA, 0x10, 0x56, 0x5C, 0x83, 0x3D, 0x70, 0x57, 0xC2, 0x09, 0, 0xC5, 0xFA, 0x11, 0x15, 0xA8, 0x67, 0xE8, 0x05];
 
-fn sites(b: usize, data: usize) -> [Site; NAMES.len()] {
+fn sites(b: usize, data: usize) -> Vec<Site> {
     let flag = Some(b + FLAG);
-    let site = |at: usize, expect: &'static [u8], code: &dyn Fn(usize) -> Vec<u8>| Site { at: b + at, expect, code: code(b + at + expect.len()), out: None };
-    [
+    let site = |at: usize, expect: &'static [u8], code: &dyn Fn(usize) -> Vec<u8>| Site { at: b + at, expect, code: code(b + at + expect.len()), out: Vec::new(), framed: 0 };
+    let mut all = vec![
         site(0x4E3_FA80, &[0x48, 0x8B, 0x41, 0x68, 0xC5, 0xFA, 0x10, 0x40, 0x40, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC], &|_| getter(data, 0)),
         site(0x506_E0A0, &PART_A, &|back| part(data, 1, &PART_A, back)),
         site(0x5CA_E950, &PART_B, &|back| part(data, 2, &PART_B, back)),
@@ -520,98 +551,206 @@ fn sites(b: usize, data: usize) -> [Site; NAMES.len()] {
         site(0x50A_AFB0, &ROUNDS, &|back| rounds(data, HAS_ROUNDS, back)),
         site(0x4EC_F8CA, &HELPER, &|back| helper(data, 27, b, crate::world::SIZE, b + 0x4ED_0290, back, b + 0x4EC_F928))
             .out(b + 0x4EC_F928, &[0xE8, 0x83, 0, 0, 0, 0xB0, 1]),
-    ]
+    ];
+    all.extend(more::sites(b, data));
+    all.extend(third::sites(b, data));
+    all.extend(helpers::sites(b, data));
+    all.extend(pairs::sites(b, data));
+    all.extend(tasks::sites(b, data));
+    all
 }
 
 fn memory() -> Option<usize> {
     // SAFETY: new memory, kept for as long as the game runs.
-    let at = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+    let at = unsafe { VirtualAlloc(std::ptr::null(), CODE + PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
     if at == 0 {
         return None;
     }
     // SAFETY: ours, writable and in reach.
-    unsafe { ((at + PAGE + ONE as usize) as *mut f32).write(1.0) };
+    unsafe { ((at + CODE + ONE as usize) as *mut f32).write(1.0) };
     Some(at)
 }
 
+const FRAME: [u8; 8] = [1, 5, 2, 0, 5, 0x92, 1, 0x60];
+
 fn lay(at: usize, sites: &[Site]) -> Option<Vec<usize>> {
-    let (mut code, mut places) = (Vec::new(), Vec::new());
+    let (mut code, mut places, mut frames) = (Vec::new(), Vec::new(), Vec::new());
     for s in sites {
         code.resize(code.len().next_multiple_of(16), 0xCC);
         places.push(at + code.len());
+        if s.framed != 0 {
+            frames.push([code.len(), code.len() + s.framed, CODE + FRAMES].map(|n| n as u32));
+        }
         code.extend_from_slice(&s.code);
     }
-    let mut old = 0;
-    // SAFETY: fits our page, checked; nothing runs there yet.
-    let ok = code.len() <= PAGE
-        && unsafe {
-            std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
-            VirtualProtect(at as _, PAGE, PAGE_EXECUTE_READ, &mut old) != 0 && FlushInstructionCache(GetCurrentProcess(), at as _, PAGE) != 0
-        };
+    if code.len() > CODE || FRAMES + FRAME.len() + frames.len() * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>() > PAGE {
+        return None;
+    }
+    let (mut old, info) = (0, at + CODE + FRAMES);
+    // SAFETY: both fit our pages, checked, and stay for as long as the game runs; nothing runs there yet. The
+    // three numbers of a frame are what the system's entry holds, counted from `at`.
+    let ok = unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+        std::ptr::copy_nonoverlapping(FRAME.as_ptr(), info as *mut u8, FRAME.len());
+        let list = (info + FRAME.len()) as *mut [u32; 3];
+        std::ptr::copy_nonoverlapping(frames.as_ptr(), list, frames.len());
+        VirtualProtect(at as _, CODE, PAGE_EXECUTE_READ, &mut old) != 0
+            && FlushInstructionCache(GetCurrentProcess(), at as _, CODE) != 0
+            && (frames.is_empty() || RtlAddFunctionTable(list.cast(), frames.len() as u32, at as u64))
+    };
     ok.then_some(places)
 }
 
-struct Stopped(Vec<(HANDLE, bool)>);
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtGetNextThread(process: HANDLE, last: HANDLE, access: u32, attributes: u32, flags: u32, next: *mut HANDLE) -> i32;
+}
+
+const NO_MORE: i32 = 0x8000_001A_u32 as i32;
+
+#[repr(C, align(16))]
+struct Registers(CONTEXT);
+
+struct Thread {
+    handle: HANDLE,
+    id: u32,
+    held: bool,
+    me: bool,
+}
+
+struct Stopped(Vec<Thread>);
 
 impl Stopped {
+    const MOST: usize = 4096;
+
     fn all() -> Option<Stopped> {
-        let mut out = Stopped(Vec::new());
-        // SAFETY: plain calls; every handle is closed on drop.
+        let mut out = Stopped(Vec::with_capacity(Stopped::MOST));
+        // SAFETY: plain calls; every handle is closed, here or on drop. While one is open its number isn't given
+        // to another thread.
         unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snap == INVALID_HANDLE_VALUE {
-                return None;
-            }
-            let (pid, me) = (GetCurrentProcessId(), GetCurrentThreadId());
-            let mut e: THREADENTRY32 = std::mem::zeroed();
-            e.dwSize = size_of::<THREADENTRY32>() as u32;
-            let mut more = Thread32First(snap, &mut e);
-            while more != 0 {
-                if e.th32OwnerProcessID == pid && e.th32ThreadID != me {
-                    let h = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, 0, e.th32ThreadID);
-                    if !h.is_null() {
-                        out.0.push((h, false));
+            let (me, access) = (GetCurrentThreadId(), THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION | THREAD_SYNCHRONIZE);
+            let mut at: Registers = std::mem::zeroed();
+            at.0.ContextFlags = 0x10_0001; // CONTEXT_CONTROL
+            loop {
+                let (before, mut last, mut done) = (out.0.len(), std::ptr::null_mut(), 0);
+                while done == 0 {
+                    let mut handle = std::ptr::null_mut();
+                    done = NtGetNextThread(GetCurrentProcess(), last, access, 0, 0, &mut handle);
+                    if !last.is_null() && !out.0.iter().any(|t| t.handle == last) {
+                        CloseHandle(last);
                     }
+                    last = handle;
+                    let id = if done == 0 { GetThreadId(handle) } else { 0 };
+                    if done != 0 || out.0.iter().any(|t| t.id == id) {
+                        continue;
+                    }
+                    if out.0.len() == Stopped::MOST {
+                        CloseHandle(handle);
+                        return None;
+                    }
+                    let held = id != me && SuspendThread(handle) != u32::MAX;
+                    if held {
+                        GetThreadContext(handle, &mut at.0);
+                    }
+                    out.0.push(Thread { handle, id, held, me: id == me });
                 }
-                more = Thread32Next(snap, &mut e);
-            }
-            CloseHandle(snap);
-            for t in &mut out.0 {
-                t.1 = SuspendThread(t.0) != u32::MAX;
+                if done != NO_MORE {
+                    return None;
+                }
+                if out.0.len() == before {
+                    return Some(out);
+                }
             }
         }
-        Some(out)
     }
 
-    fn inside(&self, spans: &[(usize, usize)]) -> bool {
-        #[repr(C, align(16))]
-        struct Aligned(CONTEXT);
+    fn inside(&self, spans: &[(usize, usize)], out: &[bool], strict: bool) -> Option<usize> {
+        let (first, last) = spans.iter().fold((usize::MAX, 0), |(a, b), (at, n)| (a.min(*at), b.max(at + n)));
+        let find = |at: usize, from: usize| {
+            let mut all = (first..last).contains(&at).then_some(0..spans.len())?;
+            all.find(|i| !out[*i] && (spans[*i].0 + from..spans[*i].0 + spans[*i].1).contains(&at))
+        };
         // SAFETY: plain data; the threads are stopped.
         unsafe {
-            let mut c: Aligned = std::mem::zeroed();
+            let mut c: Registers = std::mem::zeroed();
             c.0.ContextFlags = 0x10_0001; // CONTEXT_CONTROL
-            self.0.iter().filter(|t| t.1).any(|t| {
-                GetThreadContext(t.0, &mut c.0) == 0 || spans.iter().any(|(at, n)| (*at..at + n).contains(&(c.0.Rip as usize)))
+            self.0.iter().filter(|t| !t.me && WaitForSingleObject(t.handle, 0) != 0).find_map(|t| {
+                let is = if t.held && GetThreadContext(t.handle, &mut c.0) != 0 {
+                    find(c.0.Rip as usize, 0).or_else(|| on_stack(c.0.Rsp as usize, |v| find(v, 1)))
+                } else {
+                    Some(UNKNOWN)
+                };
+                is.filter(|i| strict || *i != UNKNOWN)
             })
         }
     }
 }
 
+const UNKNOWN: usize = usize::MAX;
+
+fn on_stack(top: usize, find: impl Fn(usize) -> Option<usize>) -> Option<usize> {
+    const MOST: usize = 1 << 20;
+    // SAFETY: a question about an address, and checked copies of our own process's memory into our own.
+    unsafe {
+        let mut is: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(top as _, &mut is, size_of::<MEMORY_BASIC_INFORMATION>()) == 0 || is.State != MEM_COMMIT {
+            return Some(UNKNOWN);
+        }
+        let end = (is.BaseAddress as usize + is.RegionSize).min(top.saturating_add(MOST));
+        let (mut at, mut words) = (top.next_multiple_of(8), [0usize; 512]);
+        while at + 8 <= end {
+            let n = ((end - at) / 8).min(words.len());
+            if ReadProcessMemory(GetCurrentProcess(), at as _, words.as_mut_ptr().cast(), n * 8, std::ptr::null_mut()) == 0 {
+                return Some(UNKNOWN);
+            }
+            if let Some(found) = words[..n].iter().find_map(|w| find(*w)) {
+                return Some(found);
+            }
+            at += n * 8;
+        }
+    }
+    None
+}
+
+fn comes_back(code: &[u8]) -> bool {
+    (0..code.len()).any(|i| {
+        let long = match (code[i], code.get(i + 1)) {
+            (0xE8, _) => 5,
+            (0xFF, Some(m)) if m >> 3 & 7 == 2 => match m >> 6 {
+                0 if m & 7 == 5 => 6,
+                2 => 6,
+                1 => 3,
+                _ => 2,
+            },
+            _ => return false,
+        };
+        i + long < code.len()
+    })
+}
+
+fn holds(at: usize, code: &[u8]) -> bool {
+    let mut now = [0u8; 64];
+    // SAFETY: a checked copy of our own process's memory into our own, which has the room.
+    code.len() <= now.len()
+        && unsafe { ReadProcessMemory(GetCurrentProcess(), at as _, now.as_mut_ptr().cast(), code.len(), std::ptr::null_mut()) } != 0
+        && now[..code.len()] == *code
+}
+
 impl Drop for Stopped {
     fn drop(&mut self) {
-        for (h, held) in self.0.iter().rev() {
+        for t in self.0.iter().rev() {
             // SAFETY: our own handles, resumed as often as stopped.
             unsafe {
-                if *held {
-                    ResumeThread(*h);
+                if t.held {
+                    ResumeThread(t.handle);
                 }
-                CloseHandle(*h);
+                CloseHandle(t.handle);
             }
         }
     }
 }
 
-fn publish(places: &[(usize, &[u8], usize)]) -> Result<(), &'static str> {
+fn publish(places: &[(usize, &[u8], usize)], with: &dyn Fn(usize) -> Vec<usize>) -> Result<Vec<bool>, &'static str> {
     let over: Vec<Vec<u8>> = places
         .iter()
         .map(|(_, was, to)| {
@@ -621,32 +760,102 @@ fn publish(places: &[(usize, &[u8], usize)]) -> Result<(), &'static str> {
         })
         .collect();
     let spans: Vec<(usize, usize)> = places.iter().map(|p| (p.0, p.1.len())).collect();
-    for _ in 0..50 {
+    let with: Vec<Vec<usize>> = (0..places.len()).map(with).collect();
+    let (mut out, mut olds, mut strict) = (vec![false; places.len()], vec![0; places.len()], true);
+    let leave = |out: &mut [bool], i: usize| {
+        out[i] = true;
+        with[i].iter().for_each(|i| out[*i] = true);
+    };
+    for round in 0..100 {
         let stopped = Stopped::all().ok_or("the threads can't be listed")?;
-        if stopped.inside(&spans) {
+        if let Some(busy) = stopped.inside(&spans, &out, strict) {
             drop(stopped);
+            if round >= 25 && busy != UNKNOWN {
+                leave(&mut out, busy);
+            } else if round >= 25 {
+                strict = false;
+                (0..places.len()).filter(|i| comes_back(places[*i].1)).for_each(|i| leave(&mut out, i));
+            }
             std::thread::sleep(std::time::Duration::from_millis(2));
             continue;
         }
-        let mut good = true;
-        // SAFETY: bytes checked by the caller in the one build this is for, no thread is in them, and all
-        // others stand still. Nothing here allocates.
-        unsafe {
-            for ((at, _, _), o) in places.iter().zip(&over) {
-                let mut old = 0;
-                if VirtualProtect(*at as _, o.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-                    good = false;
-                    continue;
-                }
-                std::ptr::copy_nonoverlapping(o.as_ptr(), *at as *mut u8, o.len());
-                VirtualProtect(*at as _, o.len(), old, &mut old);
-                FlushInstructionCache(GetCurrentProcess(), *at as _, o.len());
+        for (i, (at, was, _)) in places.iter().enumerate() {
+            if !out[i] && !holds(*at, was) {
+                leave(&mut out, i);
             }
         }
+        let going = || spans.iter().zip(&over).enumerate().filter(|(i, _)| !out[*i]);
+        // SAFETY: the bytes are those of the one build this is for, no thread is in them or comes back into
+        // them, and all others stand still. Nothing here allocates.
+        let good = unsafe {
+            let ready = going().take_while(|(i, ((at, n), _))| VirtualProtect(*at as _, *n, PAGE_EXECUTE_READWRITE, &mut olds[*i]) != 0).count();
+            let good = ready == going().count();
+            if good {
+                going().for_each(|(_, ((at, _), o))| std::ptr::copy_nonoverlapping(o.as_ptr(), *at as *mut u8, o.len()));
+            }
+            for i in (0..spans.len()).rev().filter(|i| !out[*i]).skip(going().count() - ready) {
+                let ((at, n), mut now) = (spans[i], 0);
+                VirtualProtect(at as _, n, olds[i], &mut now);
+                FlushInstructionCache(GetCurrentProcess(), at as _, n);
+            }
+            good
+        };
         drop(stopped);
-        return if good { Ok(()) } else { Err("some of the code couldn't be written") };
+        return if good { Ok(out.iter().map(|o| !o).collect()) } else { Err("the code couldn't be written") };
     }
     Err("the game kept running that code")
+}
+
+fn works() -> &'static (Result<(), &'static str>, bool) {
+    static WORKS: OnceLock<(Result<(), &'static str>, bool)> = OnceLock::new();
+    WORKS.get_or_init(|| {
+        if !crate::wine::on() {
+            return (Ok(()), true);
+        }
+        let began = std::time::Instant::now();
+        let r = (tried(), finds_back());
+        crate::game::note(&format!("linux: a change to code of our own {}, the way out of framed code {}, {:.1} ms", r.0.err().unwrap_or("worked"), if r.1 { "is found" } else { "isn't found" }, began.elapsed().as_secs_f32() * 1000.0));
+        r
+    })
+}
+
+fn tried() -> Result<(), &'static str> {
+    const WAS: [u8; 16] = [0xB8, 1, 0, 0, 0, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
+    const NEW: [u8; 6] = [0xB8, 2, 0, 0, 0, 0xC3];
+    let site = |code: &[u8]| Site { at: 0, expect: &[], code: code.to_vec(), out: Vec::new(), framed: 0 };
+    let to = memory().and_then(|at| lay(at, &[site(&WAS), site(&NEW)])).ok_or("couldn't be made")?;
+    // SAFETY: the code just made, called as it is written, before and after.
+    let ask = || unsafe { std::mem::transmute::<usize, extern "win64" fn() -> u32>(std::hint::black_box(to[0]))() };
+    if ask() != 1 {
+        return Err("couldn't be run");
+    }
+    match publish(&[(to[0], &WAS, to[1])], &|_| Vec::new())?[..] {
+        [true] if ask() == 2 => Ok(()),
+        _ => Err("didn't take"),
+    }
+}
+
+fn finds_back() -> bool {
+    let code = vec![0x56, 0x48, 0x83, 0xEC, 0x50, 0x90, 0x48, 0x83, 0xC4, 0x50, 0x5E, 0xC3];
+    let site = Site { at: 0, expect: &[], framed: code.len(), code, out: Vec::new() };
+    let Some(at) = memory() else { return false };
+    let Some(to) = lay(at, &[site]).map(|to| to[0]) else { return false };
+    let mut stack = [0u64; 32];
+    (stack[10], stack[11]) = (0x1234, 0x5678);
+    // SAFETY: the system's own questions; the registers are a copy of ours, the stack is the one above.
+    unsafe {
+        let (mut base, inside) = (0u64, to as u64 + 5);
+        let entry = RtlLookupFunctionEntry(inside, &mut base, std::ptr::null_mut());
+        if entry.is_null() || base != at as u64 {
+            return false;
+        }
+        let mut r: Box<Registers> = Box::new(std::mem::zeroed());
+        let top = stack.as_ptr() as u64;
+        (r.0.Rip, r.0.Rsp) = (inside, top);
+        let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, inside, entry, &mut r.0, &mut data, &mut frame, std::ptr::null_mut());
+        (r.0.Rip, r.0.Rsi, r.0.Rsp) == (0x5678, 0x1234, top + 0x60)
+    }
 }
 
 pub fn start(log: &crate::link::Log) {
@@ -656,25 +865,56 @@ pub fn start(log: &crate::link::Log) {
     }
     let Some(base) = crate::world::base() else { return log("guards: another build of the game, none put in") };
     let Some(at) = memory() else { return log("guards: no memory, none put in") };
-    let sites = sites(base, at + PAGE);
+    let (change, back) = works();
+    if let Err(why) = change {
+        return log(&format!("guards: none put in: a change to code of our own {why} here"));
+    }
+    let mut sites = sites(base, at + CODE);
+    let unsure: Vec<bool> = sites.iter().map(|s| s.framed != 0 && !back).collect();
+    sites.iter_mut().zip(&unsure).filter(|(_, u)| **u).for_each(|(s, _)| s.framed = 0);
     let Some(to) = lay(at, &sites) else { return log("guards: the code couldn't be made, none put in") };
-    let (mut places, mut mask) = (Vec::new(), 0);
-    for (n, (s, to)) in sites.iter().zip(to).enumerate() {
-        if s.as_expected() {
-            places.push((s.at, s.expect, to));
-            mask |= 1 << n;
-        } else {
-            log(&format!("guards: {} left alone: the game's code there isn't as expected", NAMES[n]));
+    let mut fine: Vec<bool> = sites.iter().zip(&unsure).map(|(s, unsure)| !unsure && s.as_expected()).collect();
+    for n in 0..fine.len() {
+        if !fine[n] {
+            more::with(n).iter().for_each(|m| fine[*m] = false);
         }
     }
+    let (mut places, mut which) = (Vec::new(), Vec::new());
+    for (n, (s, to)) in sites.iter().zip(to).enumerate() {
+        if fine[n] {
+            places.push((s.at, s.expect, to));
+            which.push(n);
+        } else if unsure[n] {
+            log(&format!("guards: {} left alone: the system doesn't find its way out of it here", NAMES[n]));
+        } else {
+            log(&format!("guards: {} left alone: the game's code there, or for one it needs, isn't as expected", NAMES[n]));
+        }
+    }
+    let with = |i: usize| more::with(which[i]).iter().filter_map(|n| which.iter().position(|w| w == n)).collect();
     let began = std::time::Instant::now();
-    match publish(&places) {
-        Ok(()) => {
-            DATA.store(at + PAGE, Relaxed);
-            GUARDS.store(mask, Relaxed);
-            log(&format!("guards: {} of {} in, after {:.1} ms", places.len(), NAMES.len(), began.elapsed().as_secs_f32() * 1000.0));
+    match publish(&places, &with) {
+        Ok(put) => {
+            let took = began.elapsed().as_secs_f32() * 1000.0;
+            DATA.store(at + CODE, Relaxed);
+            which.iter().zip(&put).filter(|(_, put)| **put).for_each(|(n, _)| went_in(*n));
+            for (n, _) in which.iter().zip(&put).filter(|(_, put)| !**put) {
+                log(&format!("guards: {} left alone: the game kept running that code, or it changed", NAMES[*n]));
+            }
+            log(&format!("guards: {} of {} in, after {took:.1} ms", put.iter().filter(|put| **put).count(), NAMES.len()));
         }
         Err(why) => log(&format!("guards: not in: {why}")),
+    }
+}
+
+pub fn has(name: &str) -> bool {
+    NAMES.iter().position(|n| *n == name).is_some_and(is_in)
+}
+
+pub fn hook(at: usize, was: &[u8], to: usize) -> Result<(), &'static str> {
+    works().0?;
+    match publish(&[(at, was, to)], &|_| Vec::new())?[..] {
+        [true] => Ok(()),
+        _ => Err("the game kept running that code, or it changed"),
     }
 }
 
@@ -689,7 +929,7 @@ pub fn full_speed(on: bool) {
         return;
     }
     // The three speeds without a hook, and anything set before this began (as VI:MP does, slowmo.h).
-    let Some(base) = crate::world::base().filter(|_| GUARDS.load(Relaxed) & 1 << SCRIPTS != 0) else { return crate::game::normal_speed() };
+    let Some(base) = crate::world::base().filter(|_| is_in(SCRIPTS)) else { return crate::game::normal_speed() };
     let Some([now]) = crate::world::read::<1>(base + SPEED_NOW).map(|v| v.map(f32::from_bits)) else { return };
     if !(0.001..0.99).contains(&now) {
         SLOW.store(false, Relaxed);
@@ -714,7 +954,7 @@ pub fn friend(body: Option<usize>, gun: Option<usize>) -> bool {
         return false;
     }
     write_slot(data, 0, body, gun);
-    GUARDS.load(Relaxed) & (1 << SHOW_GUNS | 1 << HAS_ROUNDS) == 1 << SHOW_GUNS | 1 << HAS_ROUNDS
+    is_in(SHOW_GUNS) && is_in(HAS_ROUNDS)
 }
 
 pub fn others(bodies: &[usize]) {
@@ -741,7 +981,7 @@ pub fn line() -> String {
         return "guards: not in".into();
     }
     // SAFETY: our own page, counted up by the guards.
-    let n = |i: usize| unsafe { ((data + i * 4) as *const u32).read_volatile() };
+    let n = |i: usize| unsafe { ((data + COUNTS + i * 4) as *const u32).read_volatile() };
     let all: Vec<String> = NAMES.iter().enumerate().filter(|(i, _)| n(*i) != 0).map(|(i, name)| format!("{name} {}", n(i))).collect();
     if all.is_empty() { "guards: not needed yet".into() } else { format!("guards needed: {}", all.join(", ")) }
 }
@@ -750,14 +990,39 @@ pub fn line() -> String {
 mod tests {
     use super::*;
 
-    fn made(make: impl Fn(usize) -> Vec<u8>) -> (usize, usize) {
+    pub(super) fn made(make: impl Fn(usize) -> Vec<u8>) -> (usize, usize) {
         let at = memory().unwrap();
-        let s = Site { at: 0, expect: &[], code: make(at + PAGE), out: None };
-        (lay(at, &[s]).unwrap()[0], at + PAGE)
+        let s = Site { at: 0, expect: &[], code: make(at + CODE), out: Vec::new(), framed: 0 };
+        (lay(at, &[s]).unwrap()[0], at + CODE)
     }
-    fn counted(data: usize, n: usize) -> u32 {
+    pub(super) fn counted(data: usize, n: usize) -> u32 {
         // SAFETY: a page `made` handed over.
-        unsafe { ((data + n * 4) as *const u32).read_volatile() }
+        unsafe { ((data + COUNTS + n * 4) as *const u32).read_volatile() }
+    }
+    fn put(places: &[(usize, &[u8], usize)], with: &dyn Fn(usize) -> Vec<usize>) -> Result<Vec<bool>, &'static str> {
+        let _held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        publish(places, with)
+    }
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[test]
+    fn a_hook_that_did_not_go_in_is_an_error() {
+        const WAS: [u8; 16] = [0xB8, 1, 0, 0, 0, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
+        let (at, to) = (made(|_| WAS.to_vec()).0, out(2, &[0xC3]));
+        // SAFETY: the code just made, called as it is written.
+        let ask = || unsafe { std::mem::transmute::<usize, extern "win64" fn() -> u32>(std::hint::black_box(at))() };
+        let _held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(hook(at, &[0x90; 16], to).is_err(), "other bytes are there");
+        assert_eq!(ask(), 1);
+        assert_eq!((hook(at, &WAS, to), ask()), (Ok(()), 2));
+    }
+    #[test]
+    fn what_is_tried_first_under_wine_works_here() {
+        let _held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!((tried(), finds_back()), (Ok(()), true));
+        assert_eq!(*works(), (Ok(()), true));
+    }
+    fn alone(_: usize) -> Vec<usize> {
+        Vec::new()
     }
     fn keep(data: usize, on: u8) {
         // SAFETY: as above.
@@ -914,8 +1179,8 @@ mod tests {
         assert_eq!((go(), now(), counted(data, 4)), (2, 1.0, 1));
     }
 
-    const SAVE: &[u8] = &[0x53, 0x56, 0x57, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
-    const RESTORE: &[u8] = &[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5F, 0x5E, 0x5B, 0xC3];
+    pub(super) const SAVE: &[u8] = &[0x53, 0x56, 0x57, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
+    pub(super) const RESTORE: &[u8] = &[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5F, 0x5E, 0x5B, 0xC3];
     fn end(first: &[u8]) -> usize {
         made(|_| [first, RESTORE].concat()).0
     }
@@ -928,7 +1193,7 @@ mod tests {
         // SAFETY: the code just made, called as it is written.
         (unsafe { std::mem::transmute::<usize, Go>(at) }, data)
     }
-    fn thing(words: &[(usize, u64)]) -> Vec<u64> {
+    pub(super) fn thing(words: &[(usize, u64)]) -> Vec<u64> {
         let mut v = vec![0u64; 0x800 / 8];
         words.iter().for_each(|(at, w)| v[at / 8] = *w);
         std::hint::black_box(v)
@@ -1094,18 +1359,118 @@ mod tests {
             })
             .collect();
         let was = crate::world::bytes(old, 16).unwrap();
-        publish(&[(old, &was, new)]).unwrap();
+        assert_eq!(put(&[(old, &was, new)], &alone).unwrap(), [true]);
         assert_eq!(go(), 2);
         stop.store(true, Relaxed);
         busy.into_iter().for_each(|b| b.join().unwrap());
     }
 
     #[test]
+    fn two_places_on_one_page_both_change_and_the_page_ends_as_it_was() {
+        let one = vec![0xB8, 1, 0, 0, 0, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
+        let at = made(|_| one.repeat(3)).0;
+        let new = out(2, &[0xC3]);
+        let places: Vec<_> = (0..3).map(|i| (at + i * 16, &one[..], new)).collect();
+        assert_eq!(put(&places, &alone).unwrap(), [true; 3]);
+        // SAFETY: the code just made, called as it is written; and a question about its page.
+        unsafe {
+            assert!((0..3).all(|i| std::mem::transmute::<usize, extern "win64" fn() -> u32>(at + i * 16)() == 2));
+            let mut is: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(at as _, &mut is, size_of::<MEMORY_BASIC_INFORMATION>());
+            assert_eq!(is.Protect, PAGE_EXECUTE_READ);
+        }
+    }
+
+    #[test]
+    fn code_changed_by_someone_else_meanwhile_is_left_alone_with_what_needs_it() {
+        let one = vec![0xB8, 1, 0, 0, 0, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC];
+        let at = made(|_| one.repeat(3)).0;
+        let mut seen = one.clone();
+        seen[1] = 3;
+        let new = out(2, &[0xC3]);
+        let places = [(at, &one[..], new), (at + 16, &seen[..], new), (at + 32, &one[..], new)];
+        assert_eq!(put(&places, &|i| if i == 1 { vec![2] } else { Vec::new() }).unwrap(), [true, false, false]);
+        assert_eq!(crate::world::bytes(at + 16, 32).unwrap(), one.repeat(2));
+    }
+
+    #[test]
+    fn threads_made_while_others_are_being_stopped_stop_too() {
+        static RAN: AtomicUsize = AtomicUsize::new(0);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        fn go() {
+            RAN.fetch_add(1, Relaxed);
+            if !DONE.load(Relaxed) {
+                std::thread::spawn(go);
+            }
+        }
+        (0..4).for_each(|_| drop(std::thread::spawn(go)));
+        let _held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..50 {
+            let stopped = Stopped::all().unwrap();
+            let before = RAN.load(Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let after = RAN.load(Relaxed);
+            drop(stopped);
+            assert_eq!(before, after);
+            std::thread::yield_now();
+        }
+        DONE.store(true, Relaxed);
+        assert!(RAN.load(Relaxed) > 50);
+    }
+
+    #[test]
+    fn only_code_with_a_call_in_its_middle_may_be_come_back_into() {
+        let all: Vec<usize> = sites(0, 0x5000).iter().enumerate().filter(|(_, s)| comes_back(s.expect)).map(|(n, _)| n).collect();
+        assert_eq!(all.iter().map(|n| NAMES[*n]).collect::<Vec<_>>(), ["part near", "wheel rim", "late handle", "events in use"]);
+    }
+
+    #[test]
+    fn code_a_thread_comes_back_into_is_left_alone_until_it_has() {
+        static WAIT: AtomicUsize = AtomicUsize::new(0);
+        extern "win64" fn wait() {
+            WAIT.store(1, Relaxed);
+            while WAIT.load(Relaxed) == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        let mut c = Code(vec![0x48, 0x83, 0xEC, 0x28]);
+        c.call(wait as *const () as usize).put(&[0xB8, 1, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        let old = made(|_| c.0.clone()).0;
+        let other = out(1, &[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        let new = out(2, &[0xC3]);
+        // SAFETY: the code just made, called as it is written.
+        let [go, plain] = [old, other].map(|f| unsafe { std::mem::transmute::<usize, extern "win64" fn() -> u32>(f) });
+        let waiting = std::thread::spawn(move || go());
+        while WAIT.load(Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let (was, theirs) = (crate::world::bytes(old, 20).unwrap(), crate::world::bytes(other, 15).unwrap());
+        assert_eq!(put(&[(old, &was, new), (other, &theirs, new)], &alone).unwrap(), [false, true]);
+        assert_eq!((crate::world::bytes(old, 20).unwrap(), plain()), (was.clone(), 2));
+        let third = out(1, &[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        let fourth = out(1, &[0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]);
+        assert_eq!(put(&[(third, &theirs, new), (old, &was, new), (fourth, &theirs, new)], &|_| vec![0, 1, 2]).unwrap(), [false; 3]);
+        assert_eq!([third, fourth].map(|f| crate::world::bytes(f, 15).unwrap()), [theirs.clone(), theirs]);
+        WAIT.store(2, Relaxed);
+        assert_eq!(waiting.join().unwrap(), 1);
+        assert_eq!((put(&[(old, &was, new)], &alone).unwrap(), go()), (vec![true], 2));
+    }
+
+    #[test]
+    fn a_place_past_the_sixty_fourth_has_its_own_mark() {
+        assert!([63, 64, 126, 127].iter().all(|n| !is_in(*n)));
+        went_in(126);
+        assert_eq!([62, 63, 64, 126, 127].map(is_in), [false, false, false, true, false]);
+        assert!(NAMES.len() <= 126);
+    }
+
+    #[test]
     fn every_place_has_room_for_the_jump_and_all_fit_the_page() {
         let s = sites(0x1_4000_0000, 0x5000);
         assert!(s.iter().all(|s| s.expect.len() >= 14));
-        assert!(NAMES.len() * 4 <= usize::from(ONE) && NAMES[SCRIPTS] == "scripts");
+        assert_eq!((s.len(), NAMES[SCRIPTS]), (NAMES.len(), "scripts"));
+        assert!(COUNTS >= usize::from(ONE) + 4 && COUNTS + NAMES.len() * 4 <= KEEP);
         assert_eq!((NAMES[SHOW_GUNS], NAMES[HAS_ROUNDS], s[SHOW_GUNS].at, s[HAS_ROUNDS].at), ("guns shown", "friend's rounds", 0x1_4255_FD10, 0x1_450A_AFB0));
-        assert!(s.iter().map(|s| s.code.len().next_multiple_of(16)).sum::<usize>() < PAGE);
+        assert!(s.iter().map(|s| s.code.len().next_multiple_of(16)).sum::<usize>() < CODE);
     }
 }

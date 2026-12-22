@@ -44,6 +44,10 @@ pub struct Wanted {
 }
 
 impl Wanted {
+    pub fn died(&mut self) {
+        (self.since, self.rose) = (None, [None; 2]);
+    }
+
     pub fn accomplice(&mut self, now: f64, mine: u8, theirs: u8, same_car: bool) -> Option<u8> {
         if !same_car || theirs <= mine {
             self.since = None;
@@ -83,7 +87,12 @@ impl Wanted {
 const GRACE_MS: f64 = 1500.0;
 const AGAIN_MS: f64 = 1000.0;
 const ECHO_MS: f64 = 3000.0;
-const MOST: u8 = 5;
+const MOST: u8 = 6;
+const OLD_MOST: u8 = 5;
+
+pub fn within(theirs: u8, mine: u8, most: u8) -> u8 {
+    theirs.min(most.max(mine))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Stars {
@@ -101,13 +110,24 @@ pub struct Shared {
     order: Option<(f64, Stars)>,
     had: Vec<(f64, u8)>,
     owed: Option<(f64, u8)>,
+    died: bool,
+    old: Option<u8>,
 }
 
 impl Shared {
-    pub fn step(&mut self, now: f64, hosting: bool, mine: u8, theirs: u8) -> Option<Stars> {
+    pub fn died(&mut self) {
+        (self.died, self.owed, self.rose, self.order) = (true, None, None, None);
+    }
+
+    pub fn step(&mut self, now: f64, hosting: bool, mine: u8, theirs: u8, most: u8) -> Option<Stars> {
         let (mine, theirs) = (mine.min(MOST), theirs.min(MOST));
         let was = std::mem::replace(&mut self.last, [mine, theirs]);
-        let want = if hosting { self.host(now, mine, theirs, was[1]) } else { self.friend(now, mine, theirs, was[0]) }?;
+        if std::mem::take(&mut self.died) {
+            self.old = Some(theirs);
+            return None;
+        }
+        self.old = self.old.filter(|old| theirs > 0 && theirs <= *old).map(|_| theirs);
+        let want = if hosting { self.host(now, mine, theirs, was[1], most) } else { self.friend(now, mine, within(theirs, mine, most), was[0]) }?;
         if self.order.is_some_and(|(at, o)| o == want && now - at < AGAIN_MS) {
             return None;
         }
@@ -115,14 +135,14 @@ impl Shared {
         Some(want)
     }
 
-    fn host(&mut self, now: f64, mine: u8, theirs: u8, was: u8) -> Option<Stars> {
+    fn host(&mut self, now: f64, mine: u8, theirs: u8, was: u8, most: u8) -> Option<Stars> {
         self.had.retain(|h| now - h.0 < ECHO_MS);
         if theirs > was && theirs > mine && self.had.iter().all(|h| h.1 < theirs) {
             self.owed = Some((now, theirs));
         }
         self.had.push((now, mine));
-        self.owed = self.owed.filter(|o| mine < o.1 && now - o.0 < ECHO_MS);
-        self.owed.map(|o| Stars::Raise(o.1))
+        self.owed = self.owed.filter(|o| mine < within(o.1, mine, most) && now - o.0 < ECHO_MS);
+        self.owed.map(|o| Stars::Raise(within(o.1, mine, most)))
     }
 
     fn friend(&mut self, now: f64, mine: u8, theirs: u8, was: u8) -> Option<Stars> {
@@ -132,7 +152,11 @@ impl Shared {
         if mine > was && mine > ordered {
             self.rose = Some(now);
         }
+        if self.old.is_some() {
+            return None;
+        }
         match mine.cmp(&theirs) {
+            _ if (mine, theirs) == (MOST, OLD_MOST) => None,
             std::cmp::Ordering::Less => Some(Stars::Raise(theirs)),
             std::cmp::Ordering::Greater if self.rose.is_none_or(|at| now - at >= GRACE_MS) => Some(Stars::Lower(theirs)),
             _ => None,
@@ -150,14 +174,17 @@ mod tests {
         stars: [u8; 2],
         sides: [Shared; 2],
         orders: [Vec<(f64, Stars)>; 2],
-        line: [std::collections::VecDeque<(f64, u8)>; 2],
+        line: [std::collections::VecDeque<(f64, u8, bool)>; 2],
         heard: [u8; 2],
         given: u32,
+        dead: [f64; 2],
+        heard_dead: [bool; 2],
+        most: [u8; 2],
     }
 
     impl Two {
         fn new(delay: f64) -> Two {
-            Two { now: 0.0, delay, stars: [0; 2], sides: Default::default(), orders: Default::default(), line: Default::default(), heard: [0; 2], given: 0 }
+            Two { now: 0.0, delay, stars: [0; 2], sides: Default::default(), orders: Default::default(), line: Default::default(), heard: [0; 2], given: 0, dead: [0.0; 2], heard_dead: [false; 2], most: [6; 2] }
         }
 
         fn run(&mut self, ms: f64) {
@@ -168,16 +195,24 @@ mod tests {
                     let now = self.now;
                     for (_, o) in self.orders[me].extract_if(.., |o| o.0 <= now) {
                         self.stars[me] = match o {
-                            Stars::Raise(n) => self.stars[me].max(n),
+                            Stars::Raise(n) => self.stars[me].max(n.min(self.most[me])),
                             Stars::Lower(n) => n,
                         };
                     }
-                    self.line[me].push_back((now + self.delay, self.stars[me]));
-                    while let Some((_, n)) = self.line[1 - me].pop_front_if(|l| l.0 <= now) {
-                        self.heard[me] = n;
+                    let dead = now < self.dead[me];
+                    self.line[me].push_back((now + self.delay, self.stars[me], dead));
+                    while let Some((_, n, dead)) = self.line[1 - me].pop_front_if(|l| l.0 <= now) {
+                        (self.heard[me], self.heard_dead[me]) = (n, dead);
                     }
-                    if (now / 50.0) as u32 % 5 == me as u32
-                        && let Some(o) = self.sides[me].step(now, me == 0, self.stars[me], self.heard[me])
+                    if (now / 50.0) as u32 % 5 != me as u32 {
+                        continue;
+                    }
+                    if dead {
+                        self.sides[me].died();
+                    }
+                    if !dead
+                        && !self.heard_dead[me]
+                        && let Some(o) = self.sides[me].step(now, me == 0, self.stars[me], self.heard[me], self.most[me])
                     {
                         self.orders[me].push((now + 300.0, o));
                         self.given += 1;
@@ -217,6 +252,109 @@ mod tests {
         }
     }
 
+    impl Two {
+        fn die(&mut self, who: usize) {
+            (self.dead[who], self.stars[who]) = (self.now + 5000.0, 0);
+        }
+    }
+
+    #[test]
+    fn after_dying_nobody_gets_the_old_stars_back() {
+        for delay in [0.0, 60.0, 300.0] {
+            let mut t = Two::new(delay);
+            t.stars[0] = 3;
+            t.run(3000.0);
+            assert_eq!(t.stars, [3, 3], "{delay}");
+            t.die(1);
+            t.run(30_000.0);
+            assert_eq!(t.stars, [3, 0], "{delay}");
+            t.stars[0] = 4;
+            t.run(3000.0);
+            assert_eq!(t.stars, [4, 4], "{delay}");
+            t.die(1);
+            t.run(8000.0);
+            t.stars[0] = 0;
+            t.run(3000.0);
+            t.stars[0] = 2;
+            t.run(3000.0);
+            assert_eq!(t.stars, [2, 2], "{delay}");
+            t.die(1);
+            t.run(8000.0);
+            t.stars[1] = 3;
+            t.run(4000.0);
+            assert_eq!(t.stars, [3, 3], "{delay}");
+            t.die(0);
+            t.run(10_000.0);
+            assert_eq!(t.stars, [0, 0], "{delay}");
+            for apart in [0.0, 1000.0, 4900.0] {
+                t.stars = [5, 5];
+                t.run(4000.0);
+                t.die(0);
+                t.run(apart);
+                t.die(1);
+                t.run(15_000.0);
+                assert_eq!(t.stars, [0, 0], "{delay} {apart}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_friend_who_got_more_while_the_host_was_dead_does_not_raise_the_host() {
+        let mut s = Shared::default();
+        assert_eq!(s.step(0.0, true, 2, 2, 6), None);
+        s.died();
+        assert_eq!(s.step(9000.0, true, 0, 4, 6), None);
+        assert_eq!(s.step(9250.0, true, 0, 4, 6), None);
+        assert_eq!(s.step(9500.0, true, 0, 5, 6), Some(Stars::Raise(5)));
+    }
+
+    #[test]
+    fn a_game_that_gives_no_stars_for_a_while_after_a_death_does_not_make_the_old_ones_new() {
+        for delay in [0.0, 60.0, 300.0] {
+            let mut t = Two::new(delay);
+            t.stars[0] = 3;
+            t.run(3000.0);
+            t.die(1);
+            t.most[1] = 0;
+            t.run(8000.0);
+            t.most[1] = 6;
+            t.run(10_000.0);
+            assert_eq!(t.stars, [3, 0], "{delay}");
+            t.stars[0] = 4;
+            t.run(3000.0);
+            assert_eq!(t.stars, [4, 4], "{delay}");
+        }
+        let mut s = Shared::default();
+        assert_eq!(s.step(0.0, true, 4, 4, 6), None);
+        s.died();
+        assert!((0..20).all(|i| s.step(9000.0 + f64::from(i) * 250.0, true, 0, 4, if i < 8 { 0 } else { 6 }).is_none()));
+    }
+
+    #[test]
+    fn six_stars_go_over_and_a_version_with_five_is_left_in_peace() {
+        let mut t = Two::new(100.0);
+        t.stars[1] = 6;
+        t.run(4000.0);
+        assert_eq!(t.stars, [6, 6]);
+        let mut s = Shared::default();
+        assert!((0..100).all(|i| s.step(f64::from(i) * 250.0, false, 6, 5, 6).is_none()));
+        assert_eq!(s.step(30_000.0, false, 6, 4, 6), Some(Stars::Lower(4)));
+    }
+
+    #[test]
+    fn a_story_that_holds_the_stars_low_is_not_asked_over_and_over() {
+        for low in 0..2 {
+            let mut t = Two::new(100.0);
+            t.most[low] = 2;
+            t.stars[1 - low] = 5;
+            t.run(8000.0);
+            let given = t.given;
+            t.run(20_000.0);
+            assert_eq!(t.given, given, "side {low}: {:?}", t.stars);
+        }
+        assert_eq!((within(5, 0, 2), within(5, 3, 2), within(1, 3, 2), within(6, 6, 0)), (2, 3, 1, 6));
+    }
+
     #[test]
     fn whatever_happens_to_their_stars_both_end_equal() {
         let mut x = 7u32;
@@ -231,8 +369,8 @@ mod tests {
                 t.run(f64::from(roll(2500)) + 50.0);
             }
             t.run(8000.0);
-            let (stars, given) = (t.stars.map(|s| s.min(5)), t.given);
-            assert_eq!(stars[0], stars[1], "round {round}");
+            let (stars, given) = (t.stars, t.given);
+            assert!(stars[0] == stars[1] || stars == [5, 6], "round {round}: {stars:?}");
             t.run(20_000.0);
             assert_eq!(given, t.given, "round {round}: still at it");
         }
@@ -251,6 +389,17 @@ mod tests {
         assert_eq!(w.accomplice(5200.0, 0, 2, true), None);
         assert_eq!(w.made, 1);
         assert_eq!(w.accomplice(9000.0, 4, 1, true), None);
+    }
+
+    #[test]
+    fn with_stars_apart_a_death_ends_the_crime_done_together() {
+        let mut w = Wanted::default();
+        assert_eq!(w.together(0.0, 0, 3, true), None);
+        w.died();
+        assert_eq!(w.together(3000.0, 1, 3, true), None);
+        assert_eq!(w.accomplice(3000.0, 0, 3, true), None);
+        w.died();
+        assert_eq!(w.accomplice(5000.0, 0, 3, true), None);
     }
 
     #[test]

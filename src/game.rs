@@ -3,6 +3,11 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess};
 
+use crate::world::Off;
+
+#[cfg(test)]
+pub mod pretend;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Entity {
@@ -110,11 +115,18 @@ pub const fn hash(name: &str) -> u64 {
 pub struct Aligned(pub [u64; 2]);
 
 pub fn exists(name: &str) -> bool {
+    #[cfg(test)]
+    if let Some(yes) = pretend::exists() {
+        return yes;
+    }
     // SAFETY: a query the hook answers for any hash.
     unsafe { (api().native_exists)(hash(name)) != 0 }
 }
 
 pub fn call(name: &'static str, args: &[u64]) -> [u64; 2] {
+    if name == TELEPORT {
+        crate::cars::moved(Entity { lo: args[0], hi: args[1] });
+    }
     #[cfg(feature = "dev")]
     {
         if crate::dev::skipped(name) {
@@ -129,47 +141,165 @@ pub fn call(name: &'static str, args: &[u64]) -> [u64; 2] {
     call_it(name, args)
 }
 
-static BROKE: std::sync::Mutex<[&str; 16]> = std::sync::Mutex::new([""; 16]);
+static BROKE: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
 static ANY_BROKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn broke(name: &'static str) -> bool {
-    let Ok(mut all) = BROKE.try_lock() else { return false };
-    if all.contains(&name) {
-        return false;
-    }
-    let Some(free) = all.iter_mut().find(|n| n.is_empty()) else { return false };
-    *free = name;
-    ANY_BROKE.store(true, std::sync::atomic::Ordering::Relaxed);
-    JUST_BROKE.store(true, std::sync::atomic::Ordering::Relaxed);
-    true
-}
-pub static ROUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-#[allow(dead_code)]
-pub fn watch_faults() {
-    use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
-    // SAFETY: the handler only looks at what it is given, and says a name.
-    unsafe { AddVectoredExceptionHandler(0, Some(fault)) };
-}
-
-unsafe extern "system" fn fault(info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
-    // SAFETY: the system hands a valid record; the other is a plain question.
-    let (code, here) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode as u32, windows_sys::Win32::System::Threading::GetCurrentThreadId()) };
-    if matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_0096 | 0xC000_0094) && here == ROUNDS.load(std::sync::atomic::Ordering::Relaxed)
-        && let Ok(last) = LAST.try_lock().map(|l| *l)
-        && last.1
+pub fn broke(name: &'static str, how: &str) {
     {
-        broke(last.0);
+        let mut all = BROKE.lock().unwrap_or_else(|e| e.into_inner());
+        if all.contains(&name) {
+            return;
+        }
+        all.push(name);
+        ANY_BROKE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    0 // EXCEPTION_CONTINUE_SEARCH: whatever would have happened still does.
+    note(&format!("{name} broke: {how}. Not called again until the game is started again"));
+    if let Some(off) = missed(name) {
+        let mut all = OFF.lock().unwrap_or_else(|e| e.into_inner());
+        if !all.1.contains(&off) {
+            all.1.push(off);
+        }
+    }
 }
-static JUST_BROKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn is_broken(name: &str) -> bool {
+pub fn is_broken(name: &str) -> bool {
     ANY_BROKE.load(std::sync::atomic::Ordering::Relaxed) && BROKE.lock().unwrap_or_else(|e| e.into_inner()).contains(&name)
 }
 
+static OFF: std::sync::Mutex<(Option<(std::time::Instant, usize)>, Vec<&str>)> = std::sync::Mutex::new((None, Vec::new()));
+const TELEPORT: &str = "SET_ENTITY_COORDS_NO_OFFSET";
+const BOARD: &str = "TASK_WARP_PED_INTO_VEHICLE";
+const SEAT: &str = "SET_PED_INTO_VEHICLE";
+const MAKE: &str = "the script that makes things";
+pub const TELEPORT_OFF: &str = "Teleporting is off until you restart the game: the game failed in it";
+pub const BOARD_OFF: &str = "Getting into a friend's car this way is off until you restart the game: the game failed in it";
+
+fn missed(name: &str) -> Option<&'static str> {
+    match name {
+        TELEPORT => Some(TELEPORT_OFF),
+        BOARD => Some(BOARD_OFF),
+        SEAT => Some("Friends are no longer seated in cars until you restart the game: the game failed in it"),
+        MAKE => Some("New friends and cars can't be shown until you restart the game: the game failed in it"),
+        "car part" | "a car's parts" => Some("Friends' cars keep the look they have until you restart the game: the game failed in it"),
+        _ if MUST_KNOW.contains(&name) || crate::world::must_know(name) => Some("Friends and cars are left alone until you restart the game: the game failed in something needed for them"),
+        _ if TRIP.contains(&name) => Some(TELEPORT_OFF),
+        _ if CALM.contains(&name) => Some("Teleporting and getting in are off until you restart the game: the game failed in something needed for them"),
+        _ => None,
+    }
+}
+pub fn switched_off() -> Option<&'static str> {
+    if !ANY_BROKE.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let mut all = OFF.lock().unwrap_or_else(|e| e.into_inner());
+    next_off(&mut all, std::time::Instant::now())
+}
+fn next_off(all: &mut (Option<(std::time::Instant, usize)>, Vec<&'static str>), now: std::time::Instant) -> Option<&'static str> {
+    let told = match all.0 {
+        Some((at, _)) if now.saturating_duration_since(at).as_secs() < 8 => return None,
+        last => last.map_or(0, |l| l.1),
+    };
+    let next = all.1.get(told).copied()?;
+    all.0 = Some((now, told + 1));
+    Some(next)
+}
+
+const MUST_KNOW: [&str; 6] = ["DOES_ENTITY_EXIST", "IS_ENTITY_DEAD", "IS_PED_RAGDOLL", "IS_PED_IN_ANY_VEHICLE", "GET_PED_IN_VEHICLE_SEAT", "GET_ENTITY_ATTACHED_TO"];
+const CALM: [&str; 6] = ["IS_PED_ACTIVE_IN_SCENARIO", "IS_PED_IN_MELEE_COMBAT", "IS_PED_CLIMBING", "IS_PED_VAULTING", "IS_PED_JUMPING", "IS_PED_GETTING_UP"];
+fn any_broken(names: &[&str]) -> bool {
+    ANY_BROKE.load(std::sync::atomic::Ordering::Relaxed) && names.iter().any(|n| is_broken(n))
+}
+pub fn blind() -> bool {
+    any_broken(&MUST_KNOW) || crate::world::blind()
+}
+const TRIP: [&str; 5] = ["REQUEST_COLLISION_AT_COORD", "SET_FOCUS_POS_AND_VEL", "CLEAR_FOCUS", "GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", "FREEZE_ENTITY_POSITION"];
+pub fn teleport_off() -> bool {
+    blind() || any_broken(&CALM) || any_broken(&[TELEPORT, ENTERING]) || any_broken(&TRIP)
+}
+pub fn board_off() -> bool {
+    teleport_off() || is_broken(BOARD)
+}
+pub fn race_off() -> bool {
+    teleport_off() || any_broken(&[SEAT, MAKE])
+}
+pub fn entering_known() -> bool {
+    !blind() && !is_broken(ENTERING)
+}
+
+pub static ROUNDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static FAULT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const INT3: u32 = 0x8000_0003;
+
+fn on_our_thread() -> bool {
+    // SAFETY: a plain question.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() == ROUNDS.load(std::sync::atomic::Ordering::Relaxed) }
+}
+
+fn breaks(code: u32) -> bool {
+    matches!(code, 0xC000_0005 | 0xC000_0006 | 0xC000_001D | 0xC000_008C | 0xC000_0094 | 0xC000_0095 | 0xC000_0096 | 0xC000_00FD | INT3)
+}
+pub fn failing(code: u32) -> bool {
+    let ours = breaks(code) && on_our_thread() && INSIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if ours {
+        FAULT.store(code, std::sync::atomic::Ordering::Relaxed);
+    }
+    ours
+}
+
+#[allow(dead_code)]
+pub fn watch_faults() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system hands a valid record.
+        failing(unsafe { (*(*info).ExceptionRecord).ExceptionCode } as u32);
+        0 // EXCEPTION_CONTINUE_SEARCH: whatever would have happened still does.
+    }
+    // SAFETY: the handler only looks at what it is given.
+    unsafe { AddVectoredExceptionHandler(0, Some(fault)) };
+    watch_settled();
+}
+pub fn watch_settled() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredContinueHandler, EXCEPTION_POINTERS};
+    unsafe extern "system" fn settled(_: *mut EXCEPTION_POINTERS) -> i32 {
+        if FAULT.load(std::sync::atomic::Ordering::Relaxed) != 0 && on_our_thread() {
+            FAULT.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        0
+    }
+    // SAFETY: the handler looks at nothing of the game's.
+    unsafe { AddVectoredContinueHandler(0, Some(settled)) };
+}
+
+pub fn watched<T>(name: &'static str, run: impl FnOnce() -> T, answered: impl FnOnce(&T) -> bool) -> Option<T> {
+    watch(crate::safely::locks(), name, run, answered)
+}
+fn watch<T>(locks: &[crate::safely::Lock], name: &'static str, run: impl FnOnce() -> T, answered: impl FnOnce(&T) -> bool) -> Option<T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if is_broken(name) {
+        return None;
+    }
+    let before = crate::safely::depths(locks);
+    FAULT.store(0, Relaxed);
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = name;
+    INSIDE.store(true, Relaxed);
+    let r = run();
+    INSIDE.store(false, Relaxed);
+    let code = FAULT.swap(0, Relaxed);
+    let freed = crate::safely::back_to(locks, before);
+    if code == 0 && freed.is_none() {
+        return Some(r);
+    }
+    if code == INT3 && freed.is_none() && answered(&r) {
+        return Some(r);
+    }
+    broke(name, &format!("{code:08x}, {}", freed.as_deref().unwrap_or("no lock was left held")));
+    None
+}
+
 fn call_it(name: &'static str, args: &[u64]) -> [u64; 2] {
+    #[cfg(test)]
+    if let Some(r) = pretend::call(name, args) {
+        return r;
+    }
     if is_broken(name) {
         return [0; 2];
     }
@@ -177,19 +307,22 @@ fn call_it(name: &'static str, args: &[u64]) -> [u64; 2] {
     if new && let Some(log) = LOG.get() {
         log(&format!("first {name}"));
     }
-    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = (name, true);
-    let r = run(name, args);
-    if JUST_BROKE.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        note(&format!("{name} broke: {}", crate::world::free_scripts_lock()));
-    }
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
-    r
+    let _giving = gives_a_task(name).then(crate::patch::tasks::giving).flatten();
+    watched(name, || run(name, args), |r| *r != [0; 2]).unwrap_or_default()
+}
+
+fn gives_a_task(name: &str) -> bool {
+    name.starts_with("TASK_") || name.starts_with("_TASK_")
 }
 
 static KNOWN: std::sync::Mutex<std::collections::BTreeSet<&str>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
 pub static LOG: std::sync::OnceLock<crate::link::Log> = std::sync::OnceLock::new();
 
-pub static LAST: std::sync::Mutex<(&str, bool)> = std::sync::Mutex::new(("none", false));
+static LAST: std::sync::Mutex<&str> = std::sync::Mutex::new("none");
+static INSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn last() -> (&'static str, bool) {
+    (LAST.try_lock().map_or("unknown", |l| *l), INSIDE.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 fn run(name: &str, args: &[u64]) -> [u64; 2] {
     // SAFETY: the hook checks the name; the argument layouts follow this build's native table.
@@ -240,6 +373,9 @@ pub fn player() -> Option<Entity> {
 pub fn alive(e: Entity) -> bool {
     yes(call("DOES_ENTITY_EXIST", &[e.lo, e.hi]))
 }
+pub fn can_undo(e: Entity) -> bool {
+    alive(e) || is_broken(MUST_KNOW[0]) && player() == Some(e)
+}
 pub fn position(e: Entity) -> [f32; 3] {
     let r = call("GET_ENTITY_COORDS", &[e.lo, e.hi, 1]);
     [unf(r[0]), unf(r[0] >> 32), unf(r[1])]
@@ -271,7 +407,7 @@ pub fn switching() -> bool {
 }
 
 pub fn place(e: Entity, p: [f32; 3]) {
-    if entering(e).is_some() {
+    if entering(e).is_some() || is_broken(ENTERING) {
         return;
     }
     static LATELY: std::sync::Mutex<Vec<(Entity, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
@@ -283,7 +419,7 @@ pub fn place(e: Entity, p: [f32; 3]) {
         }
         lately.push((e, std::time::Instant::now()));
     }
-    when_still(e, "SET_ENTITY_COORDS_NO_OFFSET", &[e.lo, e.hi, xy(p), f(p[2]), 1, 0, 0, f(-1.0)]);
+    when_still(e, TELEPORT, &[e.lo, e.hi, xy(p), f(p[2]), 1, 0, 0, f(-1.0)]);
 }
 
 struct Held {
@@ -297,7 +433,7 @@ pub static WAITS: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic
 const HELD_MS: u128 = 2000;
 
 pub fn still(e: Entity) -> bool {
-    !crate::world::physics_at_work() && !crate::world::moves_at_work(e)
+    !crate::world::physics_at_work() && !crate::world::moves_at_work(e) && !blind()
 }
 
 const INTO: &[&str] = &["SET_PED_INTO_VEHICLE", "TASK_WARP_PED_INTO_VEHICLE"];
@@ -387,7 +523,7 @@ pub fn tame(e: Entity, player: Entity) {
 
 #[allow(dead_code)]
 pub fn falling(e: Entity) -> bool {
-    ask("IS_PED_FALLING", e, false)
+    maybe("IS_PED_FALLING", e)
 }
 
 pub fn gait(e: Entity) -> u8 {
@@ -400,10 +536,25 @@ pub fn go_straight(e: Entity, to: [f32; 3], gait: f32) -> bool {
     if !still(e) || in_vehicle(e) || down(e) || !to.iter().all(|v| v.is_finite()) {
         return false;
     }
-    let pair = |lo: f32, hi: u32| u64::from(lo.to_bits()) | u64::from(hi) << 32;
     ordered(e);
-    call("TASK_GO_STRAIGHT_TO_COORD", &[e.lo, e.hi, xy(to), f(to[2]), pair(gait.clamp(1.0, 3.0), u32::MAX), u64::from(0.25f32.to_bits()) << 32, f(40000.0), 0, 0, 0, 0, 0]);
+    if other_way(STRAIGHT, ANY_MEANS, is_broken) {
+        any_means(e, to, gait);
+    } else {
+        straight(e, to, gait);
+    }
     true
+}
+const STRAIGHT: &str = "TASK_GO_STRAIGHT_TO_COORD";
+const ANY_MEANS: &str = "TASK_GO_TO_COORD_ANY_MEANS";
+fn other_way(first: &str, second: &str, broken: impl Fn(&str) -> bool) -> bool {
+    broken(first) && !broken(second)
+}
+fn any_means(e: Entity, to: [f32; 3], pace: f32) {
+    call(ANY_MEANS, &[e.lo, e.hi, xy(to), f(to[2]), f(pace), 0, 0, 0, 0, 0]);
+}
+fn straight(e: Entity, to: [f32; 3], gait: f32) {
+    let pair = |lo: f32, hi: u32| u64::from(lo.to_bits()) | u64::from(hi) << 32;
+    call(STRAIGHT, &[e.lo, e.hi, xy(to), f(to[2]), pair(gait.clamp(1.0, 3.0), u32::MAX), u64::from(0.25f32.to_bits()) << 32, f(40000.0), 0, 0, 0, 0, 0]);
 }
 /// Takes a map blip away; whether it is gone. Only in a round on a script thread that may own things,
 /// as blips are made, and only one that still exists: removed from anywhere else the game faulted
@@ -462,7 +613,11 @@ pub fn achieve_heading(e: Entity, heading: f32) {
 pub fn walk(e: Entity, to: [f32; 3], pace: f32) -> bool {
     if !still(e) || in_vehicle(e) || !steady(e) { return false }
     ordered(e);
-    call("TASK_GO_TO_COORD_ANY_MEANS", &[e.lo, e.hi, xy(to), f(to[2]), f(pace), 0, 0, 0, 0, 0]);
+    if other_way(ANY_MEANS, STRAIGHT, is_broken) && to.iter().all(|v| v.is_finite()) {
+        straight(e, to, pace);
+    } else {
+        any_means(e, to, pace);
+    }
     true
 }
 pub fn steer(e: Entity, heading: f32, pace: f32, rate: f32) {
@@ -499,11 +654,12 @@ pub fn in_seat(car: Entity, seat: i32) -> Option<Entity> {
 pub fn seat_free(car: Entity, seat: i32) -> bool {
     in_seat(car, seat).is_none() && yes(call("IS_VEHICLE_SEAT_FREE", &[car.lo, car.hi, seat as i64 as u64]))
 }
+const ENTERING: &str = "GET_VEHICLE_PED_IS_ENTERING";
 pub fn entering(e: Entity) -> Option<(Entity, i32)> {
-    if !exists("GET_VEHICLE_PED_IS_ENTERING") || !exists("GET_SEAT_PED_IS_TRYING_TO_ENTER") {
+    if !exists(ENTERING) || !exists("GET_SEAT_PED_IS_TRYING_TO_ENTER") {
         return None;
     }
-    let r = call("GET_VEHICLE_PED_IS_ENTERING", &[e.lo, e.hi, 0]);
+    let r = call(ENTERING, &[e.lo, e.hi, 0]);
     let car = Entity { lo: r[0], hi: r[1] }.some().filter(|c| alive(*c))?;
     let seat = call("GET_SEAT_PED_IS_TRYING_TO_ENTER", &[e.lo, e.hi])[0] as i32;
     Some((car, if (DRIVER..8).contains(&seat) { seat } else { DRIVER }))
@@ -516,12 +672,15 @@ fn has_seat(seat: i32, passengers: Option<i32>) -> bool {
 }
 fn can_sit(e: Entity, car: Entity, seat: i32) -> bool {
     let passengers = || exists("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS").then(|| call("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[car.lo, car.hi])[0] as i32);
-    let ok = alive(car) && has_seat(seat, passengers()) && in_seat(car, seat).is_none_or(|p| p == e);
+    let ok = alive(car) && has_seat(seat, passengers()) && in_seat(car, seat).is_none_or(|p| p == e) && !blind();
     static TOLD: Seldom = Seldom(std::sync::Mutex::new(Vec::new()), 5000);
     if !ok && TOLD.may(car) {
         note(&format!("seats: seat {seat} isn't there or is taken: not put into it"));
     }
     ok
+}
+pub fn seats_people() -> bool {
+    !is_broken("SET_PED_INTO_VEHICLE")
 }
 pub fn sit(e: Entity, car: Entity, seat: i32) {
     if !can_sit(e, car, seat) {
@@ -564,8 +723,17 @@ pub fn wanted(me: Entity) -> u8 {
     }
     (call("GET_PLAYER_WANTED_LEVEL", &[me.lo, me.hi])[0] as i32).clamp(0, 6) as u8
 }
+pub fn most_wanted() -> u8 {
+    if !exists("GET_MAX_WANTED_LEVEL") {
+        return 5;
+    }
+    (call("GET_MAX_WANTED_LEVEL", &[])[0] as i32).clamp(0, 6) as u8
+}
 pub fn raise_wanted(me: Entity, stars: u8) {
-    tell("VI_RAISE_PLAYER_WANTED_LEVEL", &[me.lo, me.hi, stars.min(5).into()]);
+    let stars = stars.min(most_wanted());
+    if stars > 0 {
+        tell("VI_RAISE_PLAYER_WANTED_LEVEL", &[me.lo, me.hi, stars.into()]);
+    }
 }
 pub fn clear_wanted(me: Entity) {
     tell("CLEAR_PLAYER_WANTED_LEVEL", &[me.lo, me.hi]);
@@ -594,8 +762,20 @@ pub fn stand_down(e: Entity, group: u64, on: bool) -> bool {
     }
     true
 }
+fn most_to_set(before: &mut Option<u8>, off: bool, now: u8) -> Option<u8> {
+    if !off {
+        return before.take();
+    }
+    *before = Some(before.map_or(now, |b| b.max(now)));
+    (now > 0).then_some(0)
+}
 pub fn no_police(me: Entity, on: bool) {
-    tell("SET_MAX_WANTED_LEVEL", &[if on { 0 } else { 5 }]);
+    static BEFORE: std::sync::Mutex<Option<u8>> = std::sync::Mutex::new(None);
+    let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = most_to_set(&mut before, on, most_wanted()) {
+        tell("SET_MAX_WANTED_LEVEL", &[n.into()]);
+    }
+    drop(before);
     if on && exists("GET_PLAYER_WANTED_LEVEL") && call("GET_PLAYER_WANTED_LEVEL", &[me.lo, me.hi])[0] as i32 > 0 {
         tell("CLEAR_PLAYER_WANTED_LEVEL", &[me.lo, me.hi]);
     }
@@ -607,7 +787,7 @@ pub fn board(me: Entity, car: Entity, seat: i32) {
         return;
     }
     forget(me, OUT);
-    when_still(me, "TASK_WARP_PED_INTO_VEHICLE", &[me.lo, me.hi, car.lo, car.hi, seat as i64 as u64]);
+    when_still(me, BOARD, &[me.lo, me.hi, car.lo, car.hi, seat as i64 as u64]);
 }
 fn can_climb_out(upright: f32, speed: f32) -> bool {
     upright > 0.5 && speed < 3.0
@@ -686,7 +866,41 @@ pub fn push(e: Entity, v: [f32; 3]) {
 pub fn engine_on(car: Entity) {
     call("SET_VEHICLE_ENGINE_ON", &[car.lo, car.hi, 1, 1, 0]);
 }
+pub fn speed(e: Entity) -> f32 {
+    if exists("GET_ENTITY_SPEED") { unf(call("GET_ENTITY_SPEED", &[e.lo, e.hi])[0]) } else { 0.0 }
+}
+pub fn vehicle_of(e: Entity) -> Option<Entity> {
+    if !in_vehicle(e) {
+        return None;
+    }
+    let r = call("GET_VEHICLE_PED_IS_USING", &[e.lo, e.hi, 0]);
+    Entity { lo: r[0], hi: r[1] }.some().filter(|c| alive(*c))
+}
+/// Someone is getting into a vehicle, pulling somebody out of one, or being pulled out. The first of these
+/// questions goes the same way through the game as GET_VEHICLE_PED_IS_ENTERING, which broke there for anyone
+/// but the player (0x2146676; FasterMP #876, GPL-3.0-or-later): asked only with the guard for that place in.
+/// Without it only the pulling is seen.
+pub fn boarding(e: Entity) -> bool {
+    const IN: &str = "IS_PED_GETTING_INTO_A_VEHICLE";
+    crate::patch::has("entering") && !is_broken(IN) && ask(IN, e, false) || maybe("IS_PED_JACKING", e) || maybe("IS_PED_BEING_JACKED", e)
+}
+pub fn carried(e: Entity) -> bool {
+    maybe("IS_ENTITY_ATTACHED_TO_ANY_PED", e)
+}
+pub fn hangs(e: Entity) -> bool {
+    maybe("IS_ENTITY_ATTACHED", e)
+}
+pub fn hangs_on(e: Entity, on: Entity) -> bool {
+    exists("GET_ENTITY_ATTACHED_TO") && call("GET_ENTITY_ATTACHED_TO", &[e.lo, e.hi]) == [on.lo, on.hi]
+}
+pub fn siren(car: Entity) -> bool {
+    ask("IS_VEHICLE_SIREN_ON", car, false)
+}
 pub fn vehicles() -> Vec<Entity> {
+    #[cfg(test)]
+    if let Some(all) = pretend::list(true) {
+        return all;
+    }
     let mut all = vec![Entity::default(); 512];
     // SAFETY: our buffer with its length.
     let n = unsafe { (api().world_get_all)(1, all.as_mut_ptr(), all.len() as i32) };
@@ -801,15 +1015,18 @@ pub fn delete(e: Entity, vehicle: bool) -> bool {
     }
     forget(e, &[]);
     #[cfg(windows)]
-    if vehicle && crate::world::take_off(e) {
-        note(&format!("a car deleted half made, taken off the game's list: {}", crate::world::line()));
+    match vehicle.then(|| crate::world::take_off(e)) {
+        Some(Off::Taken) => note(&format!("a car deleted half made, taken off the game's list: {}", crate::world::line())),
+        Some(Off::Cant) => return false,
+        _ => {}
     }
     let mut handed = Aligned([e.lo, e.hi]);
     call(if vehicle { "DELETE_VEHICLE" } else { "DELETE_PED" }, &[&raw mut handed.0 as u64]);
     !alive(e)
 }
 pub fn steady(e: Entity) -> bool {
-    !dead(e) && !in_scene(e) && !["IS_PED_RAGDOLL", "IS_PED_IN_MELEE_COMBAT", "IS_PED_CLIMBING", "IS_PED_VAULTING", "IS_PED_JUMPING", "IS_PED_GETTING_UP"].into_iter().any(|n| ask(n, e, false))
+    let calm = !dead(e) && !in_scene(e) && !["IS_PED_RAGDOLL", "IS_PED_IN_MELEE_COMBAT", "IS_PED_CLIMBING", "IS_PED_VAULTING", "IS_PED_JUMPING", "IS_PED_GETTING_UP"].into_iter().any(|n| ask(n, e, false));
+    calm && !blind() && !any_broken(&CALM)
 }
 
 pub fn clock() -> [u8; 3] {
@@ -836,6 +1053,8 @@ static DRAWN: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new(Vec::new());
 
 pub static BUSY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+pub static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub fn new_frame() -> bool {
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
@@ -846,6 +1065,7 @@ pub fn new_frame() -> bool {
         SEEN.swap(n, std::sync::atomic::Ordering::Relaxed) != n
     }) {
         drawn.clear();
+        FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return true;
     }
     for d in drawn.iter() {
@@ -891,10 +1111,10 @@ pub const JASON: u64 = 0xFBF1_DAE4_1545_B75D;
 
 pub fn person_model(model: u64) -> bool {
     let ask = |name: &'static str, unknown: bool| if exists(name) { yes(call(name, &[model])) } else { unknown };
-    model == LUCIA || model == JASON || model != 0 && ask("IS_MODEL_IN_CDIMAGE", true) && !ask("IS_MODEL_A_VEHICLE", false)
+    model == LUCIA || model == JASON || model != 0 && ask("IS_MODEL_IN_CDIMAGE", true) && !ask("IS_MODEL_A_VEHICLE", false) && !is_broken("IS_MODEL_A_VEHICLE")
 }
 pub fn object_model(model: u64) -> bool {
-    model != LUCIA && model != JASON && person_model(model) && !(exists("IS_MODEL_A_PED") && yes(call("IS_MODEL_A_PED", &[model])))
+    model != LUCIA && model != JASON && person_model(model) && !(exists("IS_MODEL_A_PED") && yes(call("IS_MODEL_A_PED", &[model]))) && !is_broken("IS_MODEL_A_PED")
 }
 
 pub fn model_ready(model: u64) -> bool {
@@ -939,6 +1159,17 @@ fn release_models() {
 
 pub struct Creating(std::sync::Arc<std::sync::Mutex<Asked>>, u64);
 
+impl Creating {
+    #[cfg(test)]
+    pub fn model(&self) -> u64 {
+        self.1
+    }
+    #[cfg(test)]
+    pub fn waiting(model: u64) -> Creating {
+        Creating(std::sync::Arc::new(std::sync::Mutex::new(Asked::Waiting { wrapper: 0, with: [0; 13] })), model)
+    }
+}
+
 impl Drop for Creating {
     fn drop(&mut self) {
         if let Some(m) = MODELS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&self.1) {
@@ -970,10 +1201,9 @@ pub fn make_asked() {
     }
 }
 
-fn ask_for(wrapper: u32, with: [u64; 13]) -> Option<Creating> {
+fn ask_for(wrapper: u32, model: u64, with: [u64; 13]) -> Option<Creating> {
     let one = std::sync::Arc::new(std::sync::Mutex::new(Asked::Waiting { wrapper, with }));
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&one));
-    let model = with[0];
     MODELS.lock().unwrap_or_else(|e| e.into_inner()).entry(model).or_insert((0, std::time::Instant::now())).0 += 1;
     Some(Creating(one, model))
 }
@@ -984,8 +1214,15 @@ pub enum Created {
     Failed,
 }
 
+fn person_cells(model: u64, at: [f32; 3], heading: f32, look: [u32; 3]) -> [u64; 13] {
+    let mut a = [0u64; 13];
+    (a[0], a[1], a[2], a[3], a[6], a[10]) = (model, xy(at), f(at[2]), f(heading), 1, 1);
+    (a[8], a[9]) = (u64::from(look[0]) | u64::from(look[1]) << 32, look[2].into());
+    a
+}
+
 #[track_caller]
-pub fn create(model: u64, at: [f32; 3], heading: f32) -> Option<Creating> {
+pub fn create_as(model: u64, at: [f32; 3], heading: f32, look: impl FnOnce() -> Option<[u32; 3]>) -> Option<Creating> {
     // A hundred characters being made at once freezes the game (ReVIved-MP found the list it fills),
     // and the friend saw a hundred of themselves come in before their game froze (0.2.36). However it
     // comes about, no more than this many of one kind in ten seconds, and the log says who asked.
@@ -1011,9 +1248,7 @@ pub fn create(model: u64, at: [f32; 3], heading: f32) -> Option<Creating> {
         }
         lately.push((model, std::time::Instant::now()));
     }
-    let mut a = [0u64; 13];
-    (a[0], a[1], a[2], a[3], a[6], a[10]) = (model, xy(at), f(at[2]), f(heading), 1, 1);
-    ask_for(0x18247, a)
+    ask_for(0x18247, model, person_cells(model, at, heading, look().unwrap_or_default()))
 }
 
 /// The game keeps a hundred half-made characters and a hundred half-made vehicles at most, and freezes
@@ -1022,7 +1257,7 @@ const MOST_UNFINISHED: u32 = 60;
 #[track_caller]
 fn room_to_make(caller: &'static std::panic::Location<'static>) -> bool {
     static TOLD: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    if !crate::world::script_room() {
+    if blind() || is_broken(MAKE) || !crate::world::script_room() {
         return false;
     }
     let Some(l) = crate::world::unfinished() else { return true };
@@ -1037,22 +1272,34 @@ fn room_to_make(caller: &'static std::panic::Location<'static>) -> bool {
     !full
 }
 
-#[track_caller]
-pub fn create_vehicle(model: u64, at: [f32; 3], heading: f32) -> Option<Creating> {
-    if !room_to_make(std::panic::Location::caller()) || crate::world::drawables_left().is_some_and(|n| n <= 20) {
-        return None;
-    }
+/// The cells of the hook's wrapper, which hands them on as they are: the first twelve are one piece of memory
+/// to the game (0x4A80260). A preset stands where the model would, and the 1 at +46h says so; the game finds
+/// the model by it (0x4AB91F0). FasterMP sets the same two (world.rs, GPL-3.0-or-later).
+fn vehicle_cells(model: u64, at: [f32; 3], heading: f32, preset: Option<u32>) -> [u64; 13] {
     let mut a = [0u64; 13];
     (a[0], a[3], a[4], a[5], a[6]) = (model, 0xFFFF_FFFF << 32, xy(at), f(at[2]), f(heading));
     (a[7], a[8], a[10]) = (1 << 16, 1 << 40, f(-1.0) << 32);
-    ask_for(0xFFFF_FF01, a)
+    if let Some(p) = preset {
+        a[0] = p.into();
+        a[8] |= 1 << 48;
+    }
+    a
+}
+
+#[track_caller]
+pub fn create_vehicle(model: u64, at: [f32; 3], heading: f32, preset: Option<u32>) -> Option<Creating> {
+    if !room_to_make(std::panic::Location::caller()) || crate::world::drawables_left().is_some_and(|n| n <= 20) {
+        return None;
+    }
+    ask_for(0xFFFF_FF01, model, vehicle_cells(model, at, heading, preset))
 }
 
 fn request(wrapper: u32, a: &[u64; 13]) -> Option<(u64, u64)> {
     let (mut task, mut pin) = (0, 0);
     // SAFETY: both wrappers take 13 cells in this build; the pin keeps the returned task alive.
     unsafe {
-        if (api().script_function_call)(0x4839_1B87, wrapper, a.as_ptr(), 13, &mut task, 1) != 0 || task == 0 {
+        let with = [0x4839_1B87, wrapper.into(), a.as_ptr() as u64, 13, &raw mut task as u64, 1];
+        if crate::safely::call(MAKE, api().script_function_call as usize, with)? as i32 != 0 || task == 0 {
             return None;
         }
         if (api().script_object_pin)(task, &mut pin) != 0 {
@@ -1100,6 +1347,10 @@ impl Drop for Asked {
 
 /// Every character the game has right now; its own limit is 600.
 pub fn peds() -> Vec<Entity> {
+    #[cfg(test)]
+    if let Some(all) = pretend::list(false) {
+        return all;
+    }
     let mut all = vec![Entity::default(); 768];
     // SAFETY: our buffer with its length.
     let n = unsafe { (api().world_get_all)(0, all.as_mut_ptr(), all.len() as i32) };
@@ -1118,6 +1369,9 @@ pub fn no_own_people() {
 fn ask(name: &'static str, e: Entity, missing: bool) -> bool {
     if exists(name) { yes(call(name, &[e.lo, e.hi])) } else { missing }
 }
+fn maybe(name: &'static str, e: Entity) -> bool {
+    ask(name, e, false) || is_broken(name)
+}
 fn tell(name: &'static str, args: &[u64]) {
     if exists(name) {
         call(name, args);
@@ -1127,13 +1381,13 @@ pub fn collided(e: Entity) -> bool {
     ask("HAS_ENTITY_COLLIDED_WITH_ANYTHING", e, false)
 }
 pub fn is_player(e: Entity) -> bool {
-    ask("IS_PED_A_PLAYER", e, false)
+    maybe("IS_PED_A_PLAYER", e)
 }
 pub fn human(e: Entity) -> bool {
     ask("IS_PED_HUMAN", e, true)
 }
 pub fn in_story(e: Entity) -> bool {
-    ask("IS_ENTITY_A_MISSION_ENTITY", e, true) || exists("VI_GET_SECONDARY_PLAYER_PED") && {
+    ask("IS_ENTITY_A_MISSION_ENTITY", e, true) || is_broken("IS_ENTITY_A_MISSION_ENTITY") || exists("VI_GET_SECONDARY_PLAYER_PED") && {
         let r = call("VI_GET_SECONDARY_PLAYER_PED", &[]);
         Entity { lo: r[0], hi: r[1] } == e
     }
@@ -1142,7 +1396,7 @@ pub fn limp(e: Entity) -> bool {
     ask("IS_PED_RAGDOLL", e, false)
 }
 pub fn down(e: Entity) -> bool {
-    limp(e) || ask("IS_PED_GETTING_UP", e, false)
+    limp(e) || maybe("IS_PED_GETTING_UP", e) || is_broken("IS_PED_RAGDOLL")
 }
 pub fn knocked_out(e: Entity) -> bool {
     ask("WAS_PED_KNOCKED_OUT", e, false)
@@ -1201,7 +1455,35 @@ pub fn brawling(e: Entity, with: Entity) -> bool {
         && exists("IS_PED_IN_COMBAT")
         && yes(call("IS_PED_IN_COMBAT", &[e.lo, e.hi, with.lo, with.hi]))
 }
+static BEGUN: std::sync::Mutex<Vec<(Entity, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+const BEGUN_MS: u128 = 6000;
+
+fn begins(e: Entity) {
+    let mut all = BEGUN.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|b| b.0 != e && b.1.elapsed().as_millis() < BEGUN_MS);
+    all.push((e, std::time::Instant::now()));
+}
+fn begun_lately(e: Entity) -> bool {
+    BEGUN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|b| b.0 == e && b.1.elapsed().as_millis() < BEGUN_MS)
+}
+pub fn in_or_leaving(e: Entity) -> bool {
+    in_scene(e) || exists("IS_PED_EXITING_SCENARIO") && yes(call("IS_PED_EXITING_SCENARIO", &[e.lo, e.hi, 0]))
+        || any_broken(&["IS_PED_ACTIVE_IN_SCENARIO", "IS_PED_EXITING_SCENARIO"])
+}
+pub fn scene_has(e: Entity) -> bool {
+    begun_lately(e) || in_or_leaving(e)
+}
+pub fn nothing_more(e: Entity) {
+    forget(e, &[]);
+}
+/// Has them get up from a scene the game's own way: told so, it plays the end of the scene (Kerosene, which
+/// ends all of its scenes like this, and FasterMP after it: animations.cpp, scenario.rs).
+pub fn leave_scene(e: Entity) {
+    nothing_more(e);
+    when_still(e, "CLEAR_PED_TASKS", &[e.lo, e.hi, 1, 0]);
+}
 pub fn start_scene(e: Entity, kind: u32) {
+    begins(e);
     tell("TASK_START_SCENARIO_IN_PLACE_HASH", &[e.lo, e.hi, kind.into(), -1i64 as u64, 1, 0, f(-1.0), 0]);
 }
 pub fn use_spot(e: Entity, kind: u32, at: [f32; 3]) {
@@ -1210,6 +1492,7 @@ pub fn use_spot(e: Entity, kind: u32, at: [f32; 3]) {
     }
     let r = call("FIND_SCENARIO_OF_TYPE_HASH", &[xy(at), f(at[2]), kind.into(), f(1.5), 0, 0]);
     if let Some(spot) = (Entity { lo: r[0], hi: r[1] }).some() {
+        begins(e);
         tell("TASK_USE_SCENARIO_POINT", &[e.lo, e.hi, spot.lo, spot.hi, 0, -1i64 as u64, 1, 0, 0, 0, f(-1.0), 0, 0]);
     }
 }
@@ -1237,10 +1520,131 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_look_goes_into_two_cells_and_changes_no_other() {
+        let make = |look| person_cells(5, [1.0, 2.0, 3.0], 0.5, look);
+        let (plain, dressed) = (make([0; 3]), make([0x1234_5678, 0xAABB_CCDD, 0xFF03_0414]));
+        assert_eq!(plain, [5, xy([1.0, 2.0, 3.0]), f(3.0), f(0.5), 0, 0, 1, 0, 0, 0, 1, 0, 0]);
+        assert_eq!((dressed[8], dressed[9]), (0xAABB_CCDD_1234_5678, 0xFF03_0414));
+        assert!((0..13).filter(|i| ![8, 9].contains(i)).all(|i| plain[i] == dressed[i]));
+    }
+
+    #[test]
+    fn a_stop_of_the_games_breaks_a_function_and_a_message_doesnt() {
+        assert!(breaks(0x8000_0003) && breaks(0xC000_0005));
+        assert!(![0xE06D_7363, 0x4001_0006, 0x406D_1388, 0x8000_0004].into_iter().any(breaks));
+    }
+
+    #[test]
+    fn a_preset_goes_into_two_cells_and_changes_no_other() {
+        let make = |preset| vehicle_cells(0xBF0A_70C5_2349_C98F, [1.0, 2.0, 3.0], 0.5, preset);
+        let (plain, police) = (make(None), make(Some(0x8BDE_041C)));
+        assert_eq!(plain, [0xBF0A_70C5_2349_C98F, 0, 0, 0xFFFF_FFFF << 32, xy([1.0, 2.0, 3.0]), f(3.0), f(0.5), 1 << 16, 1 << 40, 0, f(-1.0) << 32, 0, 0]);
+        assert_eq!((police[0], police[8]), (0x8BDE_041C, 1 << 40 | 1 << 48));
+        assert!((0..13).filter(|i| ![0, 8].contains(i)).all(|i| plain[i] == police[i]));
+        let bytes: Vec<u8> = police.iter().flat_map(|c| c.to_le_bytes()).collect();
+        assert_eq!((&bytes[..4], bytes[0x45], bytes[0x46], bytes[0x47]), (&0x8BDE_041Cu32.to_le_bytes()[..], 1, 1, 0));
+    }
+
+    #[test]
     fn a_function_that_broke_is_known_from_then_on() {
         assert!(!is_broken("A_TEST_FUNCTION"));
-        assert!(broke("A_TEST_FUNCTION") && !broke("A_TEST_FUNCTION"));
+        broke("A_TEST_FUNCTION", "for the test");
+        broke("A_TEST_FUNCTION", "again");
         assert!(is_broken("A_TEST_FUNCTION") && !is_broken("ANOTHER"));
+        assert!(any_broken(&["ANOTHER", "A_TEST_FUNCTION"]) && !any_broken(&["ANOTHER"]) && !any_broken(&[]));
+        assert_eq!(BROKE.lock().unwrap().iter().filter(|n| **n == "A_TEST_FUNCTION").count(), 1);
+    }
+
+    #[test]
+    fn what_was_switched_off_is_told_once_and_one_after_another() {
+        let start = std::time::Instant::now();
+        let at = |s: u64| start + std::time::Duration::from_secs(s);
+        let mut all = (None, vec![TELEPORT_OFF]);
+        assert_eq!((next_off(&mut all, at(0)), next_off(&mut all, at(20))), (Some(TELEPORT_OFF), None));
+        all.1.extend([BOARD_OFF, "a third"]);
+        assert_eq!([21, 22, 28, 29, 60].map(|s| next_off(&mut all, at(s))), [Some(BOARD_OFF), None, None, Some("a third"), None]);
+        assert_eq!((missed(TELEPORT), missed(BOARD), missed("GET_CLOCK_HOURS")), (Some(TELEPORT_OFF), Some(BOARD_OFF), None));
+        assert!(TRIP.iter().all(|n| missed(n) == Some(TELEPORT_OFF)));
+        assert!(MUST_KNOW.iter().chain(&CALM).all(|n| missed(n).is_some()) && MUST_KNOW.iter().all(|n| missed(n) != missed(CALM[0])));
+    }
+
+    #[cfg(target_env = "msvc")]
+    #[test]
+    fn a_broken_function_is_run_once_and_what_it_held_is_given_back() {
+        use crate::safely::tests::{Pretend, as_the_hook_does};
+        use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+        static SETTLES: AtomicBool = AtomicBool::new(false);
+        static HERE: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn others(info: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: the system hands a valid record; int3 is one byte long.
+            unsafe {
+                if (*(*info).ExceptionRecord).ExceptionCode as u32 != INT3 || !SETTLES.load(Relaxed) || !on_our_thread() {
+                    return 0;
+                }
+                (*(*info).ContextRecord).Rip += 1;
+            }
+            -1
+        }
+        // SAFETY: only asks which thread this is.
+        HERE.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
+        ROUNDS.store(HERE.load(Relaxed), Relaxed);
+        watch_faults();
+        // SAFETY: as it says there.
+        unsafe { AddVectoredExceptionHandler(0, Some(others)) };
+
+        const NAMES: [[&str; 3]; 3] = [["read 0", "read 1", "read 2"], ["int3 0", "int3 1", "int3 2"], ["divide 0", "divide 1", "divide 2"]];
+        for (how, names) in NAMES.into_iter().enumerate() {
+            for (depth, name) in names.into_iter().enumerate() {
+                let p = Pretend::at(depth as u32);
+                let runs = std::cell::Cell::new(0);
+                let go = |more: u32| watch(&[p.lock()], name, || { runs.set(runs.get() + 1); as_the_hook_does(&p, more, how as u32) }, |r| *r != [0; 2]);
+                let before = p.is();
+                assert_eq!((go(2), p.is(), is_broken(name)), (None, before, true), "{name}");
+                assert_eq!((go(2), p.is(), runs.get()), (None, before, 1), "{name}");
+            }
+        }
+        SETTLES.store(true, Relaxed);
+        let p = Pretend::at(1);
+        let r = watch(&[p.lock()], "int3 settled", || as_the_hook_does(&p, 0, 1), |_| false);
+        assert!(r == Some([1, 0]) && !is_broken("int3 settled") && p.is().1 == 1);
+        SETTLES.store(false, Relaxed);
+        let go = |name, more, answer| watch(&[p.lock()], name, || { as_the_hook_does(&p, more, 1); answer }, |r| *r != 0);
+        assert_eq!((go("int3 went on", 0, 5), is_broken("int3 went on")), (Some(5), false));
+        assert_eq!((go("int3 with the lock", 1, 5), is_broken("int3 with the lock"), p.is().1), (None, true, 1));
+        assert_eq!((go("int3 without an answer", 0, 0), is_broken("int3 without an answer")), (None, true));
+        assert_eq!((watch(&[], "no lock", || as_the_hook_does(&p, 0, 0), |_| true), p.is().1), (None, 1));
+        ROUNDS.store(0, Relaxed);
+        assert_eq!((watch(&[p.lock()], "unseen", || as_the_hook_does(&p, 2, 0), |_| true), p.is().1, is_broken("unseen")), (None, 1, true));
+        ROUNDS.store(HERE.load(Relaxed), Relaxed);
+        let looking = || {
+            let (has, had) = std::sync::mpsc::channel();
+            let (end, ends) = std::sync::mpsc::channel::<()>();
+            let other = std::thread::spawn(move || {
+                let _name = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                has.send(()).unwrap();
+                ends.recv().unwrap();
+            });
+            had.recv().unwrap();
+            let r = as_the_hook_does(&p, 0, 0);
+            end.send(()).unwrap();
+            other.join().unwrap();
+            r
+        };
+        assert_eq!((watch(&[p.lock()], "looked at", looking, |_| true), is_broken("looked at")), (None, true));
+        as_the_hook_does(&p, 0, 0);
+        assert_eq!(FAULT.load(Relaxed), 0);
+        ROUNDS.store(0, Relaxed);
+    }
+
+    #[test]
+    fn people_walk_the_other_way_when_one_broke() {
+        let broken = |all: &'static [&'static str]| move |n: &str| all.contains(&n);
+        assert!(!other_way(ANY_MEANS, STRAIGHT, broken(&[])));
+        assert!(other_way(ANY_MEANS, STRAIGHT, broken(&[ANY_MEANS])) && other_way(STRAIGHT, ANY_MEANS, broken(&[STRAIGHT])));
+        assert!(!other_way(ANY_MEANS, STRAIGHT, broken(&[ANY_MEANS, STRAIGHT])));
+        assert!([ANY_MEANS, STRAIGHT, "TASK_STAND_STILL", "_TASK_INTIMIDATED_2"].into_iter().all(gives_a_task));
+        assert!(!["GET_IS_TASK_ACTIVE", "SET_PED_KEEP_TASK", "CLEAR_PED_TASKS"].into_iter().any(gives_a_task));
     }
 
     #[test]
@@ -1297,6 +1701,18 @@ mod tests {
         assert_eq!((&raw const b.at as usize - at, &raw const b.flags as usize - at), (8, 0x18));
         assert_eq!((b.table, b.flags, b.before, b.rest[0]), (table.as_ptr() as u64, [1, 1, 1, 0], 0, 0));
         assert_eq!(b.at, [1.0, 2.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn the_most_stars_go_back_to_what_they_were_before_the_police_were_off() {
+        let mut before = None;
+        assert_eq!(most_to_set(&mut before, true, 6), Some(0));
+        assert_eq!(most_to_set(&mut before, true, 0), None);
+        assert_eq!(most_to_set(&mut before, true, 3), Some(0));
+        assert_eq!(most_to_set(&mut before, false, 0), Some(6));
+        assert_eq!(most_to_set(&mut before, false, 6), None);
+        assert_eq!(most_to_set(&mut before, true, 0), None);
+        assert_eq!(most_to_set(&mut before, false, 0), Some(0));
     }
 }
 

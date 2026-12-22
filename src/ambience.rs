@@ -470,6 +470,7 @@ struct Rooms {
     stepped_at: f64,
     pinned: Option<(i32, f64)>,
     forced: Option<(Entity, i32, u32)>,
+    owed: Option<Entity>,
     doing: &'static str,
 }
 
@@ -525,6 +526,7 @@ impl Rooms {
                 } else if let (Some(b), Some((i, _))) = (body, said.filter(|(i, _)| i.room != 0 && i.name != 0)) {
                     game::call("FORCE_ROOM_FOR_ENTITY", &[b.lo, b.hi, id as u64, i.room.into()]);
                     self.forced = Some((b, id, tries + 1));
+                    self.owed = self.owed.filter(|o| *o != b);
                 }
             }
             Step::TakeOut => self.take_out(),
@@ -537,8 +539,20 @@ impl Rooms {
     }
 
     fn take_out(&mut self) {
-        if let Some((b, ..)) = self.forced.take().filter(|f| game::alive(f.0)) {
-            game::call("CLEAR_ROOM_FOR_ENTITY", &[b.lo, b.hi]);
+        if let Some((b, ..)) = self.forced.take() {
+            self.owed = Some(b);
+            self.settle();
+        }
+    }
+
+    fn settle(&mut self) {
+        let Some(b) = self.owed else { return };
+        let (gone, scene) = if game::alive(b) { (false, game::scene_has(b)) } else { (true, false) };
+        if let Some(clear) = let_out(gone, scene) {
+            self.owed = None;
+            if clear {
+                game::call("CLEAR_ROOM_FOR_ENTITY", &[b.lo, b.hi]);
+            }
         }
     }
 
@@ -551,15 +565,19 @@ impl Rooms {
     fn stop(&mut self) {
         self.take_out();
         self.unpin();
-        *self = Rooms::default();
+        *self = Rooms { owed: self.owed, ..Rooms::default() };
     }
+}
+
+fn let_out(gone: bool, scene: bool) -> Option<bool> {
+    if gone { Some(false) } else { (!scene).then_some(true) }
 }
 
 fn valid(id: i32) -> bool {
     id != 0 && game::yes(game::call("IS_VALID_INTERIOR", &[id as u64]))
 }
 
-fn interior_of(e: Entity) -> i32 {
+pub(crate) fn interior_of(e: Entity) -> i32 {
     let id = game::call("GET_INTERIOR_FROM_ENTITY", &[e.lo, e.hi])[0] as i32;
     if valid(id) { id } else { 0 }
 }
@@ -610,6 +628,10 @@ impl Ambience {
         self.rooms.run(now, me, body, friend);
     }
 
+    pub fn settle(&mut self) {
+        self.rooms.settle();
+    }
+
     pub fn hint(&self, now: f64) -> Option<String> {
         self.radio.hint(now)
     }
@@ -636,6 +658,12 @@ mod tests {
 
     fn by(n: u32, host: bool) -> Stamp {
         Stamp { n, host }
+    }
+
+    #[test]
+    fn nobody_is_let_out_of_a_building_while_a_scene_has_them() {
+        assert_eq!((let_out(false, true), let_out(false, false)), (None, Some(true)));
+        assert_eq!((let_out(true, false), let_out(true, true)), (Some(false), Some(false)));
     }
 
     #[test]

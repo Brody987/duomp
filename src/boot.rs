@@ -130,6 +130,15 @@ fn has_thread(wanted: &str) -> bool {
     }
 }
 
+fn names_work() -> bool {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let Ok(t) = std::thread::Builder::new().name("duomp-named".into()).spawn(move || wait.recv()) else { return false };
+    let seen = (0..200).any(|_| has_thread("duomp-named") || { std::thread::sleep(Duration::from_millis(5)); false });
+    drop(done);
+    let _ = t.join();
+    seen
+}
+
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
@@ -149,11 +158,15 @@ fn run(root: &Path) -> Result<&'static str, String> {
         std::thread::sleep(Duration::from_millis(50));
     };
     let (larp, seen) = (is_larp(base), Instant::now());
+    let pause = Duration::from_millis(if crate::wine::on() { 25 } else { 5 });
+    if larp && crate::wine::on() && !names_work() {
+        return Err("this Wine doesn't tell threads' names, so it can't be seen when the game runs. Try a newer GE-Proton".into());
+    }
     while !may_start(has_thread("title-main"), MAPPED.load(Relaxed), larp, seen.elapsed()) {
         if began.elapsed() > Duration::from_secs(900) {
             return Err("the game was loaded but never ran".into());
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(pause);
     }
     crate::update::close_gate();
     // SAFETY: the hook reads this once as it loads, below; nothing else uses the name.
@@ -241,7 +254,7 @@ mod tests {
 
     #[test]
     fn named_threads_are_found_and_no_game_is_seen_where_there_is_none() {
-        assert!(!has_thread("title-main"));
+        assert!(!has_thread("title-main") && names_work() && !has_thread("duomp-named"));
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let t = std::thread::Builder::new().name("title-main".into()).spawn(move || rx.recv()).unwrap();
         let began = Instant::now();

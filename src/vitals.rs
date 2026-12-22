@@ -11,6 +11,8 @@ const MOST_A_SECOND: u16 = 300;
 const MOST_HITS: usize = 16;
 const DEEP: u16 = 5000;
 const OURS_MS: f64 = 1500.0;
+const SOON_MS: f64 = 150.0;
+const LEFT_CAR_MS: f64 = 3000.0;
 const OWED_MS: f64 = 1000.0;
 const CLOSE: f32 = 60.0;
 const CIVILIANS: u32 = 0x02B8_FA80;
@@ -24,6 +26,10 @@ struct Life {
 }
 
 impl Life {
+    fn most(&self) -> u16 {
+        self.max.max(self.health).clamp(MOST_A_SECOND, MOST_A_HIT * MOST_HITS as u16)
+    }
+
     fn share(&self) -> Option<f32> {
         (self.max > 0).then(|| (f32::from(self.health) / f32::from(self.max)).min(1.0))
     }
@@ -115,9 +121,12 @@ impl Exchange {
     }
 
     fn hit(&mut self, damage: u16) {
-        if damage > 0 && self.open.len() < 4 * MOST_HITS {
+        let mut left = damage.min(self.theirs.most());
+        while left > 0 && self.open.len() < 4 * MOST_HITS {
+            let damage = left.min(MOST_A_HIT);
+            left -= damage;
             self.made += 1;
-            self.open.push_back(Hit { seq: self.made, life: self.theirs.life, damage: damage.min(MOST_A_HIT) });
+            self.open.push_back(Hit { seq: self.made, life: self.theirs.life, damage });
         }
     }
 
@@ -155,21 +164,65 @@ impl Exchange {
             if h.seq > self.got {
                 self.got = h.seq;
                 if mine.pvp && p.life.pvp && h.life == mine.life && mine.health > 0 {
-                    damage += self.allow(now, h.damage);
+                    damage += self.allow(now, h.damage, mine.most());
                 }
             }
         }
         damage
     }
 
-    fn allow(&mut self, now: f64, damage: u16) -> u16 {
+    fn allow(&mut self, now: f64, damage: u16, most: u16) -> u16 {
         self.taken.retain(|(at, _)| now - at < 1000.0);
         let sum: u16 = self.taken.iter().map(|t| t.1).sum();
-        let damage = damage.min(MOST_A_HIT).min(MOST_A_SECOND - sum);
+        let damage = damage.min(MOST_A_HIT).min(most.saturating_sub(sum));
         if damage > 0 {
             self.taken.push_back((now, damage));
         }
         damage
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cause {
+    Ours,
+    Others,
+    Nobody,
+    Unknown,
+}
+
+fn cause(culprits: Option<&[usize]>, ours: &[usize]) -> Cause {
+    match culprits {
+        None => Cause::Unknown,
+        Some([]) => Cause::Nobody,
+        Some(c) if c.iter().any(|c| ours.contains(c)) => Cause::Ours,
+        Some(_) => Cause::Others,
+    }
+}
+
+#[derive(Default)]
+struct Blame {
+    at: Option<f64>,
+    proven: bool,
+}
+
+impl Blame {
+    fn share(&mut self, now: f64, cause: Cause, lost: u16, attacked: bool, health: u16) -> u16 {
+        if cause == Cause::Ours {
+            (self.at, self.proven) = (Some(now), true);
+        }
+        if lost == 0 {
+            return 0;
+        }
+        let ours = self.at.is_some_and(|t| now - t < SOON_MS);
+        if cause != Cause::Ours {
+            self.at = None;
+        }
+        match cause {
+            Cause::Ours => lost,
+            Cause::Others => 0,
+            Cause::Nobody if self.proven => if ours { lost } else { 0 },
+            Cause::Nobody | Cause::Unknown => if attacked { lost.min(MOST_A_HIT).min(health.saturating_sub(1)) } else { 0 },
+        }
     }
 }
 
@@ -234,7 +287,7 @@ impl Stand {
                 call("SET_ENTITY_CAN_BE_DAMAGED_BY_RELATIONSHIP_GROUP", &[e.lo, e.hi, 1, group]);
             }
         }
-        if !self.braced && !self.loose && !game::limp(e) {
+        if !self.braced && !self.loose && !game::limp(e) && !game::blind() {
             switch(e, "SET_PED_CAN_RAGDOLL", false);
             self.braced = true;
         }
@@ -277,6 +330,8 @@ pub struct Vitals {
     sent: Option<(f64, Life)>,
     owed: (f64, u16),
     attacked_at: f64,
+    drove: Option<(Entity, f64)>,
+    blame: Blame,
     stand: Stand,
     hurting: Hurt,
     started: u32,
@@ -290,7 +345,7 @@ impl Default for Vitals {
     fn default() -> Self {
         Vitals {
             talk: Exchange::new(RandomState::new().build_hasher().finish() as u32), mine: Life::default(), dead: false, sent: None,
-            owed: (0.0, 0), attacked_at: f64::MIN, stand: Stand::default(), hurting: Hurt::default(), started: 0, testing: false, dealt: 0, hurt: 0, ignored: 0,
+            owed: (0.0, 0), attacked_at: f64::MIN, drove: None, blame: Blame::default(), stand: Stand::default(), hurting: Hurt::default(), started: 0, testing: false, dealt: 0, hurt: 0, ignored: 0,
         }
     }
 }
@@ -351,6 +406,9 @@ impl Vitals {
         self.take_damage(now, me);
         if self.pvp_on() && attacking(me) {
             self.attacked_at = now;
+        }
+        if self.pvp_on() && let Some((car, _)) = game::ride(me).filter(|r| r.1 == game::DRIVER) {
+            self.drove = Some((car, now));
         }
         let Some(e) = character.filter(|e| game::alive(*e)) else {
             self.stand = Stand::default();
@@ -427,26 +485,36 @@ impl Vitals {
             return;
         }
         let health = game::health(me);
-        if health > 0 && !game::dead(me) {
+        if health > 0 && !game::dead(me) && !game::blind() {
             set_health(me, health.saturating_sub(damage));
             self.hurt += u32::from(damage);
         }
     }
 
     fn read_damage(&mut self, now: f64, me: Entity, e: Entity, down: bool) {
-        let left = if down { 0 } else { game::health(e) };
+        let left = if down && game::dead(e) { 0 } else { game::health(e) };
         let lost = self.stand.full.saturating_sub(left);
         self.stand.full = self.stand.full.max(left);
-        if lost == 0 {
+        let by = crate::world::hurt_by(e);
+        let why = cause(by.as_deref(), &if by.as_ref().is_some_and(|b| !b.is_empty()) { hands(me, still_theirs(self.drove, now), e) } else { Vec::new() });
+        let attacked = now - self.attacked_at < OURS_MS;
+        let health = self.talk.theirs.health.saturating_sub(self.talk.open.iter().fold(0, |sum, h| h.damage.saturating_add(sum)));
+        let told = self.blame.share(now, why, lost, attacked, health);
+        if lost == 0 && !down {
+            if why == Cause::Ours {
+                forget_damage(e);
+            }
             return;
         }
-        if now - self.attacked_at < OURS_MS || driving(me) {
-            self.dealt += u32::from(lost.min(MOST_A_HIT));
+        if told > 0 {
+            self.dealt += u32::from(told.min(self.talk.theirs.most()));
             if !self.testing {
-                self.talk.hit(lost);
+                self.talk.hit(told);
             }
-        } else {
-            self.ignored += u32::from(lost);
+        }
+        if told < lost {
+            self.ignored += u32::from(lost - told);
+            crate::arms::told("friend's character hurt, not counted as this player's", &format!("{why:?}, just after our shot {attacked}"));
         }
         if down {
             self.stand.open = None;
@@ -512,11 +580,19 @@ impl Vitals {
         }
     }
 
+    pub fn parted(&mut self) {
+        self.talk.open.clear();
+        self.talk.gone.clear();
+        self.owed.1 = 0;
+        self.mine.life = self.mine.life.wrapping_add(1);
+    }
+
     pub fn stop(&mut self) {
         if let Some(e) = self.stand.entity.filter(|e| game::alive(*e)) {
             self.stand.protect(e);
         }
-        *self = Vitals { mine: self.mine, dead: self.dead, ..Vitals::default() };
+        let blame = Blame { proven: self.blame.proven, ..Blame::default() };
+        *self = Vitals { mine: self.mine, dead: self.dead, blame, ..Vitals::default() };
     }
 
     pub fn status(&self) -> String {
@@ -554,8 +630,13 @@ fn attacking(me: Entity) -> bool {
     ["IS_PED_SHOOTING", "IS_PED_IN_MELEE_COMBAT"].iter().any(|n| exists(n) && game::yes(call(n, &[me.lo, me.hi])))
 }
 
-fn driving(me: Entity) -> bool {
-    game::ride(me).is_some_and(|(_, seat)| seat == game::DRIVER)
+fn still_theirs(drove: Option<(Entity, f64)>, now: f64) -> Option<Entity> {
+    drove.filter(|d| now - d.1 < LEFT_CAR_MS).map(|d| d.0)
+}
+
+fn hands(me: Entity, car: Option<Entity>, e: Entity) -> Vec<usize> {
+    let car = car.filter(|c| game::alive(*c) && game::ride(e).is_none_or(|r| r.0 != *c));
+    [Some(me), car].into_iter().flatten().filter_map(crate::world::place_of).collect()
 }
 
 fn close(e: Entity) -> bool {
@@ -680,9 +761,9 @@ mod tests {
     fn only_so_much_damage_a_hit_and_a_second() {
         let (mut a, mut b) = pair();
         a.hit(5000);
-        assert_eq!(b.hear(0.0, &a.packet(UP), UP), MOST_A_HIT);
+        assert_eq!(b.hear(0.0, &a.packet(UP), UP), MOST_A_SECOND);
         (0..10).for_each(|_| a.hit(100));
-        assert_eq!(b.hear(100.0, &a.packet(UP), UP), MOST_A_SECOND - MOST_A_HIT);
+        assert_eq!(b.hear(100.0, &a.packet(UP), UP), 0);
         // What was over the limit is gone, not saved up.
         assert_eq!(b.hear(5000.0, &a.packet(UP), UP), 0);
         a.hit(7);
@@ -694,6 +775,174 @@ mod tests {
             sum += b.hear(5100.0, &p, UP);
         }
         assert_eq!(sum, MOST_A_SECOND - 7);
+    }
+
+    #[derive(Default)]
+    struct Released { got: u32, taken: Vec<(f64, u16)> }
+    impl Released {
+        fn hear(&mut self, now: f64, p: &Packet) -> u16 {
+            assert!(p.hits.len() <= 16 && p.hits.iter().all(|h| (1..=150).contains(&h.damage)), "0.3.6 refuses {p:?}");
+            assert!(p.hits.windows(2).all(|w| w[0].seq < w[1].seq));
+            let mut damage = 0;
+            for h in p.hits.iter().filter(|h| h.seq > self.got) {
+                self.taken.retain(|t| now - t.0 < 1000.0);
+                let d = h.damage.min(300 - self.taken.iter().map(|t| t.1).sum::<u16>());
+                self.taken.push((now, d));
+                damage += d;
+            }
+            self.got = p.hits.last().map_or(self.got, |h| self.got.max(h.seq));
+            damage
+        }
+    }
+
+    #[test]
+    fn a_blow_that_kills_gets_through_whole_here_and_in_the_released_version() {
+        for (max, blow, new, old) in [(170, 150, 150, 150), (170, 170, 170, 170), (200, 200, 200, 200), (170, 400, 300, 300), (400, 400, 400, 300), (170, 5000, 300, 300), (900, 5000, 900, 300)] {
+            let theirs = Life { health: max, max, ..UP };
+            let (mut a, mut b) = pair();
+            a.hear(0.0, &b.packet(theirs), UP);
+            a.hit(blow);
+            let p = Packet::decode(&a.packet(UP).encode()).expect("fit to send");
+            assert_eq!(Released::default().hear(0.0, &p), old, "{blow} of {max}, 0.3.6");
+            assert_eq!(b.hear(0.0, &p, theirs), new, "{blow} of {max}");
+            assert!(new >= blow.min(max) && old >= blow.min(max).min(300), "as dead as they should be");
+            assert_eq!(b.hear(2000.0, &a.packet(UP), theirs), 0);
+            a.hear(2000.0, &b.packet(theirs), UP);
+            assert!(a.open.is_empty());
+        }
+        let theirs = |health| Life { health, max: 400, ..UP };
+        let (mut a, mut b) = pair();
+        a.hear(0.0, &b.packet(theirs(400)), UP);
+        a.hit(250);
+        assert_eq!(b.hear(0.0, &a.packet(UP), theirs(400)), 250);
+        a.hit(200);
+        assert!(b.hear(100.0, &a.packet(UP), theirs(150)) >= 150);
+        a.hear(0.0, &b.packet(Life { health: u16::MAX, max: u16::MAX, ..UP }), UP);
+        a.open.clear();
+        a.hit(u16::MAX);
+        assert_eq!(a.open.len(), MOST_HITS);
+        (0..10).for_each(|_| a.hit(u16::MAX));
+        assert_eq!(a.open.len(), 4 * MOST_HITS);
+        assert!(a.open.iter().zip(a.open.iter().skip(1)).all(|(x, y)| y.seq == x.seq + 1));
+        assert_eq!(b.allow(200.0, 100, 300), 0);
+    }
+
+    #[test]
+    fn big_blows_land_exactly_once_on_a_bad_line_in_both_versions() {
+        for seed in 0..60 {
+            let (mut a, mut b) = pair();
+            let (mut old, mut dice, mut air) = (Released::default(), Dice(seed), Vec::new());
+            let (mut dealt, mut taken, mut taken_old) = (0u32, 0u32, 0u32);
+            for round in 0..900 {
+                let now = f64::from(round) * 200.0;
+                // One blow every ten seconds, so that the limit for a second isn't in it.
+                if round < 800 && round % 50 == 0 {
+                    let damage = [170, 200, 300][dice.roll(3) as usize];
+                    dealt += u32::from(damage);
+                    a.hit(damage);
+                }
+                for (to_b, p) in [(true, a.packet(UP)), (false, b.packet(UP))] {
+                    for _ in 0..[0, 0, 0, 0, 1, 2][dice.roll(6) as usize] {
+                        air.push((to_b, p.encode()));
+                    }
+                }
+                while air.len() > 3 || (round >= 800 && !air.is_empty()) {
+                    let (to_b, p) = air.swap_remove(dice.roll(air.len() as u64) as usize);
+                    let p = Packet::decode(&p).unwrap();
+                    if to_b {
+                        taken += u32::from(b.hear(now, &p, UP));
+                        taken_old += u32::from(old.hear(now, &p));
+                    } else {
+                        a.hear(now, &p, UP);
+                    }
+                }
+            }
+            assert_eq!((taken, taken_old), (dealt, dealt), "seed {seed}");
+            assert!(a.open.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_what_this_player_did_to_the_character_is_told() {
+        const ME: usize = 0x1000;
+        const MY_CAR: usize = 0x2000;
+        const PASSING: usize = 0x3000;
+        let ours = [ME, MY_CAR];
+        for (by, attacked, all, some) in [
+            (Some(vec![]), true, 0, 0),                  // it fell, though we are shooting
+            (Some(vec![]), false, 0, 0),
+            (Some(vec![PASSING]), true, 0, 0),           // bumped by a car, though we are shooting
+            (Some(vec![PASSING]), false, 0, 0),
+            (Some(vec![ME]), true, 5000, 40),
+            (Some(vec![ME]), false, 5000, 40),           // a bomb of ours going off later
+            (Some(vec![MY_CAR]), false, 5000, 40),
+            (Some(vec![PASSING, ME]), true, 5000, 40),
+            (None, false, 0, 0),
+            (None, true, 99, 40),                        // the friend has 100 left: it doesn't kill
+        ] {
+            for (lost, told) in [(5000, all), (40, some)] {
+                let mut b = Blame { proven: true, ..Blame::default() };
+                assert_eq!(b.share(0.0, cause(by.as_deref(), &ours), lost, attacked, 100), told, "{by:?} {attacked} {lost}");
+            }
+        }
+        let mut b = Blame::default();
+        assert_eq!(b.share(0.0, Cause::Ours, 0, true, 100), 0);
+        assert_eq!(b.share(50.0, Cause::Nobody, 30, true, 100), 30);
+        assert_eq!(b.share(60.0, Cause::Nobody, 500, true, 100), 0);
+        assert_eq!(b.share(70.0, Cause::Ours, 0, true, 100), 0);
+        assert_eq!(b.share(900.0, Cause::Nobody, 500, true, 100), 0);
+        assert_eq!(Blame::default().share(0.0, Cause::Unknown, 5000, true, 0), 0);
+        let mut b = Blame::default();
+        assert_eq!([(0.0, Cause::Ours), (16.0, Cause::Ours), (33.0, Cause::Nobody), (50.0, Cause::Nobody)].map(|(t, c)| b.share(t, c, 30, true, 100)), [30, 30, 30, 0]);
+        assert_eq!([(100.0, Cause::Ours), (116.0, Cause::Others), (133.0, Cause::Nobody)].map(|(t, c)| b.share(t, c, 30, true, 100)), [30, 0, 0]);
+        let mut b = Blame::default();
+        assert_eq!([(true, 5000), (true, 40), (false, 40)].map(|(shot, lost)| b.share(0.0, Cause::Nobody, lost, shot, 100)), [99, 40, 0]);
+        assert_eq!(b.share(0.0, Cause::Nobody, 5000, true, 500), MOST_A_HIT);
+        assert_eq!(b.share(0.0, Cause::Others, 40, true, 100), 0);
+        b.share(10.0, Cause::Ours, 40, true, 100);
+        assert_eq!(b.share(500.0, Cause::Nobody, 40, true, 100), 0);
+        let mut v = Vitals { blame: b, ..Vitals::default() };
+        v.stop();
+        assert!(v.blame.proven && v.blame.at.is_none());
+    }
+
+    #[test]
+    fn a_car_just_jumped_out_of_is_still_this_players() {
+        let car = Entity { lo: 5, hi: 6 };
+        assert_eq!(still_theirs(Some((car, 1000.0)), 1000.0), Some(car));
+        assert_eq!(still_theirs(Some((car, 1000.0)), 3900.0), Some(car));
+        assert_eq!(still_theirs(Some((car, 1000.0)), 4000.0), None);
+        assert_eq!(still_theirs(None, 0.0), None);
+    }
+
+    #[test]
+    fn a_blow_stored_through_a_broken_line_hurts_nobody_on_coming_back() {
+        let game = || {
+            let mut v = Vitals::default();
+            v.see_me(false, 170, 170);
+            v
+        };
+        let (mut a, mut b) = (game(), game());
+        let meet = |a: &mut Vitals, b: &mut Vitals, now: f64| {
+            for i in 0..4 {
+                let now = now + f64::from(i) * 600.0;
+                if let Some(p) = a.outgoing(now, None, true) { b.hear(now, &p); }
+                if let Some(p) = b.outgoing(now, None, true) { a.hear(now, &p); }
+            }
+            b.owed_at(now + 1800.0)
+        };
+        assert_eq!(meet(&mut a, &mut b, 0.0), 0);
+        a.talk.hit(400);
+        (a.parted(), b.parted());
+        assert_eq!((a.talk.open.len(), meet(&mut a, &mut b, 20_000.0)), (0, 0));
+        a.talk.hit(400);
+        b.parted();
+        assert_eq!(meet(&mut a, &mut b, 40_000.0), 0);
+        assert!(a.talk.open.is_empty(), "confirmed, so it isn't said for ever");
+        a.talk.hit(150);
+        let p = a.outgoing(60_000.0, None, true).unwrap();
+        b.hear(60_000.0, &p);
+        assert_eq!(b.owed_at(60_000.0), 150);
     }
 
     #[test]

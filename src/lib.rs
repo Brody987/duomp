@@ -17,10 +17,14 @@ mod mark;
 #[cfg(windows)]
 mod race;
 #[cfg(windows)]
+pub mod referee;
+#[cfg(windows)]
 #[cfg(windows)]
 mod cars;
 #[cfg(windows)]
 mod damage;
+#[cfg(windows)]
+mod doors;
 #[cfg(windows)]
 mod boot;
 #[cfg(windows)]
@@ -32,6 +36,8 @@ mod dev;
 mod emotes;
 #[cfg(windows)]
 mod exact;
+#[cfg(windows)]
+mod safely;
 #[cfg(windows)]
 mod starts;
 #[cfg(windows)]
@@ -45,6 +51,12 @@ mod outfits;
 #[cfg(windows)]
 mod menu;
 #[cfg(windows)]
+mod missions;
+#[cfg(windows)]
+pub mod looks;
+#[cfg(windows)]
+mod presets;
+#[cfg(windows)]
 pub mod people;
 pub mod police;
 #[cfg(windows)]
@@ -54,9 +66,13 @@ mod others;
 #[cfg(windows)]
 mod pause;
 #[cfg(windows)]
+mod travel;
+#[cfg(windows)]
 mod plugin;
 #[cfg(windows)]
 mod story;
+#[cfg(windows)]
+mod unpaused;
 #[cfg(windows)]
 pub mod update;
 #[cfg(windows)]
@@ -69,10 +85,16 @@ mod vitals;
 #[cfg(windows)]
 mod weather;
 #[cfg(windows)]
+mod wine;
+#[cfg(windows)]
 mod world;
 #[cfg(windows)]
 mod seats;
 #[cfg(windows)]
 mod signals;
+#[cfg(windows)]
+mod spent;
+#[cfg(windows)]
+mod turns;
 #[cfg(windows)]
 mod patch;

@@ -5,6 +5,7 @@ const SHOWN_MS: f64 = 12_000.0;
 const TIMES: u8 = 4;
 const EVERY_MS: f64 = 150.0;
 const APART_MS: f64 = 700.0;
+const AGAIN_MS: f64 = 5000.0;
 const FARTHEST: f32 = 150.0;
 
 pub struct Shown {
@@ -18,7 +19,7 @@ pub struct Marks {
     count: u8,
     set_at: Option<f64>,
     said: (u8, f64),
-    heard: Option<u8>,
+    heard: Option<(u8, f64)>,
     pub mine: Option<Shown>,
     pub theirs: Option<Shown>,
 }
@@ -49,10 +50,10 @@ impl Marks {
         let [count, spot @ ..] = rest else { return Some(false) };
         let Ok(b) = <[u8; 12]>::try_from(spot) else { return Some(false) };
         let at: [f32; 3] = std::array::from_fn(|i| f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]));
-        if self.heard == Some(*count) || !at.iter().all(|v| v.abs() <= 50_000.0) {
+        if self.heard.is_some_and(|h| h.0 == *count && now - h.1 < AGAIN_MS) || !at.iter().all(|v| v.abs() <= 50_000.0) {
             return Some(false);
         }
-        self.heard = Some(*count);
+        self.heard = Some((*count, now));
         self.theirs = Some(Shown { at, mine: false, until: now + SHOWN_MS });
         Some(true)
     }
@@ -93,6 +94,17 @@ mod tests {
         assert_eq!(b.shown(60_000.0).count(), 0, "gone after a while");
         assert!(a.set(5000.0, [4.0; 3]));
         assert_eq!(b.hear(5000.0, &a.outgoing(5000.0).unwrap()), Some(true));
+    }
+
+    #[test]
+    fn the_first_mark_of_a_friend_who_started_again_is_seen() {
+        let mut b = Marks::default();
+        for now in [0.0, 60_000.0] {
+            let mut a = Marks::default();
+            a.set(now, [1.0; 3]);
+            let p = a.outgoing(now).unwrap();
+            assert_eq!([0.0, 150.0, 450.0].map(|t| b.hear(now + t, &p)), [Some(true), Some(false), Some(false)]);
+        }
     }
 
     #[test]

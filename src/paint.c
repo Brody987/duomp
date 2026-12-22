@@ -72,6 +72,18 @@ int paint_read(byte_t *base, const Ref *who, U *pairs, U capacity) {
     } __except(EXCEPTION_EXECUTE_HANDLER) { return -1; }
 }
 
+// The kit and the preset the car was made with (FasterMP, paint_factory.rs, GPL-3.0-or-later). 0 while it has
+// no parts yet or none at all.
+int paint_kit(byte_t *base, const Ref *who, U *kit_and_preset) {
+    __try {
+        byte_t *parts = parts_of(base, who);
+        if (!parts || !*(U *)(parts + 0x304)) return 0;
+        kit_and_preset[0] = *(U *)(parts + 0x2E0);
+        kit_and_preset[1] = *(U *)(parts + 0x2E4);
+        return 1;
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+
 static int full(const byte_t *waiting) { return waiting && *(const U *)(waiting + 0xC) >= MOST_WAITING; }
 
 // 1 given to the game, 0 not now, -1 disable for the session.

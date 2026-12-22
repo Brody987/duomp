@@ -95,7 +95,7 @@ pub fn insides(e: Entity) -> String {
     };
     let Some(base) = crate::boot::game().map(|g| g.0 as usize) else { return String::new() };
     // SAFETY: test builds only: the game's own look-up, for anything there is.
-    let at = unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(*const Entity) -> usize>(base + 0x35_0170)(&e) };
+    let at = unsafe { crate::safely::call("a test's look-up", base + 0x35_0170, [&raw const e as u64]) }.unwrap_or(0) as usize;
     let word = |at: usize| read(at, 8).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()) as usize);
     if at == 0 {
         return "no object".into();
@@ -302,9 +302,8 @@ pub fn obey(order: &str, me: Entity) {
         ("code", _) => {
             let Some(base) = crate::world::base() else { return };
             let friend = FRIEND.lock().unwrap_or_else(|e| e.into_inner()).filter(|e| game::alive(*e));
-            type Any = unsafe extern "C" fn(u64, u64, u64, u64) -> u64;
             // SAFETY: test builds only, for this one build of the game, on its own thread.
-            let run = |rva: usize, a: [u64; 4]| unsafe { std::mem::transmute::<usize, Any>(base + rva)(a[0], a[1], a[2], a[3]) };
+            let run = |rva: usize, a: [u64; 4]| unsafe { crate::safely::call("a test's own call", base + rva, a) }.unwrap_or(0);
             let hex = |w: &str| u64::from_str_radix(w.trim_start_matches("0x"), 16).unwrap_or(0);
             let (mut a, mut n, mut off) = ([0u64; 4], 0, None);
             for w in &words[2..] {

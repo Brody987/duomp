@@ -1,8 +1,12 @@
 use std::collections::VecDeque;
+use std::sync::atomic::Ordering::Relaxed;
 
 use crate::game::{self, Entity, call, exists, f as float, unf, xy, yes};
 use crate::motion::{Push, chase, distance, wrap};
 use crate::state::{self, State};
+
+mod known;
+pub mod scenes;
 
 pub const TAG: u8 = 6;
 const SIZE: usize = 28;
@@ -205,6 +209,7 @@ pub struct Reader {
     looked_at: f64,
     down: Option<f64>,
     cover: Option<f64>,
+    spot: scenes::Probe,
     told: Action,
 }
 
@@ -227,7 +232,12 @@ impl Reader {
             return Moves { action: if aim { A::Aim } else { A::None }, ..same };
         }
         let jumping = game::jumping(me);
-        let scenario = scenario(me);
+        let scenario = if SHARE_SCENES.load(Relaxed) && exists("IS_PED_USING_SCENARIO_HASH") {
+            let uses = |k: u32| yes(call("IS_PED_USING_SCENARIO_HASH", &[me.lo, me.hi, k.into()]));
+            self.spot.step(now, game::in_scene(me), scenario(me), uses)
+        } else {
+            scenario(me)
+        };
         self.tall = tall(me);
         let seen = Seen {
             ragdoll: lasts(&mut self.down, is("IS_PED_RAGDOLL", me), now, 100.0),
@@ -675,9 +685,101 @@ pub struct Player {
     limp_at: f64,
     no_cover: bool,
     pub hands_off: bool,
+    scene_of: scenes::Scene,
+    taken: bool,
+    for_scene: bool,
+    why_at: f64,
+}
+
+fn scene_wanted(on: bool, friend: Option<&State>, m: &Moves) -> Option<scenes::Want> {
+    let f = friend.filter(|f| on && f.flags & (state::DEAD | state::IN_VEHICLE | state::JUMPING) == 0 && f.vel[0].hypot(f.vel[1]) < 0.5)?;
+    let kind = match m.action {
+        A::Scenario => m.scenario,
+        A::Phone => name("stand_cellphone"),
+        _ => return None,
+    };
+    scenes::known(kind).then_some(scenes::Want { kind, at: f.pos })
 }
 
 impl Player {
+    pub fn scene(&mut self, now: f64, e: Entity, me: Entity, friend: Option<&State>, m: &Moves, settled: bool) -> bool {
+        let want = scene_wanted(SHARE_SCENES.load(Relaxed), friend, m);
+        (self.for_scene, self.taken) = (want.is_some(), false);
+        if want.is_none() && self.scene_of.idle() {
+            if SHARE_SCENES.load(Relaxed) && m.action == A::Scenario && !scenes::known(m.scenario) && now - self.why_at > 3000.0 {
+                self.why_at = now;
+                crate::arms::told("scene not known here", &format!("{:08X}", m.scenario));
+            }
+            return false;
+        }
+        self.meet(now, e);
+        self.for_scene = want.is_some();
+        let here = game::position(e);
+        let off = friend.map_or(0.0, |f| distance(here, f.pos));
+        let (dead, down, active) = (game::dead(e), game::down(e), game::in_scene(e) || is_now("IS_PED_EXITING_SCENARIO", e));
+        let free = !active && !down && !dead && game::steady(e) && !game::in_vehicle(e);
+        let calm = self.show.act == A::None && self.show.leaving.is_none() && !self.show.fell && self.loading.is_none() && self.pending == 0;
+        let on_the_ground = || !["IS_ENTITY_IN_AIR", "IS_PED_FALLING", "IS_PED_SWIMMING"].into_iter().any(|n| is(n, e));
+        let seen = scenes::Seen {
+            still: game::still(e),
+            active,
+            free,
+            down,
+            dead,
+            fit: (settled || self.scene_of.ready()) && free && calm && on_the_ground() && held(e) == 0 && game::entering(e).is_none()
+                && crate::world::movements_left().is_none_or(|n| n > 100),
+            off,
+            range: distance(here, game::position(me)),
+            hurry: friend.is_some_and(|f| f.flags & (state::DEAD | state::IN_VEHICLE) != 0 || f.vel[0].hypot(f.vel[1]) > 1.0),
+        };
+        let (order, taken) = self.scene_of.step(now, want, &seen, &mut BAD_SCENES.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(said) = self.scene_of.said.take() {
+            game::note(&format!("{said} (character {:X}, {off:.1} m from them, {:.0} m away)", e.lo, seen.range));
+        }
+        match order {
+            scenes::Order::Begin { kind, spot } => {
+                if let Some(f) = friend {
+                    if wrap(f.heading - game::heading(e)).abs() > 0.1 {
+                        game::face(e, f.heading);
+                    }
+                    game::nothing_more(e);
+                    if spot { game::use_spot(e, kind, f.pos) } else { game::start_scene(e, kind) }
+                }
+            }
+            scenes::Order::End => game::leave_scene(e),
+            scenes::Order::Replace | scenes::Order::None => {}
+        }
+        if taken {
+            crate::arms::keep(e);
+            fresh(&mut self.shots, m.shots);
+            fresh(&mut self.reloads, m.reloads);
+            (self.aimed, self.leaning, self.catching, self.no_cover) = (None, None, false, false);
+            self.doing = "in a scene";
+        }
+        if !taken && now - self.why_at > 3000.0 {
+            self.why_at = now;
+            crate::arms::told("scene waits", &format!("{want:08X?}, left standing {settled}, calm {calm}, on the ground {}, holds {:08X}, {off:.1} m from them, {seen:?}", on_the_ground(), held(e)));
+        }
+        (self.hands_off, self.taken) = (taken, taken);
+        taken
+    }
+
+    pub fn in_scene(&self) -> bool {
+        !self.scene_of.idle()
+    }
+
+    pub fn untouchable(&self) -> bool {
+        self.taken || self.in_scene()
+    }
+
+    pub fn before_scene(&self) -> bool {
+        self.scene_of.ready()
+    }
+
+    pub fn scene_stuck(&self) -> bool {
+        self.scene_of.stuck()
+    }
+
     pub fn apply(&mut self, now: f64, dt: f32, e: Entity, friend: &State, m: &Moves) -> Control {
         self.meet(now, e);
         self.leaning = None;
@@ -737,8 +839,8 @@ impl Player {
         if self.catching {
             self.aimed = None;
         }
-        if matches!(self.show.act, A::None | A::Crouch | A::Cover | A::Aim | A::Melee) && self.show.leaving.is_none() && want == m.action {
-            self.hold(now, e, m.weapon);
+        if matches!(self.show.act, A::None | A::Crouch | A::Cover | A::Aim | A::Melee) && self.show.leaving.is_none() && (want == m.action || self.for_scene) {
+            self.hold(now, e, if self.for_scene { 0 } else { m.weapon });
             if reload && self.armed(e, m.weapon) {
                 self.loading = Some(Loading { since: now, ..Loading::default() });
                 empty_and_load(e);
@@ -1001,6 +1103,9 @@ pub static FIRED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 
 pub static FORCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+pub static SHARE_SCENES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BAD_SCENES: std::sync::Mutex<scenes::Bad> = std::sync::Mutex::new(scenes::Bad::new());
+
 fn pose(e: Entity, state: u32) {
     if !FORCE.load(std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -1071,6 +1176,25 @@ mod tests {
             assert_eq!(p, p.plain());
             assert!(!matches!(p, A::Ladder | A::SkyDive | A::Parachute | A::Scenario | A::Phone), "{a:?}");
             assert!(!a.carried() || p.carried(), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn only_someone_standing_there_in_a_known_scene_is_shown_in_one() {
+        let f = State { pos: [1.0, 2.0, 3.0], ..State::default() };
+        let seat = Moves { scenario: 0xA1D7_7BBF, ..M };
+        let kind = |on, f: Option<&State>, m: &Moves| scene_wanted(on, f, m).map(|w| w.kind);
+        assert_eq!(scene_wanted(true, Some(&f), &seat), Some(scenes::Want { kind: 0xA1D7_7BBF, at: f.pos }));
+        assert_eq!(kind(true, Some(&f), &Moves { action: A::Phone, ..M }), Some(name("stand_cellphone")));
+        assert_eq!((kind(false, Some(&f), &seat), kind(true, None, &seat), kind(true, Some(&f), &M)), (None, None, None));
+        for flag in [state::DEAD, state::IN_VEHICLE, state::JUMPING] {
+            assert_eq!(kind(true, Some(&State { flags: flag, ..f.clone() }), &seat), None);
+        }
+        for speed in [1.0, f32::NAN] {
+            assert_eq!(kind(true, Some(&State { vel: [speed, 0.0, 0.0], ..f.clone() }), &seat), None);
+        }
+        for action in ALL.into_iter().filter(|a| !matches!(a, A::Scenario | A::Phone)) {
+            assert_eq!(kind(true, Some(&f), &Moves { action, ..seat }), None);
         }
     }
 

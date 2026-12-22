@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::body::Body;
+use crate::body::{Body, Look};
 use crate::cars::Bin;
 use crate::emotes;
 use crate::game::{self, Entity};
@@ -19,7 +19,38 @@ pub struct Other {
     map: Map,
     pub name: Option<String>,
     heard_at: f64,
-    again_at: f64,
+    again: Again,
+}
+
+#[derive(Default)]
+struct Again {
+    last: Option<f64>,
+    wait: f64,
+}
+
+impl Again {
+    const LEAST_MS: f64 = 3000.0;
+    const MOST_MS: f64 = 12_000.0;
+
+    fn due(&mut self, now: f64, lost: bool) -> bool {
+        let gone = self.last.map_or(f64::MAX, |t| now - t);
+        if gone < if lost { self.wait } else { Self::LEAST_MS } {
+            return false;
+        }
+        self.wait = if lost && gone < self.wait * 2.0 { (self.wait * 2.0).min(Self::MOST_MS) } else { Self::LEAST_MS };
+        self.last = Some(now);
+        true
+    }
+}
+
+const TOUCH: f32 = 3.0;
+
+fn touching(all: &[(Entity, [f32; 3])]) -> Vec<(Entity, Entity)> {
+    let near = |(i, a): (usize, &(Entity, [f32; 3]))| {
+        let a = *a;
+        all[i + 1..].iter().filter(move |b| crate::motion::distance(a.1, b.1) < TOUCH).map(move |b| (a.0, b.0)).collect::<Vec<_>>()
+    };
+    all.iter().enumerate().flat_map(near).collect()
 }
 
 #[derive(Default)]
@@ -43,7 +74,7 @@ impl Others {
         for s in wanted {
             self.players.entry(s.id).or_insert_with(|| {
                 log(&format!("others: player {} (serial {}) is shown here", s.id, s.serial));
-                Other { serial: s.serial, ..Other::default() }
+                Other { serial: s.serial, body: Body::of_another(), ..Other::default() }
             });
         }
     }
@@ -80,6 +111,10 @@ impl Others {
         self.players.get(&id).and_then(|o| o.name.clone())
     }
 
+    pub fn look_of(&self, id: Id) -> Look {
+        self.players.get(&id).map(|o| o.body.look).unwrap_or_default()
+    }
+
     pub fn entities(&self) -> Vec<Entity> {
         self.players.values().filter_map(|o| o.body.entity).collect()
     }
@@ -88,21 +123,21 @@ impl Others {
         self.players.values().any(|o| o.body.busy())
     }
 
-    pub fn run(&mut self, now: f64, me: Entity, still: bool, bin: &mut Bin, log: &dyn Fn(&str)) {
+    pub fn run(&mut self, now: f64, me: Entity, friend: Option<Entity>, still: bool, bin: &mut Bin, log: &dyn Fn(&str)) {
         if still {
             return;
         }
-        let mut on_foot = Vec::new();
+        let (mut on_foot, mut standing) = (Vec::new(), Vec::new());
         for (id, o) in &mut self.players {
             let them = o.track.now(now).filter(|_| now - o.heard_at < 4000.0);
-            if (o.body.stray(them.as_ref()) || o.body.lost) && now >= o.again_at {
-                o.again_at = now + 3000.0;
-                log(&format!("others: player {id}'s character made again (lost {})", o.body.lost));
-                let mut old = std::mem::take(&mut o.body);
-                old.drop_making();
-                o.body.jumps = old.jumps + u32::from(old.lost);
+            if (o.body.stray(them.as_ref()) || o.body.lost) && o.again.due(now, o.body.lost) {
+                log(&format!("others: player {id}'s character made again (lost {}: {})", o.body.lost, o.body.doing));
+                let old = o.body.start_over();
                 old.entity.into_iter().for_each(|e| bin.add(e, false));
                 self.remade += 1;
+            }
+            if o.body.entity.is_none() && !o.body.busy() && them.as_ref().is_some_and(|f| f.flags & state::IN_VEHICLE != 0) {
+                continue;
             }
             let stale = o.track.stale(now);
             let m = them.as_ref().filter(|_| !stale).map_or_else(Moves::default, |f| o.feed.at(f.time));
@@ -110,13 +145,21 @@ impl Others {
             o.body.drive(now, me, them.as_ref(), None, down, &m, o.track.latest().filter(|_| !stale));
             if let Some(e) = o.body.entity.filter(|e| o.body.shown() && !game::in_vehicle(*e)) {
                 on_foot.extend(crate::world::place_of(e));
+                standing.push((e, game::position(e)));
             }
         }
+        if !standing.is_empty() {
+            standing.extend(friend.filter(|e| game::alive(*e) && !game::in_vehicle(*e)).map(|e| (e, game::position(e))));
+        }
+        touching(&standing).into_iter().for_each(|(a, b)| game::pass_through(a, b));
         crate::patch::others(&on_foot);
     }
 
     pub fn shown(&self, now: f64) -> Vec<State> {
-        self.players.values().filter(|o| now - o.heard_at < 4000.0).filter_map(|o| o.track.now(now)).collect()
+        self.shown_as(now).into_iter().map(|o| o.1).collect()
+    }
+    pub fn shown_as(&self, now: f64) -> Vec<(Id, State)> {
+        self.players.iter().filter(|(_, o)| now - o.heard_at < 4000.0).filter_map(|(id, o)| Some((*id, o.track.now(now)?))).collect()
     }
 
     pub fn blips(&mut self, now: f64, on: bool, ready: bool) {
@@ -129,5 +172,32 @@ impl Others {
     pub fn line(&self) -> String {
         let each: Vec<String> = self.players.iter().map(|(id, o)| format!("{id}:{}:{}", o.name.as_deref().unwrap_or("?"), o.body.doing)).collect();
         format!("others {} [{}] heard {} remade {}", self.players.len(), each.join(", "), self.heard, self.remade)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_that_is_lost_again_and_again_is_made_less_and_less_often() {
+        let (mut a, mut times) = (Again::default(), Vec::new());
+        times.extend((0..3750).map(|i| f64::from(i) * 16.0).filter(|t| a.due(*t, true)));
+        assert_eq!(times.len(), 7, "{times:?}");
+        let gaps: Vec<f64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!((3000.0..3020.0).contains(&gaps[0]) && gaps[3..].iter().all(|g| (12_000.0..12_020.0).contains(g)), "{gaps:?}");
+        assert!(a.due(100_000.0, true) && !a.due(102_900.0, true) && a.due(103_000.0, true));
+        let mut a = Again::default();
+        assert!(a.due(0.0, false) && !a.due(2000.0, false) && a.due(3000.0, false) && a.due(6000.0, true));
+    }
+
+    #[test]
+    fn only_those_beside_each_other_pass_through() {
+        let e = |n| Entity { lo: n, hi: 1 };
+        let at = |n, x| (e(n), [x, 0.0, 0.0]);
+        assert_eq!(touching(&[at(1, 0.0), at(2, 2.0), at(3, 4.0), at(4, 90.0)]), [(e(1), e(2)), (e(2), e(3))]);
+        assert_eq!(touching(&[at(1, 0.0), at(2, f32::NAN)]), []);
+        assert_eq!(touching(&[at(1, 0.0); 5]).len(), 10);
+        assert!(touching(&[]).is_empty());
     }
 }

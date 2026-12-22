@@ -15,6 +15,10 @@ pub struct Story {
 }
 
 impl Story {
+    pub fn anew(&mut self) {
+        *self = Story { mine: self.mine, ..Story::default() };
+    }
+
     pub fn hear(&mut self, p: &[u8]) -> bool {
         let Some((&TAG, rest)) = p.split_first() else { return false };
         if let Ok(h) = rest.try_into() {
@@ -61,6 +65,19 @@ mod tests {
         assert_eq!(talk(Some([1; 32]), Some([2; 32])), [1, 1]);
         assert_eq!(talk(Some([1; 32]), Some([0; 32])), [1, 1]);
         assert_eq!(talk(Some([1; 32]), None), [0, 0]);
+    }
+
+    #[test]
+    fn the_next_friend_is_told_too() {
+        let mut s = Story { mine: Some([1; 32]), ..Story::default() };
+        for theirs in [2, 3] {
+            s.anew();
+            assert_eq!((0..100).filter(|i| s.run(f64::from(*i) * 1000.0).0.is_some()).count(), usize::from(TIMES));
+            s.anew();
+            s.hear(&[&[TAG][..], &[theirs; 32]].concat());
+            let (said, different) = s.run(200_000.0);
+            assert!(said.is_some() && different == Some(DIFFERENT));
+        }
     }
 
     #[test]

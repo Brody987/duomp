@@ -103,6 +103,34 @@ impl Steady {
     }
 }
 
+/// An indicator reads as off between its flashes: told so, the copy's was switched off and on again and
+/// never flashed. It counts as on until it has been dark for longer than any flash (FasterMP,
+/// vehicle_lights.rs `fill_indicators`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Default)]
+struct Blink {
+    car: Option<Entity>,
+    was: (bool, bool),
+    dark_since: Option<f64>,
+}
+
+impl Blink {
+    const DARK_MS: f64 = 900.0;
+
+    fn see(&mut self, now: f64, car: Entity, lit: (bool, bool)) -> (bool, bool) {
+        if self.car == Some(car) && self.was != (false, false) && lit == (false, false)
+            && now - *self.dark_since.get_or_insert(now) < Self::DARK_MS
+        {
+            return self.was;
+        }
+        self.set(car, lit);
+        lit
+    }
+
+    fn set(&mut self, car: Entity, to: (bool, bool)) {
+        *self = Blink { car: Some(car), was: to, dark_since: None };
+    }
+}
+
 fn read(car: Entity, chosen: Chosen) -> Lamps {
     let siren = ask("IS_VEHICLE_SIREN_ON", car) == Some(true);
     Lamps {
@@ -275,7 +303,7 @@ struct Sirens {
 
 impl Sirens {
     fn due(&mut self, now: f64) -> bool {
-        let due = self.looked.is_none_or(|t| now - t >= 300.0);
+        let due = self.looked.is_none_or(|t| now - t >= 300.0) && crate::turns::may(crate::turns::Job::Sirens);
         if due {
             self.looked = Some(now);
         }
@@ -311,9 +339,14 @@ fn number(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-const TYPES: u8 = 81;
+const TYPES: u8 = 68;
+const ANY: i32 = -1;
 const REACH: f32 = 250.0;
 const LOOK_MS: f64 = 66.0;
+const THERE_MS: f64 = 132.0;
+const BESIDE: f32 = 40.0;
+const MOST_BOXES: u32 = 1500;
+const MOST_ASKS: u32 = 200;
 const SAME: f32 = 3.0;
 const ECHO: f32 = 5.0;
 const CELL: f32 = 0.25;
@@ -321,6 +354,8 @@ const GONE: u32 = 5;
 const COPY_GONE: u32 = 45;
 const FRESH: u32 = 15;
 const MOST: usize = 16;
+const MOST_GOING: usize = 64;
+const THEIRS_MS: f64 = 3000.0;
 const OLD_MS: f64 = 2000.0;
 const RESEND_MS: f64 = 150.0;
 const A_SECOND: f64 = 8.0;
@@ -333,36 +368,118 @@ struct Blast {
     pos: Place,
 }
 
-fn find(at: Place, mut inside: impl FnMut(Place, Place) -> bool) -> Option<Vec<Place>> {
-    let mut found: Vec<Place> = Vec::new();
-    let mut boxes = vec![(at.map(|v| v - REACH), at.map(|v| v + REACH))];
-    let mut asked = 0;
-    while let Some((lo, hi)) = boxes.pop() {
-        let farthest = |p: &Place| distance(*p, std::array::from_fn(|i| if p[i] - lo[i] > hi[i] - p[i] { lo[i] } else { hi[i] }));
-        if found.iter().any(|p| farthest(p) < SAME) {
-            continue;
-        }
-        asked += 1;
-        if asked > 1500 {
-            return None;
-        }
-        if !inside(lo, hi) {
-            continue;
-        }
-        let axis = (0..3).max_by(|a, b| (hi[*a] - lo[*a]).total_cmp(&(hi[*b] - lo[*b]))).unwrap_or(0);
-        let middle: Place = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
-        if hi[axis] - lo[axis] <= CELL {
-            found.push(middle);
-            if found.len() > MOST {
-                return None;
-            }
-            continue;
-        }
-        let (mut left, mut right) = (hi, lo);
-        (left[axis], right[axis]) = (middle[axis], middle[axis]);
-        boxes.extend([(lo, left), (right, hi)]);
+#[derive(Default)]
+struct Halving {
+    boxes: Vec<(Place, Place)>,
+    found: Vec<Place>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Went {
+    Done,
+    Later,
+    Lost,
+}
+
+impl Halving {
+    fn new(at: Place) -> Halving {
+        Halving { boxes: vec![(at.map(|v| v - REACH), at.map(|v| v + REACH))], found: Vec::new() }
     }
-    Some(found)
+
+    fn go(&mut self, but: Option<Place>, asks: &mut u32, left: &mut u32, mut inside: impl FnMut(Place, Place) -> bool) -> Went {
+        while let Some((lo, hi)) = self.boxes.pop() {
+            let farthest = |p: &Place| distance(*p, std::array::from_fn(|i| if p[i] - lo[i] > hi[i] - p[i] { lo[i] } else { hi[i] }));
+            if self.found.iter().any(|p| farthest(p) < SAME) || but.is_some_and(|p| farthest(&p) < REACH - ECHO) {
+                continue;
+            }
+            if *left == 0 {
+                return Went::Lost;
+            }
+            if *asks == 0 {
+                self.boxes.push((lo, hi));
+                return Went::Later;
+            }
+            (*left, *asks) = (*left - 1, *asks - 1);
+            if !inside(lo, hi) {
+                continue;
+            }
+            let axis = (0..3).max_by(|a, b| (hi[*a] - lo[*a]).total_cmp(&(hi[*b] - lo[*b]))).unwrap_or(0);
+            let middle: Place = std::array::from_fn(|i| (lo[i] + hi[i]) / 2.0);
+            if hi[axis] - lo[axis] <= CELL {
+                self.found.push(middle);
+                if self.found.len() > MOST {
+                    return Went::Lost;
+                }
+                continue;
+            }
+            let (mut under, mut over) = (hi, lo);
+            (under[axis], over[axis]) = (middle[axis], middle[axis]);
+            self.boxes.extend([(lo, under), (over, hi)]);
+        }
+        Went::Done
+    }
+}
+
+struct Search {
+    look: Look,
+    kinds: Vec<u8>,
+    at_it: Option<Halving>,
+    left: u32,
+    blasts: Vec<Blast>,
+    unsure: u128,
+    next: u8,
+}
+
+impl Search {
+    fn new(look: Look, from: u8, later: u128, asks: &mut u32, mut near: impl FnMut(i32) -> bool) -> Search {
+        let mut ask = |kind| {
+            *asks = asks.saturating_sub(1);
+            near(kind)
+        };
+        let mut kinds: Vec<u8> = Vec::new();
+        if ask(ANY) {
+            kinds.extend((0..TYPES).map(|i| (from + i) % TYPES).filter(|k| ask((*k).into())));
+            kinds.sort_by_key(|k| later >> k & 1);
+            kinds.reverse();
+        }
+        Search { look, kinds, at_it: None, left: MOST_BOXES, blasts: Vec::new(), unsure: 0, next: 0 }
+    }
+
+    fn go(&mut self, asks: &mut u32, mut inside: impl FnMut(u8, Place, Place) -> bool) -> bool {
+        while let Some(&kind) = self.kinds.last() {
+            let h = self.at_it.get_or_insert_with(|| Halving::new(self.look.at));
+            match h.go(self.look.but, asks, &mut self.left, |a, b| inside(kind, a, b)) {
+                Went::Later => {
+                    self.look.long = true;
+                    return false;
+                }
+                Went::Done => self.blasts.extend(h.found.iter().map(|pos| Blast { kind, pos: *pos })),
+                Went::Lost => {
+                    if self.unsure == 0 {
+                        self.next = (kind + 1) % TYPES;
+                    }
+                    self.unsure |= 1 << kind;
+                }
+            }
+            self.at_it = None;
+            self.kinds.pop();
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    at: Place,
+    but: Option<Place>,
+    long: bool,
+}
+
+impl Look {
+    fn covers(&self, p: Place) -> bool {
+        let sees = |at: Place| distance(p, at) < REACH - ECHO;
+        sees(self.at) && !self.but.is_some_and(sees)
+    }
 }
 
 struct Cap {
@@ -392,12 +509,21 @@ struct Going {
     blast: Blast,
     unseen: u32,
     looks: u32,
+    at: f64,
 }
 
 impl Going {
-    fn new(blast: Blast) -> Going {
-        Going { blast, unseen: 0, looks: 0 }
+    fn new(blast: Blast, now: f64) -> Going {
+        Going { blast, unseen: 0, looks: 0, at: now }
     }
+}
+
+fn room(list: &mut Vec<Going>, now: f64) -> bool {
+    if list.len() < MOST_GOING {
+        return true;
+    }
+    let oldest = (0..list.len()).min_by(|a, b| list[*a].at.total_cmp(&list[*b].at)).filter(|i| now - list[*i].at > 1000.0);
+    oldest.map(|i| list.swap_remove(i)).is_some()
 }
 
 struct Waiting {
@@ -463,9 +589,16 @@ pub struct Signals {
     theirs_at: f64,
     own: Option<(Entity, Chosen)>,
     steady: Steady,
+    blink: Blink,
+    copy_blink: Blink,
+    glimpsed: f64,
     sirens: [Sirens; 2],
 
     looked_at: f64,
+    there_at: f64,
+    here_last: bool,
+    search: Option<Search>,
+    lost: [(u8, u128); 2],
     going: Vec<Going>,
     copies: Vec<Going>,
     waiting: VecDeque<Waiting>,
@@ -475,6 +608,7 @@ pub struct Signals {
     got: u32,
     owe: bool,
     to_show: VecDeque<(Blast, f64)>,
+    far: VecDeque<(Blast, f64)>,
     in_cap: Cap,
     embers: VecDeque<(Place, f64)>,
     last: Option<(&'static str, u8)>,
@@ -485,9 +619,9 @@ impl Default for Signals {
         Signals {
             me: (RandomState::new().hash_one(Instant::now()) as u32).max(1),
             peer: 0, gone: VecDeque::new(), mine: None, presses: 0, number: 0, told: (u32::MAX, f64::MIN), theirs: None,
-            horn: Horn::default(), copy: None, again: 0, theirs_at: f64::MIN, own: None, steady: Steady::default(), sirens: Default::default(), looked_at: f64::MIN, going: Vec::new(), copies: Vec::new(),
+            horn: Horn::default(), copy: None, again: 0, theirs_at: f64::MIN, own: None, steady: Steady::default(), blink: Blink::default(), copy_blink: Blink::default(), glimpsed: f64::MIN, sirens: Default::default(), looked_at: f64::MIN, there_at: f64::MIN, here_last: false, search: None, lost: [(0, 0); 2], going: Vec::new(), copies: Vec::new(),
             waiting: VecDeque::new(), next: 1, sent_at: f64::MIN, out_cap: Cap::default(), got: 0, owe: false,
-            to_show: VecDeque::new(), in_cap: Cap::default(), embers: VecDeque::new(), last: None,
+            to_show: VecDeque::new(), far: VecDeque::new(), in_cap: Cap::default(), embers: VecDeque::new(), last: None,
         }
     }
 }
@@ -504,6 +638,7 @@ impl Signals {
         if let Some(mut is) = lit(car) {
             let auto = game::exists(LIGHTS_MODE) && game::call(LIGHTS_MODE, &[car.lo, car.hi])[0] & 7 == 0;
             is.lights = self.steady.see(now, car, is.lights, auto);
+            (is.left, is.right) = self.blink.see(now, car, (is.left, is.right));
             l.chosen = is;
         }
         l
@@ -602,6 +737,10 @@ impl Signals {
         true
     }
 
+    pub fn parted(&mut self) {
+        self.gone.clear();
+    }
+
     fn know(&mut self, from: u32) -> bool {
         if from == self.peer {
             return from != 0;
@@ -628,20 +767,38 @@ impl Signals {
         if self.copy.is_some_and(|c| c.0 != car) {
             self.give_back();
         }
+        let orders = self.copy_orders(now, car, want, || lit(car), || (ask(ENGINE_RUNNING, car), ask("IS_VEHICLE_SIREN_ON", car)));
+        obey(car, orders);
+    }
+
+    fn copy_orders(&mut self, now: f64, car: Entity, want: Lamps, lamps: impl Fn() -> Option<Chosen>, rest: impl Fn() -> (Option<bool>, Option<bool>)) -> Vec<Order> {
         let (mut was, mut checked) = self.copy.map_or((Lamps::default(), f64::MIN), |c| (c.1, c.2));
         if was != want {
             self.again = 0;
         }
+        let mut seen = |now| lamps().map(|mut is| {
+            (is.left, is.right) = self.copy_blink.see(now, car, (is.left, is.right));
+            is
+        });
+        if (want.chosen.left || want.chosen.right) && now - self.glimpsed >= 100.0 {
+            self.glimpsed = now;
+            seen(now);
+        }
         if now - checked > 1000.0 {
             checked = now;
-            was.engine = ask(ENGINE_RUNNING, car).or(was.engine);
-            was.siren = ask("IS_VEHICLE_SIREN_ON", car).unwrap_or(was.siren);
-            if let Some(is) = lit(car).filter(|is| *is != want.chosen && want.chosen.lights != Lights::Auto && self.again < 20) {
+            let (engine, siren) = rest();
+            was.engine = engine.or(was.engine);
+            was.siren = siren.unwrap_or(was.siren);
+            if let Some(is) = seen(now).filter(|is| *is != want.chosen && want.chosen.lights != Lights::Auto && self.again < 20) {
                 (was.chosen, self.again) = (is, self.again + 1);
             }
         }
-        obey(car, orders(was, want));
+        let orders = orders(was, want);
+        if orders.iter().any(|o| matches!(o, Order::Indicators { .. })) {
+            self.copy_blink.set(car, (want.chosen.left, want.chosen.right));
+        }
         self.copy = Some((car, want, checked));
+        orders
     }
 
     pub fn undriven(&mut self, now: f64) {
@@ -658,38 +815,71 @@ impl Signals {
         self.again = 0;
     }
 
-    pub fn look(&mut self, now: f64, me: Entity) {
-        if now - self.looked_at < LOOK_MS || !game::exists("IS_EXPLOSION_IN_SPHERE") || !game::exists("IS_EXPLOSION_IN_AREA") {
+    pub fn look(&mut self, now: f64, me: Entity, friend: Option<Place>) {
+        if !game::exists("IS_EXPLOSION_IN_SPHERE") || !game::exists("IS_EXPLOSION_IN_AREA") {
             return;
         }
-        self.looked_at = now;
-        let at = game::position(me);
-        let mut found = Vec::new();
-        for kind in 0..TYPES {
-            if !yes(game::call("IS_EXPLOSION_IN_SPHERE", &[kind.into(), xy(at), f(at[2]), f(REACH)])) {
-                continue;
-            }
-            let places = find(at, |a, b| yes(game::call("IS_EXPLOSION_IN_AREA", &[kind.into(), xy(a), f(a[2]), xy(b), f(b[2])])));
-            found.extend(places.into_iter().flatten().map(|pos| Blast { kind, pos }));
-        }
-        self.saw(now, at, &found);
+        self.look_in(now, game::position(me), friend,
+            |kind, at| yes(game::call("IS_EXPLOSION_IN_SPHERE", &[u64::from(kind as u32), xy(at), f(at[2]), f(REACH)])),
+            |kind, a, b| yes(game::call("IS_EXPLOSION_IN_AREA", &[kind.into(), xy(a), f(a[2]), xy(b), f(b[2])])));
     }
 
-    fn saw(&mut self, now: f64, at: Place, found: &[Blast]) {
-        for g in self.copies.iter_mut().chain(&mut self.going) {
-            g.unseen += u32::from(distance(g.blast.pos, at) < REACH - ECHO);
-            g.looks += 1;
+    fn look_in(&mut self, now: f64, me: Place, friend: Option<Place>, near: impl Fn(i32, Place) -> bool, inside: impl FnMut(u8, Place, Place) -> bool) {
+        let mut asks = MOST_ASKS;
+        let mut search = match self.search.take() {
+            Some(s) => s,
+            None => {
+                let Some(look) = self.turn(now, me, friend) else { return };
+                let (from, unsure) = self.lost[usize::from(look.but.is_some())];
+                let later = self.going.iter().chain(&self.copies).fold(unsure, |all, g| all | 1 << g.blast.kind);
+                Search::new(look, from, later, &mut asks, |kind| near(kind, look.at))
+            }
+        };
+        if !search.go(&mut asks, inside) {
+            self.search = Some(search);
+            return;
         }
+        self.lost[usize::from(search.look.but.is_some())] = (search.next, search.unsure);
+        self.saw(now, search.look, &search.blasts, search.unsure);
+    }
+
+    fn turn(&mut self, now: f64, me: Place, friend: Option<Place>) -> Option<Look> {
+        let here = now - self.looked_at >= LOOK_MS;
+        let there = friend.filter(|p| p.iter().all(|v| v.abs() <= 50_000.0) && distance(*p, me) > BESIDE && now - self.there_at >= THERE_MS);
+        if let Some(at) = there.filter(|_| !here || self.here_last) {
+            (self.there_at, self.here_last) = (now, false);
+            return Some(Look { at, but: Some(me), long: false });
+        }
+        here.then(|| {
+            (self.looked_at, self.here_last) = (now, true);
+            Look { at: me, but: None, long: false }
+        })
+    }
+
+    fn saw(&mut self, now: f64, look: Look, found: &[Blast], unsure: u128) {
+        for g in self.copies.iter_mut().chain(&mut self.going) {
+            g.unseen += u32::from(look.covers(g.blast.pos) && unsure >> g.blast.kind & 1 == 0);
+            g.looks += u32::from(look.but.is_none());
+        }
+        self.far.retain(|t| now < t.1);
+        let mut found: Vec<&Blast> = found.iter().filter(|b| look.but.is_none() || look.covers(b.pos)).collect();
+        found.sort_by_key(|b| !self.going.iter().any(|g| g.blast.kind == b.kind && distance(g.blast.pos, b.pos) < SAME));
         for b in found {
             let near = |g: &Going, most: f32| distance(g.blast.pos, b.pos) < most;
             if let Some(c) = self.copies.iter_mut().find(|c| c.blast.kind == b.kind && near(c, ECHO)) {
-                c.unseen = 0;
-            } else if let Some(g) = self.going.iter_mut().find(|g| g.blast.kind == b.kind && near(g, SAME)) {
-                (g.blast.pos, g.unseen) = (b.pos, 0);
-            } else if self.copies.iter().any(|c| c.looks <= FRESH && near(c, ECHO)) {
-                self.copies.push(Going::new(*b));
-            } else {
-                self.going.push(Going::new(*b));
+                (c.unseen, c.at) = (0, now);
+            } else if let Some(g) = self.going.iter_mut().find(|g| g.blast.kind == b.kind
+                && (near(g, SAME) || look.long && g.at < now && near(g, ECHO)))
+            {
+                (g.blast.pos, g.unseen, g.at) = (b.pos, 0, now);
+            } else if self.copies.iter().any(|c| c.looks <= FRESH && near(c, ECHO))
+                || self.far.iter().any(|t| t.0.kind == b.kind && distance(t.0.pos, b.pos) < ECHO)
+            {
+                if room(&mut self.copies, now) {
+                    self.copies.push(Going::new(*b, now));
+                }
+            } else if room(&mut self.going, now) {
+                self.going.push(Going::new(*b, now));
                 if self.waiting.len() < MOST && self.out_cap.take(now) {
                     self.waiting.push_back(Waiting { id: self.next, blast: *b, at: now });
                     (self.next, self.sent_at, self.last) = (self.next + 1, f64::MIN, Some(("seen", b.kind)));
@@ -725,10 +915,17 @@ impl Signals {
     fn due(&mut self, now: f64, at: Place) -> Option<Blast> {
         while let Some((b, when)) = self.to_show.pop_front() {
             let here = |g: &Going| g.blast.kind == b.kind && distance(g.blast.pos, b.pos) < ECHO;
-            if now - when > OLD_MS || distance(b.pos, at) > REACH || self.going.iter().any(here) {
+            if distance(b.pos, at) > REACH {
+                if self.far.len() >= MOST {
+                    self.far.pop_front();
+                }
+                self.far.push_back((b, now + THEIRS_MS));
                 continue;
             }
-            self.copies.push(Going::new(b));
+            if now - when > OLD_MS || self.going.iter().any(here) || !room(&mut self.copies, now) {
+                continue;
+            }
+            self.copies.push(Going::new(b, now));
             self.embers.push_back((b.pos, now + 30_000.0));
             if self.embers.len() > MOST {
                 self.embers.pop_front();
@@ -763,28 +960,43 @@ mod tests {
         Blast { kind, pos: [HERE[0] + x, HERE[1], HERE[2]] }
     }
 
-    #[derive(Default)]
+    fn around(at: Place) -> Look {
+        Look { at, but: None, long: false }
+    }
+
     struct Game {
         s: Signals,
+        at: Place,
+        friend: Option<Place>,
         world: Vec<(Blast, f64)>,
         shown: Vec<Blast>,
         made: Vec<Blast>,
+        told: usize,
     }
 
     impl Game {
+        fn new(at: Place, friend: Option<Place>) -> Game {
+            Game { s: Signals::default(), at, friend, world: vec![], shown: vec![], made: vec![], told: 0 }
+        }
+
         fn boom(&mut self, now: f64, b: Blast) {
             self.world.push((b, now + 800.0));
             self.made.push(b);
         }
 
         fn tick(&mut self, now: f64) -> Option<Vec<u8>> {
-            while let Some(b) = self.s.due(now, HERE) {
+            while let Some(b) = self.s.due(now, self.at) {
+                assert!(distance(b.pos, self.at) <= REACH);
                 self.world.push((b, now + 800.0));
                 self.shown.push(b);
             }
             self.world.retain(|w| now < w.1);
-            let found: Vec<Blast> = self.world.iter().map(|w| w.0).collect();
-            self.s.saw(now, HERE, &found);
+            if let Some(look) = self.s.turn(now, self.at, self.friend) {
+                let found: Vec<Blast> = self.world.iter().map(|w| w.0).filter(|b| distance(b.pos, look.at) < REACH).collect();
+                let before = self.s.next;
+                self.s.saw(now, look, &found, 0);
+                self.told += (self.s.next - before) as usize;
+            }
             self.s.blast_packet(now).map(|p| p.encode())
         }
     }
@@ -800,7 +1012,7 @@ mod tests {
     #[test]
     fn explosions_appear_once_over_a_bad_line_and_never_echo() {
         for seed in 0..40 {
-            let (mut a, mut b, mut luck) = (Game::default(), Game::default(), Luck(seed));
+            let (mut a, mut b, mut luck) = (Game::new(HERE, None), Game::new(HERE, None), Luck(seed));
             let mut line: Vec<(f64, bool, Vec<u8>)> = Vec::new();
             for step in 0..400 {
                 let now = f64::from(step) * 66.0;
@@ -836,6 +1048,298 @@ mod tests {
         }
     }
 
+    fn two(far: f32, frame: f64, mut each: impl FnMut(f64, &mut Game, &mut Game)) -> (Game, Game) {
+        let there = [HERE[0] + far, HERE[1], HERE[2]];
+        let (mut a, mut b) = (Game::new(HERE, Some(there)), Game::new(there, Some(HERE)));
+        for step in 0..(10_000.0 / frame) as u32 {
+            let now = f64::from(step) * frame;
+            each(now, &mut a, &mut b);
+            let (from_a, from_b) = (a.tick(now), b.tick(now));
+            from_a.into_iter().for_each(|p| assert!(b.s.hear(now, &p)));
+            from_b.into_iter().for_each(|p| assert!(a.s.hear(now, &p)));
+        }
+        (a, b)
+    }
+
+    fn hits(now: f64, frame: f64, at: f64) -> bool {
+        (now..now + frame).contains(&at)
+    }
+
+    #[test]
+    fn what_the_player_sets_off_beside_a_far_friend_is_told_once() {
+        for far in [900.0, 300.0, 200.0, 60.0, 10.0] {
+            for frame in [8.0, 16.0, 33.0, 70.0, 120.0] {
+                let (a, b) = two(far, frame, |now, a, _| {
+                    for (at, x) in [(1000.0, far - 6.0), (1300.0, far + 30.0), (5000.0, far / 2.0)] {
+                        if hits(now, frame, at) {
+                            a.boom(now, blast(2, x));
+                        }
+                    }
+                });
+                let most = if far > 2.0 * REACH { 2 } else { 3 };
+                assert_eq!((a.told, b.shown.len()), (most, most), "{far} m, {frame} ms");
+                assert_eq!((a.shown.len(), b.told), (0, 0), "{far} m, {frame} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn each_explosion_belongs_to_one_of_the_two_looks() {
+        let friend = [HERE[0] + 300.0, HERE[1], HERE[2]];
+        let looks = [around(HERE), Look { at: friend, but: Some(HERE), long: false }];
+        for x in -300..600 {
+            let p = blast(1, x as f32).pos;
+            let n = looks.iter().filter(|l| l.covers(p)).count();
+            assert_eq!(n, usize::from(x > -245 && x < 545), "{x}");
+        }
+        let mut s = Signals::default();
+        s.saw(0.0, looks[0], &[blast(1, 100.0)], 0);
+        for i in 1..GONE {
+            looks.iter().for_each(|l| s.saw(f64::from(i) * 66.0, *l, &[], 0));
+        }
+        assert_eq!(s.going.len(), 1);
+    }
+
+    #[test]
+    fn explosions_never_go_back_and_forth() {
+        for far in [900.0, 300.0, 100.0] {
+            for frame in [16.0, 70.0] {
+                let (a, b) = two(far, frame, |now, a, b| {
+                    for i in 0..8 {
+                        let (at, x) = (f64::from(i) * 1000.0, (i % 3) as f32 * 20.0);
+                        if hits(now, frame, at) {
+                            a.boom(now, blast(2, far + x + 8.0));
+                            b.boom(now, blast(3, x));
+                            b.boom(now, blast(4, far - x));
+                        }
+                        if hits(now, frame, at + 500.0) {
+                            a.world.push((blast(4, far - x), now + 800.0));
+                        }
+                    }
+                });
+                assert_eq!((a.told, b.told), (8, 16), "{far} m, {frame} ms");
+                assert_eq!(b.shown.len(), 8);
+                assert!(b.shown.iter().all(|s| s.kind == 2) && a.shown.iter().all(|s| s.kind != 2));
+            }
+        }
+        let mut s = Signals::default();
+        s.to_show.push_back((blast(3, 0.0), 0.0));
+        assert!(s.due(0.0, HERE).is_some());
+        let me = [HERE[0] + 900.0, HERE[1], HERE[2]];
+        for i in 1..500 {
+            let now = f64::from(i) * 66.0;
+            let look = s.turn(now, me, Some(HERE)).unwrap();
+            s.saw(now, look, if look.but.is_some() { &[Blast { kind: 3, pos: HERE }] } else { &[] }, 0);
+        }
+        assert!(s.waiting.is_empty() && s.next == 1 && s.copies.len() == 1);
+    }
+
+    #[test]
+    fn more_fires_than_can_be_kept_in_mind_are_not_told_over_and_over() {
+        let all: Vec<Blast> = (0..100).map(|i| blast(i % 68, f32::from(i) * 2.0)).collect();
+        let mut s = Signals::default();
+        for i in 0..5000 {
+            s.saw(f64::from(i) * 66.0, around(HERE), &all, 0);
+            assert!(s.going.len() <= MOST_GOING && s.copies.len() <= MOST_GOING);
+        }
+        assert_eq!(s.next - 1, A_SECOND as u32);
+        let mut s = Signals::default();
+        for i in 0..5000u16 {
+            let now = f64::from(i) * 66.0;
+            s.to_show.push_back((blast((i % 68) as u8, f32::from(i % 100) * 2.0), now));
+            let _ = s.due(now, HERE);
+            let burning: Vec<Blast> = s.copies.iter().map(|c| c.blast).collect();
+            s.saw(now, around(HERE), &burning, 0);
+        }
+        assert!(s.next == 1 && s.copies.len() == MOST_GOING);
+    }
+
+    fn answers<'a>(all: &'a [Blast], asked: &'a std::cell::Cell<u32>) -> (impl Fn(i32, Place) -> bool + 'a, impl Fn(u8, Place, Place) -> bool + 'a) {
+        (move |kind, at| {
+            asked.set(asked.get() + 1);
+            all.iter().any(|b| (kind == ANY || kind == i32::from(b.kind)) && distance(b.pos, at) < REACH)
+        }, move |kind, lo: Place, hi: Place| {
+            asked.set(asked.get() + 1);
+            all.iter().any(|b| b.kind == kind && (0..3).all(|i| (lo[i]..=hi[i]).contains(&b.pos[i])))
+        })
+    }
+
+    #[test]
+    fn a_quiet_street_costs_one_question_a_look() {
+        let (mut s, asked) = (Signals::default(), std::cell::Cell::new(0));
+        let (near, inside) = answers(&[], &asked);
+        let looks = (0..600).filter(|i| {
+            let was = s.looked_at;
+            s.look_in(f64::from(*i) * 16.0, HERE, None, &near, &inside);
+            s.looked_at != was
+        }).count();
+        assert!(looks > 100);
+        assert_eq!(asked.get(), looks as u32);
+    }
+
+    #[test]
+    fn a_short_explosion_is_found_in_the_frame_that_notices_it() {
+        for x in 0..200 {
+            let b = Blast { kind: (x % 68) as u8, pos: [HERE[0] + x as f32 * 1.1 - 100.0, HERE[1] + 7.3 - x as f32 * 0.7, HERE[2] + 0.4] };
+            let (mut s, asked) = (Signals::default(), std::cell::Cell::new(0));
+            let (near, inside) = answers(std::slice::from_ref(&b), &asked);
+            s.look_in(0.0, HERE, None, &near, &inside);
+            assert_eq!(s.waiting.len(), 1, "after {} questions", asked.get());
+            assert!(asked.get() <= MOST_ASKS && s.waiting[0].blast.kind == b.kind && distance(s.waiting[0].blast.pos, b.pos) < 0.3);
+        }
+    }
+
+    #[test]
+    fn many_at_once_are_looked_for_over_several_frames_and_a_new_one_among_them_is_told_once() {
+        for frame in [8.0, 16.0, 33.0] {
+            let fires: Vec<Blast> = (0..30u8).map(|i| Blast { kind: i % 4, pos: [HERE[0] + f32::from(i) * 7.0 - 100.0, HERE[1] + f32::from(i % 7) * 9.0, HERE[2]] }).collect();
+            let mut s = Signals::default();
+            let (mut long, mut told) = (0, Vec::new());
+            for i in 0..(20_000.0 / frame) as u32 {
+                let now = f64::from(i) * frame;
+                let mut all = fires.clone();
+                if (12_000.0..12_330.0).contains(&now) {
+                    all.push(blast(50, 60.0));
+                }
+                let (before, asked) = (s.next, std::cell::Cell::new(0));
+                let (near, inside) = answers(&all, &asked);
+                s.look_in(now, HERE, None, &near, &inside);
+                assert!(asked.get() <= MOST_ASKS, "{}", asked.get());
+                long += u32::from(s.search.is_some());
+                told.extend(s.waiting.iter().filter(|w| w.id >= before).map(|w| w.blast));
+                s.waiting.clear();
+            }
+            assert!(long > 100, "{long}");
+            assert_eq!(told.iter().filter(|b| b.kind == 50).count(), 1, "{frame} ms");
+            for f in &fires {
+                assert!(told.iter().filter(|t| t.kind == f.kind && distance(t.pos, f.pos) < SAME).count() <= 1, "{frame} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn with_more_going_on_than_one_look_can_place_every_type_still_gets_its_turn() {
+        let fires: Vec<Blast> = (0..32u8).map(|i| Blast { kind: i % 4, pos: [HERE[0] + f32::from(i) * 7.0 - 110.0, HERE[1] + f32::from(i % 7) * 9.0, HERE[2] + f32::from(i % 5)] }).collect();
+        for friend in [None, Some([HERE[0] + 60.0, HERE[1], HERE[2]])] {
+            let (mut s, asked) = (Signals::default(), std::cell::Cell::new(0));
+            let (near, inside) = answers(&fires, &asked);
+            for i in 0..200 {
+                s.look_in(f64::from(i) * 16.0, HERE, friend, &near, &inside);
+            }
+            assert!(fires.iter().all(|f| s.going.iter().any(|g| g.blast.kind == f.kind && distance(g.blast.pos, f.pos) < 0.3)), "{}", s.going.len());
+        }
+        let (mut s, asked) = (Signals::default(), std::cell::Cell::new(0));
+        s.here_last = true;
+        let (near, inside) = answers(&fires, &asked);
+        let at = [HERE[0] + 60.0, HERE[1], HERE[2]];
+        let mut search = Search::new(s.turn(0.0, HERE, Some(at)).unwrap(), 0, 0, &mut u32::MAX.clone(), |k| near(k, at));
+        assert!(search.go(&mut 2000, inside) && search.blasts.is_empty() && asked.get() < 300, "{}", asked.get());
+    }
+
+    #[test]
+    fn one_on_a_moving_car_isnt_told_again_after_a_long_look_nor_a_second_one_beside_it_lost() {
+        let long = Look { long: true, ..around(HERE) };
+        let mut s = Signals::default();
+        s.saw(0.0, long, &[blast(2, 0.0)], 0);
+        s.saw(130.0, long, &[blast(2, 4.0)], 0);
+        assert_eq!(s.next - 1, 1);
+        s.saw(260.0, long, &[blast(2, 8.0), blast(2, 4.0)], 0);
+        assert_eq!(s.waiting.iter().map(|w| w.blast).collect::<Vec<_>>(), [blast(2, 0.0), blast(2, 8.0)]);
+        s.saw(330.0, around(HERE), &[blast(2, 4.0), blast(2, 8.0)], 0);
+        assert_eq!(s.next - 1, 2);
+    }
+
+    #[test]
+    fn a_look_asks_a_bounded_number_of_times_and_one_type_doesnt_starve_the_rest() {
+        let there = |kind| match kind { 7 => Some(blast(7, 30.0).pos), 9 => Some(blast(9, -60.0).pos), _ => None };
+        let (mut from, mut later, mut kinds) = (0, 0, std::collections::HashSet::new());
+        for _ in 0..3 {
+            let mut asked = 0;
+            let mut asks = MOST_ASKS;
+            let mut search = Search::new(around(HERE), from, later, &mut asks, |k| k == ANY || k == 5 || there(k).is_some());
+            while !search.go(&mut asks, |k, lo, hi| {
+                asked += 1;
+                k == 5 || there(k.into()).is_some_and(|p| (0..3).all(|i| (lo[i]..=hi[i]).contains(&p[i])))
+            }) {
+                asks = MOST_ASKS;
+            }
+            assert!(asked <= MOST_BOXES, "{asked}");
+            assert!(search.unsure >> 5 & 1 == 1);
+            (from, later) = (search.next, search.unsure);
+            kinds.extend(search.blasts.iter().map(|b| b.kind));
+        }
+        assert_eq!(kinds, [7, 9].into());
+        let mut s = Signals::default();
+        s.saw(0.0, around(HERE), &[blast(5, 0.0)], 0);
+        (1..100).for_each(|i| s.saw(f64::from(i) * 66.0, around(HERE), &[], 1 << 5));
+        s.saw(6600.0, around(HERE), &[blast(5, 0.0)], 0);
+        assert_eq!(s.next, 2);
+        for bad in [f32::NAN, f32::INFINITY, 1e9] {
+            assert_eq!(s.turn(1e6, HERE, Some([bad, 0.0, 0.0])).map(|l| l.at), Some(HERE));
+            s.looked_at = f64::MIN;
+        }
+    }
+
+    fn flashing(now: f64) -> bool {
+        now % 800.0 < 400.0
+    }
+
+    #[test]
+    fn a_flashing_indicator_is_told_as_on_until_it_is_really_off() {
+        let car = Entity { lo: 1, hi: 1 };
+        for frame in [8.0, 16.0, 70.0, 150.0] {
+            let (mut s, mut told) = (Signals::default(), Vec::new());
+            for i in 0..(20_000.0 / frame) as u32 {
+                let now = f64::from(i) * frame;
+                let lit = now < 12_000.0 && flashing(now);
+                let (left, right) = s.blink.see(now, car, (lit, lit && now >= 6000.0));
+                s.drive(Some(Lamps { chosen: Chosen { lights: Lights::Low, left, right }, ..Lamps::default() }));
+                if let Some(p) = s.car_packet(now) {
+                    let c = p.lamps.unwrap().chosen;
+                    if told.last().is_none_or(|t: &(bool, bool, f64)| (t.0, t.1) != (c.left, c.right)) {
+                        told.push((c.left, c.right, now));
+                    }
+                }
+            }
+            assert_eq!(told.iter().map(|t| (t.0, t.1)).collect::<Vec<_>>(), [(true, false), (true, true), (false, false)], "{frame} ms");
+            assert!(told[2].2 < 12_000.0 + 1500.0);
+        }
+        let mut b = Blink::default();
+        assert_eq!(b.see(0.0, car, (true, false)), (true, false));
+        assert_eq!(b.see(10.0, car, (false, true)), (false, true));
+        assert_eq!(b.see(909.0, car, (false, false)), (false, true));
+        assert_eq!(b.see(1808.0, car, (false, false)), (false, true));
+        assert_eq!(b.see(1809.0, car, (false, false)), (false, false));
+        b.see(1900.0, car, (true, true));
+        assert_eq!(b.see(1901.0, Entity { lo: 2, hi: 1 }, (false, false)), (false, false));
+    }
+
+    #[test]
+    fn a_copys_indicators_are_set_once_and_again_only_when_they_went_out() {
+        let car = Entity { lo: 1, hi: 1 };
+        let want = |on| Lamps { chosen: Chosen { lights: Lights::Low, left: on, right: on }, ..Lamps::default() };
+        for frame in [16.0, 70.0] {
+            let mut s = Signals::default();
+            let (mut since, mut set) = (None, Vec::new());
+            for i in 0..(30_000.0 / frame) as u32 {
+                let now = f64::from(i) * frame;
+                if hits(now, frame, 10_000.0) {
+                    since = None;
+                }
+                let lit = since.is_some_and(|t| !flashing(now - t));
+                let is = Chosen { lights: Lights::Low, left: lit, right: lit };
+                for o in s.copy_orders(now, car, want(now < 20_000.0), || Some(is), || (None, None)) {
+                    if let Order::Indicators { left, .. } = o {
+                        since = left.then_some(now);
+                        set.push((left, now));
+                    }
+                }
+            }
+            assert_eq!(set.iter().map(|o| o.0).collect::<Vec<_>>(), [true, true, false], "{set:?}");
+            assert!((10_000.0..13_000.0).contains(&set[1].1) && set[2].1 < 20_100.0, "{set:?}");
+        }
+    }
+
     #[test]
     fn a_copy_is_known_while_it_lasts_and_so_is_what_it_sets_off() {
         let mut s = Signals::default();
@@ -843,27 +1347,27 @@ mod tests {
         assert_eq!(s.due(0.0, HERE), Some(blast(3, 0.0)));
         for i in 1..1000 {
             let found = [blast(3, 1.5), blast(9, 2.0)];
-            s.saw(f64::from(i) * 66.0, HERE, &found[..if i > 2 { 2 } else { 1 }]);
+            s.saw(f64::from(i) * 66.0, around(HERE), &found[..if i > 2 { 2 } else { 1 }], 0);
         }
         assert!(s.waiting.is_empty() && s.going.is_empty());
         let away = [HERE[0] + 900.0, HERE[1], HERE[2]];
-        (1000..2000).for_each(|i| s.saw(f64::from(i) * 66.0, away, &[]));
-        s.saw(2000.0 * 66.0, HERE, &[blast(3, 0.0), blast(9, 2.0)]);
+        (1000..2000).for_each(|i| s.saw(f64::from(i) * 66.0, around(away), &[], 0));
+        s.saw(2000.0 * 66.0, around(HERE), &[blast(3, 0.0), blast(9, 2.0)], 0);
         assert!(s.waiting.is_empty());
         s.stop();
-        s.saw(2001.0 * 66.0, HERE, &[blast(3, 0.0)]);
+        s.saw(2001.0 * 66.0, around(HERE), &[blast(3, 0.0)], 0);
         assert!(s.waiting.is_empty());
-        s.saw(2002.0 * 66.0, HERE, &[blast(3, 40.0)]);
+        s.saw(2002.0 * 66.0, around(HERE), &[blast(3, 40.0)], 0);
         assert_eq!(s.waiting.len(), 1);
-        (2003..2060).for_each(|i| s.saw(f64::from(i) * 66.0, HERE, &[]));
-        s.saw(2060.0 * 66.0, HERE, &[blast(3, 0.0)]);
+        (2003..2060).for_each(|i| s.saw(f64::from(i) * 66.0, around(HERE), &[], 0));
+        s.saw(2060.0 * 66.0, around(HERE), &[blast(3, 0.0)], 0);
         assert_eq!(s.waiting.len(), 2);
     }
 
     #[test]
     fn one_that_both_games_had_is_not_doubled() {
         let mut s = Signals::default();
-        s.saw(0.0, HERE, &[blast(7, 0.0)]);
+        s.saw(0.0, around(HERE), &[blast(7, 0.0)], 0);
         s.to_show.push_back((blast(7, 3.5), 0.0));
         assert_eq!(s.due(10.0, HERE), None);
     }
@@ -883,7 +1387,7 @@ mod tests {
         s.hear(2.0, &packet(5, 0, 0, 1..4));
         s.hear(3.0, &packet(6, 0, 0, 1..2));
         assert_eq!((s.to_show.len(), s.got, s.peer), (4, 1, 6));
-        s.saw(4.0, HERE, &[blast(2, 0.0)]);
+        s.saw(4.0, around(HERE), &[blast(2, 0.0)], 0);
         s.hear(5.0, &packet(6, s.me ^ 1, 9, 0..0));
         assert_eq!(s.waiting.len(), 1);
         s.hear(5.0, &packet(6, s.me, 1, 0..0));
@@ -910,7 +1414,7 @@ mod tests {
         assert_eq!(s.to_show.len(), 1);
         assert_eq!(s.due(0.0, HERE), None);
         for i in 0..100u8 {
-            s.saw(f64::from(i), HERE, &[blast(i % 80, f32::from(i) * 2.0)]);
+            s.saw(f64::from(i), around(HERE), &[blast(i % 68, f32::from(i) * 2.0)], 0);
         }
         assert!(s.waiting.len() <= A_SECOND as usize);
         assert!(s.blast_packet(1000.0).unwrap().encode().len() < 400);
@@ -958,18 +1462,26 @@ mod tests {
     #[test]
     fn explosions_are_found_where_they_are() {
         let spots = [[150.3, -330.0, 12.2], [101.0, -200.0, 10.0], [104.5, -200.0, 10.0], HERE, [-149.9, 49.9, 250.0]];
-        let mut asked = 0;
-        let found = find(HERE, |lo, hi| {
-            asked += 1;
-            spots.iter().any(|p| (0..3).all(|i| (lo[i]..=hi[i]).contains(&p[i])))
-        });
+        let find = |each: u32, inside: &dyn Fn(Place, Place) -> bool| {
+            let (mut h, mut left) = (Halving::new(HERE), MOST_BOXES);
+            loop {
+                match h.go(None, &mut each.clone(), &mut left, inside) {
+                    Went::Later => {}
+                    Went::Done => return (Some(h.found), left),
+                    Went::Lost => return (None, left),
+                }
+            }
+        };
+        let there = |lo: Place, hi: Place| spots.iter().any(|p| (0..3).all(|i| (lo[i]..=hi[i]).contains(&p[i])));
+        let (found, left) = find(u32::MAX, &there);
+        assert_eq!(find(7, &there), (found.clone(), left));
         let found = found.unwrap();
         assert_eq!(found.len(), 4, "{found:?}");
         assert!(spots.iter().all(|s| found.iter().any(|p| distance(*p, *s) < 1.3)));
-        assert!(asked < 1000, "{asked}");
-        assert_eq!(find(HERE, |_, _| false), Some(vec![]));
-        assert_eq!(find(HERE, |_, _| true), None);
-        let wide = find(HERE, |lo, hi| distance(std::array::from_fn(|i| spots[0][i].clamp(lo[i], hi[i])), spots[0]) < 6.0);
+        assert!(MOST_BOXES - left < 1000, "{left}");
+        assert_eq!(find(u32::MAX, &|_, _| false).0, Some(vec![]));
+        assert_eq!(find(u32::MAX, &|_, _| true).0, None);
+        let wide = find(u32::MAX, &|lo, hi| distance(std::array::from_fn(|i| spots[0][i].clamp(lo[i], hi[i])), spots[0]) < 6.0).0;
         assert!(wide.is_none_or(|w| w.len() <= MOST));
     }
 
@@ -1026,6 +1538,9 @@ mod tests {
         s.hear(0.0, &p(2, 1, false));
         s.hear(0.0, &p(1, 6, true));
         assert!(!siren(&s));
+        s.parted();
+        s.hear(0.0, &p(1, 7, true));
+        assert!(siren(&s));
 
         let mut sent = |from: u32, to: u32, l| (from..to).filter(|t| s.outgoing(f64::from(*t) * 16.0, l).is_some()).count();
         assert_eq!(sent(0, 10, None), 0);

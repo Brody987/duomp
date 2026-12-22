@@ -3,6 +3,7 @@
 ![Duomp](images/banner.png)
 
 Play GTA 6 with a friend. Same world, both on your own PCs. You send them a code, they join, that's it. No port forwarding.
+Up to 6 people fit in one game.
 
 It's still a test version so expect bugs and the odd freeze. **Copy your story save before you use it.**
 
@@ -21,7 +22,7 @@ Anyone can download it and play. If you want something changed, open an issue or
 ## What you both need
 
 - Your own copy of the game (Xbox build 1.0.2.1) already running on a PC port. I use VODKA 0.8.1, the others are below
-- The same version of this mod
+- The same version of this mod. 0.3.6 can still join 0.3.7, but the new stuff only works if you both have 0.3.7
 
 ## Playing on different ports
 
@@ -69,11 +70,40 @@ Only keep one copy of the mod in there. If you've got an older one with a differ
 - Joining: copy the whole code, then **Join with copied code**.
 - **Enter** opens the chat.
 - **F2** marks a spot you both can see.
-- **F3** twice takes you to your friend. If they're driving it puts you in their car.
-- **Start a race** in the menu does three laps, both in the same car.
+- **F3** twice takes you to your friend. It loads the place first, then puts you there. If they're driving it puts you in their car.
+- **Start a race** in the menu does three laps for everyone in the game. You each get your own car, all the same model.
 
 When you join, you go into the host's story. Their save gets sent over, you restart the game and load it. Your own saves get
 backed up first, and **Put my own saves back** in F6 brings them back.
+
+## What works and what doesn't
+
+**Works**
+
+- Walking, driving and riding together, with the same traffic, street people, weather and time
+- Guns, health, chat, clothes, car lights and indicators. PvP if you both turn it on
+- Police: you both get the higher number of stars. Don't want them? **No police or attackers** in F6, on both PCs
+- Races for up to 6
+- New in 0.3.7: street people wear the same clothes for both of you, and police cars and taxis look like police cars and taxis for both of you
+
+The host and the first friend who joins share the most. Anyone after that walks around with you, chats, races and has the same weather, but doesn't share cars, people or police yet, and is just a name tag when they're in a car.
+
+**In there but off, because I haven't tried them enough**
+
+You can turn these on in `mods\duomp\online.ini` while the game is closed. Change the 0 to a 1, or add the line if it's not there. You both need the first two on.
+
+| Line | What it does |
+| --- | --- |
+| `share_doors=1` | A door one of you opens, kicks in or unlocks is open for everyone |
+| `share_scenes=1` | You see friends sit on the ground, smoke, dance and use the phone |
+| `run_in_menus=1` | The map and pause menu don't stop the game while a friend is in it. Not in missions |
+
+**Doesn't work yet**
+
+- Missions, money, traffic lights, voice lines and hair aren't shared
+- Cars your friend brings can have a different colour or different parts
+- If your friend is more than 120 m away you only see them move, no guns or actions
+- Reloads, guns on your friend's back, falling over and taking cover are in, but I haven't confirmed them with a real friend
 
 ## What it does with your stuff
 
@@ -95,6 +125,8 @@ backed up first, and **Put my own saves back** in F6 brings them back.
 ## Credits
 
 Built with help from other open source mods, all listed in [CREDITS.md](CREDITS.md). Duomp is GPL-3.0-or-later.
+
+Based on GotTwoApples by TideOPL and contributors: https://github.com/TideOPL/GotTwoApples
 
 ## Building it yourself
 

@@ -101,6 +101,9 @@ fn look(at: usize, n: usize, found: &mut Vec<usize>) {
 
 fn end(r: usize) -> Option<usize> {
     let was = level(&world::bytes(r, RECORD)?)?;
+    if crate::wine::on() {
+        return crate::wine::write(r + LEVEL_AT, &[0; 4]).then_some(was);
+    }
     let (zero, mut put) = (0u32, 0);
     // SAFETY: goes through the system, so memory that is gone fails the call instead of the game.
     let ok = unsafe { WriteProcessMemory(GetCurrentProcess() as HANDLE, (r + LEVEL_AT) as _, (&raw const zero).cast(), 4, &mut put) };

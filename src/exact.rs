@@ -62,12 +62,9 @@ impl Exact {
         if !p.iter().all(|v| v.is_finite()) {
             return Ok(false);
         }
-        let last = |inside| *crate::game::LAST.lock().unwrap_or_else(|e| e.into_inner()) = ("exact place", inside);
-        last(true);
         // SAFETY: `open` checked the functions; the C side looks the character up and catches faults.
-        let r = unsafe { exact_place(self.base, &e, p[0], p[1], p[2]) };
-        last(false);
-        if r < 0 { Err(()) } else { Ok(r == 1) }
+        let r = crate::game::watched("exact place", || unsafe { exact_place(self.base, &e, p[0], p[1], p[2]) }, |r| *r >= 0);
+        r.filter(|r| *r >= 0).map(|r| r == 1).ok_or(())
     }
     #[cfg(not(target_env = "msvc"))]
     pub fn place(&self, _: Entity, _: [f32; 3]) -> Result<bool, ()> {

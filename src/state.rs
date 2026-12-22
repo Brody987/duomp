@@ -6,17 +6,19 @@ pub mod kind {
     pub const FOUR: u8 = 4;
     pub const WEATHER: [u8; 2] = [4, 2];
     pub const MOVES: u8 = 6;
+    pub const DOORS: u8 = 52;
     pub const LOBBY: u8 = 30;
     pub const SECRET: u8 = 31;
+    pub const RACE: u8 = 43;
 
     pub fn relayed(p: &[u8]) -> bool {
-        matches!(p.first(), Some(&(PLAYER | CHAT | MOVES)))
+        matches!(p.first(), Some(&(PLAYER | CHAT | MOVES | DOORS)))
     }
     pub fn for_everyone(p: &[u8]) -> bool {
-        relayed(p) || p.starts_with(&WEATHER)
+        relayed(p) || p.starts_with(&WEATHER) || p.first() == Some(&RACE)
     }
     pub fn from_anyone(p: &[u8]) -> bool {
-        relayed(p)
+        relayed(p) || p.first() == Some(&RACE)
     }
 }
 pub const IN_VEHICLE: u8 = 1;

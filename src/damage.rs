@@ -584,6 +584,9 @@ struct Near {
 pub trait World {
     fn alive(&mut self, e: Entity) -> bool;
     fn place(&mut self, e: Entity) -> (Place, Place);
+    fn about(&mut self, e: Entity) -> Option<Place> {
+        self.alive(e).then(|| self.place(e).0)
+    }
     fn model(&mut self, e: Entity) -> u64;
     fn health(&mut self, e: Entity) -> [f32; 3];
     fn parts(&mut self, e: Entity) -> Parts;
@@ -732,6 +735,10 @@ impl Damage {
             }
             None => {}
         }
+    }
+
+    pub fn parted(&mut self) {
+        self.gone.clear();
     }
 
     fn know(&mut self, from: u32) -> bool {
@@ -898,10 +905,10 @@ impl Damage {
             all.extend(v.traffic.iter().filter(|t| v.mine != Some(t.1) && v.friend.is_none_or(|f| f.car != t.1)).map(|t| (t.0, t.1, false)));
         }
         self.near.retain(|n| all.iter().any(|a| (a.0, a.1, a.2) == (n.key, n.entity, n.driven)));
-        if now - self.near_at >= 200.0 {
+        if now - self.near_at >= 200.0 && crate::turns::may(crate::turns::Job::Near) {
             self.near_at = now;
             let here = w.place(v.me).0;
-            let mut close: Vec<(f32, (u16, Entity, bool))> = all.iter().filter_map(|a| w.alive(a.1).then(|| (distance(w.place(a.1).0, here), *a))).filter(|c| c.0 < NEAR).collect();
+            let mut close: Vec<(f32, (u16, Entity, bool))> = all.iter().filter_map(|a| w.about(a.1).map(|p| (distance(p, here), *a))).filter(|c| c.0 < NEAR).collect();
             close.sort_by(|a, b| a.0.total_cmp(&b.0));
             close.truncate(MOST_NEAR);
             let keys: HashMap<u16, f32> = close.iter().map(|c| (c.1.0, c.0)).collect();
@@ -1180,6 +1187,9 @@ impl World for Game {
     fn place(&mut self, e: Entity) -> (Place, Place) {
         (game::position(e), game::rotation(e))
     }
+    fn about(&mut self, e: Entity) -> Option<Place> {
+        Some(crate::cars::lately(e))
+    }
     fn model(&mut self, e: Entity) -> u64 {
         game::model(e)
     }
@@ -1273,6 +1283,14 @@ impl World for Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whoever_was_the_friend_before_can_be_it_again() {
+        let mut d = Damage::default();
+        assert!([1, 2].into_iter().all(|from| d.know(from)) && !d.know(1), "a late packet of an old game");
+        (d.stop(), d.parted());
+        assert!(d.know(1));
+    }
 
     const FRAME: f64 = 16.0;
 

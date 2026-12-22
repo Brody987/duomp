@@ -1,3 +1,4 @@
+use crate::cars::STANDS;
 use crate::exact::{Exact, Snap};
 use crate::game::{self, Created, Creating, Entity};
 use crate::moves::{Control, Moves, Player};
@@ -6,10 +7,17 @@ use crate::state::{self, State};
 
 const NEAR: f32 = 250.0;
 const SEAT_NEAR: f32 = 120.0;
+fn reach(exact: bool, hidden: bool) -> f32 {
+    (if exact { NEAR } else { SEAT_NEAR }) - if hidden { 20.0 } else { 0.0 }
+}
+fn worth_making(range: f32, exact: bool, seat: bool) -> bool {
+    range < if seat { NEAR } else { reach(exact, true) }
+}
 const REST_MS: f64 = 300.0;
 
 #[derive(Default)]
 pub struct Body {
+    pub another: bool,
     pub feedback: crate::exact::Feedback,
     pub entity: Option<Entity>,
     pub doing: &'static str,
@@ -49,15 +57,120 @@ pub struct Body {
     stuck: Stuck,
     pub missed: [u32; 3],
     pub moves: Player,
+    pub look: Look,
+    left: Left,
+    stops: Stops,
 }
 
-static REMADE_FOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A car being brought to a stop before somebody is taken out of it: out of one that rolls, the game's physics
+/// broke a moment later (FasterMP #857 and #945).
+#[derive(Default)]
+struct Stops {
+    car: Option<(Entity, f64, f64, f64)>,
+}
+
+impl Stops {
+    const MOST_MS: f64 = 1000.0;
+
+    fn step(&mut self, now: f64, car: Entity, speed: f32, mine: bool) -> (bool, bool) {
+        let (was, since, seen, told) = self.car.unwrap_or((car, now, now, f64::MIN));
+        let (since, told) = if was == car && now - seen < 1000.0 { (since, told) } else { (now, f64::MIN) };
+        if speed < STANDS || !mine && now - since >= Self::MOST_MS {
+            self.car = None;
+            return (true, false);
+        }
+        let tell = !mine && now - told >= 100.0;
+        self.car = Some((car, since, now, if tell { now } else { told }));
+        (false, tell)
+    }
+
+    fn may_get_out(&mut self, now: f64, car: Entity, me: Entity) -> bool {
+        let (out, tell) = self.step(now, car, game::speed(car), game::in_seat(car, game::DRIVER) == Some(me));
+        if tell && game::still(car) {
+            game::push(car, [0.0; 3]);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Look {
+    asked: u64,
+    at: Option<f64>,
+}
+
+impl Look {
+    const PACE_MS: f64 = 5000.0;
+
+    fn again(&mut self, now: f64, has: u64, wants: u64) -> bool {
+        if has == wants {
+            self.asked = 0;
+            return false;
+        }
+        if self.asked == wants || self.at.is_some_and(|t| now - t < Self::PACE_MS) {
+            return false;
+        }
+        (self.asked, self.at) = (wants, Some(now));
+        true
+    }
+}
+
+/// Tells when a character knocked over in this game alone is to be made again where its player is: it can't be
+/// moved while it lies, and one that stayed down kept its player out of sight for as long as it did (after
+/// FasterMP's knockdown_step, puppets.rs, GPL-3.0-or-later). It goes over to the next body, as [`Look`] does.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Left {
+    since: Option<(f64, f64)>,
+    at: Option<f64>,
+}
+
+impl Left {
+    const PACE_MS: f64 = 12_000.0;
+    const HEAR_MS: f64 = 500.0;
+
+    fn due(&mut self, now: f64, down: bool, limp: bool, up: bool, off: f32) -> bool {
+        if !down || !up {
+            self.since = None;
+            return false;
+        }
+        let (since, seen) = self.since.get_or_insert((now, now));
+        if now - std::mem::replace(seen, now) > 1000.0 {
+            *since = now;
+        }
+        let wait = if off > 2.5 { Self::HEAR_MS } else if limp { 2000.0 } else { 5000.0 };
+        if now - *since < wait || self.at.is_some_and(|t| now - t < Self::PACE_MS) {
+            return false;
+        }
+        (self.since, self.at) = (None, Some(now));
+        true
+    }
+}
+
+fn on_their_feet(f: &State, m: &Moves, heard: bool) -> bool {
+    use crate::moves::Action as A;
+    heard && f.flags & (state::DEAD | state::IN_VEHICLE | state::JUMPING) == 0
+        && f.vel[2].abs() < 3.0
+        && u64::from(m.time) + 1000 >= u64::from(f.time)
+        && matches!(m.action, A::None | A::Crouch | A::Cover | A::Aim | A::Melee | A::HandsUp | A::Phone)
+}
 
 impl Body {
+    pub fn of_another() -> Body {
+        Body { another: true, ..Body::default() }
+    }
+
+    pub fn start_over(&mut self) -> Body {
+        let mut old = std::mem::take(self);
+        old.drop_making();
+        self.jumps = old.jumps + u32::from(old.lost);
+        (self.exact, self.look, self.left, self.another) = (old.exact.take(), old.look, old.left, old.another);
+        old
+    }
+
     pub fn drive(&mut self, now: f64, me: Entity, friend: Option<&State>, seat: Option<(Entity, i32)>, down: bool, m: &Moves, newest: Option<&State>) {
         if self.entity.is_some_and(|e| !game::alive(e)) {
             crate::exact::unwant();
-            *self = Body { doing: "lost it, making it again", jumps: self.jumps, snaps: self.snaps, exact: self.exact.take(), ..Body::default() };
+            *self = Body { doing: "lost it, making it again", jumps: self.jumps, snaps: self.snaps, exact: self.exact.take(), look: self.look, left: self.left, another: self.another, ..Body::default() };
         }
         if let Some(c) = self.creating.take() {
             match c.poll() {
@@ -77,13 +190,25 @@ impl Body {
         }
         let dt = ((now - self.last_at) / 1000.0) as f32;
         self.last_at = now;
+        let ready = self.settled && !self.hidden && !down && seat.is_none() && !self.lost && now >= self.rest_until;
+        if let Some(e) = self.entity
+            && self.moves.scene(now, e, me, friend, m, ready)
+        {
+            if self.exact.is_some() {
+                crate::exact::unwant();
+            }
+            (self.walking, self.settled, self.go, self.behind, self.nudged) = (false, false, None, None, None);
+            self.doing = self.moves.doing;
+            self.lost |= self.moves.scene_stuck();
+            return;
+        }
         let Some(f) = friend else {
             if let Some(e) = self.entity.filter(|_| !self.hidden) {
                 self.sat = None;
                 self.let_go(e);
                 self.moves.rest(e);
                 if game::in_vehicle(e) {
-                    if now >= self.moved_at + 1000.0 {
+                    if now >= self.moved_at + 1000.0 && game::vehicle_of(e).is_none_or(|car| self.stops.may_get_out(now, car, me)) {
                         self.moved_at = now;
                         game::get_out_now(e);
                     }
@@ -102,12 +227,18 @@ impl Body {
         }
         let range = distance(f.pos, game::position(me));
         let near = range < NEAR;
+        let left = near && !self.hidden && !down && !self.lost
+            && self.entity.is_some_and(|e| self.left_lying(now, e, f, m, newest.is_some()));
         match self.entity {
             Some(e) if f.model != 0 && !self.hidden && !down && f.flags & state::IN_VEHICLE == 0 && !game::in_vehicle(e)
-                && game::model(e) != f.model && game::person_model(f.model) && REMADE_FOR.swap(f.model, std::sync::atomic::Ordering::Relaxed) != f.model =>
+                && self.look.again(now, game::model(e), f.model) && game::person_model(f.model) =>
             {
                 game::note(&format!("body: friend's look is now {:016X}, making it again", f.model));
                 (self.lost, self.doing) = (true, "new look, making it again");
+            }
+            Some(_) if left => {
+                crate::exact::unwant();
+                (self.lost, self.doing) = (true, "left lying, making it again");
             }
             Some(e) => {
                 if down && !self.hidden && near {
@@ -117,9 +248,20 @@ impl Body {
                     self.follow(now, dt, e, f, range, m, newest.unwrap_or(f));
                 }
             }
-            None if near && now >= self.retry_at => self.create(now, f),
+            None if worth_making(range, self.exact.is_some(), seat.is_some()) && now >= self.retry_at => self.create(now, f),
             None => {}
         }
+    }
+
+    fn left_lying(&mut self, now: f64, e: Entity, f: &State, m: &Moves, heard: bool) -> bool {
+        let down = game::down(e);
+        let (limp, off) = if down { (game::limp(e), distance(game::position(e), f.pos)) } else { (false, 0.0) };
+        let up = down && on_their_feet(f, m, heard) && !game::in_vehicle(e) && !game::carried(e);
+        let due = self.left.due(now, down, limp, up, off);
+        if due {
+            game::note(&format!("body: lies here {off:.1} m from them while they are up, making it again"));
+        }
+        due
     }
 
     pub fn busy(&self) -> bool {
@@ -150,7 +292,8 @@ impl Body {
         self.making_for = Default::default();
         self.tries += 1;
         self.retry_at = now + if self.tries < 100 { 100.0 } else { 2000.0 };
-        self.creating = game::create(model, f.pos, f.heading);
+        let another = self.another;
+        self.creating = game::create_as(model, f.pos, f.heading, || (!another).then(|| crate::looks::friends(model)).flatten());
         self.doing = "creating";
     }
 
@@ -167,11 +310,11 @@ impl Body {
                     return self.sat == seat;
                 }
                 let far = distance(game::position(car), game::position(me));
-                if far > SEAT_NEAR {
+                if far > SEAT_NEAR || !game::seats_people() {
                     return false;
                 }
                 if let Some(p) = game::in_seat(car, n).filter(|p| *p != e) {
-                    if p != me && now >= self.evict_at && far < 40.0 {
+                    if p != me && now >= self.evict_at && far < 40.0 && self.stops.may_get_out(now, car, me) {
                         game::get_out(p, car);
                         self.evict_at = now + 3000.0;
                     }
@@ -228,7 +371,7 @@ impl Body {
 
     #[allow(clippy::too_many_arguments)]
     fn follow(&mut self, now: f64, dt: f32, e: Entity, f: &State, range: f32, m: &Moves, newest: &State) {
-        let near = range < if self.exact.is_some() { NEAR } else { SEAT_NEAR } - if self.hidden { 20.0 } else { 0.0 };
+        let near = range < reach(self.exact.is_some(), self.hidden);
         let hide = f.flags & state::IN_VEHICLE != 0 || !near;
         if hide != self.hidden {
             if hide && !game::in_vehicle(e) {
@@ -514,7 +657,163 @@ fn unseen(e: Entity, on: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::Stuck;
+    use super::{Body, Entity, Left, STANDS, Stops, Look, Stuck, on_their_feet, reach, worth_making};
+    use crate::moves::{Action, Moves};
+    use crate::state::{self, State};
+
+    const LUCIA: u64 = 1;
+    const JASON: u64 = 2;
+
+    #[test]
+    fn a_new_look_is_seen_on_every_player_and_again_when_picked_again() {
+        let (mut two, mut three) = (Look::default(), Look::default());
+        assert!(!two.again(0.0, JASON, JASON) && !three.again(0.0, JASON, JASON));
+        assert!(two.again(10.0, JASON, LUCIA));
+        assert!(three.again(20.0, JASON, LUCIA), "the same look on another player");
+        assert!(!two.again(500.0, LUCIA, LUCIA));
+        assert!(two.again(9000.0, LUCIA, JASON));
+        assert!(!two.again(9500.0, JASON, JASON));
+        assert!(two.again(20_000.0, JASON, LUCIA));
+    }
+
+    #[test]
+    fn a_look_this_game_cannot_make_is_tried_once_and_changes_are_paced() {
+        let mut b = Body::default();
+        let mut tries = 0;
+        for frame in 0..36_000 {
+            if b.look.again(f64::from(frame) * 16.7, JASON, 99) {
+                tries += 1;
+                b.lost = true;
+                let old = b.start_over();
+                assert!(old.lost && !b.lost);
+            }
+        }
+        assert_eq!((tries, b.jumps), (1, 1));
+        let (mut l, mut has, mut tries) = (Look::default(), JASON, 0);
+        for frame in 0..3600 {
+            let wants = if frame < 3000 { 1 + frame / 7 % 5 } else { 9 };
+            if l.again(frame as f64 * 16.7, has, wants) {
+                (has, tries) = (wants, tries + 1);
+            }
+        }
+        assert!((9..=13).contains(&tries), "{tries}");
+        assert_eq!(has, 9);
+    }
+
+    fn due_at(left: &mut Left, from: f64, for_ms: f64, how: &dyn Fn(f64) -> (bool, bool, bool, f32)) -> Option<f64> {
+        (0..(for_ms / 16.0) as u32).map(|i| f64::from(i) * 16.0).find(|t| {
+            let (down, limp, up, off) = how(*t);
+            left.due(from + t, down, limp, up, off)
+        })
+    }
+
+    #[test]
+    fn a_friend_knocked_over_here_alone_is_made_again_where_they_are() {
+        let run = |how: &dyn Fn(f64) -> (bool, bool, bool, f32)| due_at(&mut Left::default(), 0.0, 20_000.0, how);
+        assert!(run(&|t| (true, true, true, t as f32 * 0.006)).is_some_and(|t| (500.0..600.0).contains(&t)));
+        assert!(run(&|_| (true, true, true, 0.5)).is_some_and(|t| (2000.0..2050.0).contains(&t)));
+        assert_eq!(run(&|t| (t < 3500.0, t < 1800.0, true, 0.5)), None, "it got up by itself");
+        assert!(run(&|t| (true, t < 1000.0, true, 0.5)).is_some_and(|t| (5000.0..5050.0).contains(&t)), "stuck getting up");
+        assert_eq!(run(&|_| (true, true, false, 9.0)), None);
+        assert_eq!(run(&|_| (false, false, true, 9.0)), None);
+        assert_eq!(run(&|t| (true, true, t < 300.0, 4.0)), None);
+    }
+
+    #[test]
+    fn it_is_made_again_at_most_every_twelve_seconds_for_each_player() {
+        let (mut b, mut other, mut times) = (Body::default(), Body::default(), Vec::new());
+        for frame in 0..3750 {
+            let now = f64::from(frame) * 16.0;
+            if b.left.due(now, true, true, true, 6.0) {
+                times.push(now);
+                b.lost = true;
+                b.start_over();
+            }
+        }
+        assert_eq!(times.len(), 5, "{times:?}");
+        assert!(times.windows(2).all(|w| w[1] - w[0] >= Left::PACE_MS));
+        assert!(due_at(&mut other.left, 60_000.0, 1000.0, &|_| (true, true, true, 6.0)).is_some());
+    }
+
+    #[test]
+    fn a_car_stands_before_anybody_is_taken_out_of_it_or_a_second_goes_by() {
+        let car = |n| Entity { lo: n, hi: 1 };
+        let run = |speed: &dyn Fn(f64) -> f32, mine| {
+            let (mut s, mut told) = (Stops::default(), 0);
+            let out = (0..600).map(|i| f64::from(i) * 16.0).find(|t| {
+                let (out, tell) = s.step(*t, car(1), speed(*t), mine);
+                told += i32::from(tell);
+                out
+            });
+            (out, told)
+        };
+        assert_eq!(run(&|_| 0.0, false), (Some(0.0), 0));
+        let (out, told) = run(&|t| if t < 300.0 { 9.0 } else { 0.1 }, false);
+        assert!(out.is_some_and(|t| (300.0..320.0).contains(&t)) && (2..5).contains(&told), "{out:?} {told}");
+        for speed in [9.0, f32::NAN] {
+            assert!(run(&|_| speed, false).0.is_some_and(|t| (1000.0..1020.0).contains(&t)));
+        }
+        assert_eq!(run(&|_| 9.0, true), (None, 0));
+        assert!(run(&|t| if t < 5000.0 { STANDS } else { 0.0 }, true).0.is_some_and(|t| t >= 5000.0));
+        let mut s = Stops::default();
+        assert_eq!(s.step(0.0, car(1), 9.0, false), (false, true));
+        assert_eq!(s.step(990.0, car(1), 9.0, false), (false, true));
+        assert_eq!(s.step(1001.0, car(2), 9.0, false), (false, true));
+        assert_eq!(s.step(9000.0, car(2), 9.0, false), (false, true));
+    }
+
+    #[test]
+    fn someone_far_off_is_not_made_over_and_over_unseen() {
+        let run = |off: &dyn Fn(f32) -> f32, exact: bool| {
+            let (mut body, mut made, mut shown) = (None::<(f32, bool)>, 0, 0);
+            for i in 0..3750 {
+                let at = off(i as f32 * 0.016);
+                body = match body {
+                    None if worth_making(at, exact, false) => {
+                        made += 1;
+                        Some((at, false))
+                    }
+                    Some((was, true)) if (at - was).abs() > 40.0 => None, // out of a hidden one's reach
+                    Some((was, hidden)) => {
+                        let hide = at >= reach(exact, hidden);
+                        Some((if hide { was } else { at }, hide))
+                    }
+                    None => None,
+                };
+                shown += u32::from(body.is_some_and(|b| !b.1));
+            }
+            (made, shown)
+        };
+        let about = |t: f32| 197.0 + 48.0 * (t * 0.35).cos();
+        assert_eq!(run(&about, false), (0, 0));
+        assert!(matches!(run(&about, true), (1, 3500..)));
+        assert_eq!(run(&|t| 105.0 + 10.0 * t.sin(), false).0, 1);
+        assert!(run(&|t| 300.0 - 5.0 * t, false).1 > 1000);
+        assert!(worth_making(200.0, false, true) && !worth_making(260.0, true, true));
+    }
+
+    #[test]
+    fn time_nobody_looked_doesnt_count_as_lying() {
+        let mut l = Left::default();
+        assert!(!l.due(0.0, true, true, true, 0.5));
+        assert!(!l.due(9000.0, true, true, true, 0.5), "a scene, or a pause");
+        assert!(due_at(&mut l, 9016.0, 3000.0, &|_| (true, true, true, 0.5)).is_some_and(|t| t > 1900.0));
+    }
+
+    #[test]
+    fn only_someone_known_to_be_on_their_feet_counts_as_up() {
+        let f = |flags| State { time: 5000, flags, ..State::default() };
+        let m = |action| Moves { time: 4950, action, ..Moves::default() };
+        assert!(on_their_feet(&f(0), &m(Action::None), true) && on_their_feet(&f(0), &m(Action::Melee), true));
+        for flag in [state::DEAD, state::IN_VEHICLE, state::JUMPING] {
+            assert!(!on_their_feet(&f(flag), &m(Action::None), true));
+        }
+        for a in [Action::Ragdoll, Action::Fall, Action::Climb, Action::Ladder, Action::Swim, Action::Dive, Action::SkyDive, Action::Parachute, Action::Scenario] {
+            assert!(!on_their_feet(&f(0), &m(a), true), "{a:?}");
+        }
+        assert!(!on_their_feet(&f(0), &Moves::default(), true) && !on_their_feet(&f(0), &m(Action::None), false));
+        assert!(!on_their_feet(&State { vel: [0.0, 0.0, f32::NAN], ..f(0) }, &m(Action::None), true));
+    }
 
     #[test]
     fn only_a_body_that_gets_no_closer_is_put_there() {
