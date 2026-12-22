@@ -51,20 +51,36 @@ fn number(e: Entity) -> Option<(usize, u32)> {
     (id & 0x3E_0000 == 0x4_0000).then_some((at, id))
 }
 
+/// By the kind of its model and its own class: cars, quads and motorbikes, all of which have a wheel and a
+/// driver's seat. Not boats, aircraft, bicycles, trains and trailers. The class is the kind once more: the game
+/// copies it from the model as it makes the vehicle (F3F5A1). So it is 7 for a motorbike, and with "6 at most" for
+/// all of them, as FasterMP has it, no motorbike ever counted (up to 0.3.10).
 fn runs_on_roads(kind: u8, class: u8) -> bool {
-    matches!(kind, 0 | 2 | 7) && class <= 6
+    matches!(kind, 0 | 2) && class <= 6 || kind == 7 && class == 7
+}
+
+pub fn readable() -> bool {
+    base().is_some()
 }
 
 pub fn on_road(e: Entity) -> bool {
-    fn look(e: Entity) -> Option<bool> {
+    kind(e).is_some_and(|(kind, class)| runs_on_roads(kind, class))
+}
+
+pub(super) fn kind(e: Entity) -> Option<(u8, u8)> {
+    #[cfg(test)]
+    if let Some(k) = game::pretend::kind(e) {
+        return Some((k, k));
+    }
+    fn look(e: Entity) -> Option<(u8, u8)> {
         base()?;
         let (at, _) = number(e)?;
         let [lo, hi] = world::read::<2>(at + 0x20)?;
         let model = lo as usize | (hi as usize) << 32;
         let vehicle = word(at + 0x30)? as u8 == 2;
-        Some(vehicle && runs_on_roads(word(model.checked_add(0x1DC)?)? as u8, word(at + 0xFA)? as u8))
+        vehicle.then_some((word(model.checked_add(0x1DC)?)? as u8, word(at + 0xFA)? as u8))
     }
-    look(e).unwrap_or(false)
+    look(e)
 }
 
 const STEERING: u64 = 0x74D5_E091 << 32;
@@ -121,7 +137,7 @@ fn stood(list: Option<u32>, body: Option<u8>, hurt: Option<bool>) -> [Option<u64
     std::array::from_fn(|i| (SWITCHES[i].0 != BREAKS || body.is_some()).then_some(was[i]))
 }
 
-fn body(e: Entity) -> Option<u8> {
+pub(super) fn body(e: Entity) -> Option<u8> {
     locked(|base| {
         let (_, id) = number(e)?;
         // SAFETY: the game's own look-up by a vehicle's number, checked in `base`. It only reads, and gives 0
@@ -203,6 +219,7 @@ pub fn after(now: f64, friend: Option<(Entity, i32)>, mine: Option<(Entity, i32)
     for (i, s) in all.iter_mut().enumerate() {
         let theirs = still_theirs(friend.filter(|f| f.0 == s.e).map(|f| f.1), mine == Some((s.e, DRIVER)));
         if is_out(&mut s.out, theirs, now) && one.is_none() && s.look.may(now, 500.0) && game::still(s.e)
+            && !super::air::aloft(s.e)
             && !about_to_blow(game::exists("IS_ENTITY_ON_FIRE") && game::yes(game::call("IS_ENTITY_ON_FIRE", &[s.e.lo, s.e.hi])), Game { fires: false }.health(s.e))
         {
             one = Some(i);
@@ -214,6 +231,7 @@ pub fn after(now: f64, friend: Option<(Entity, i32)>, mine: Option<(Entity, i32)
     }
     drop(all);
     super::straighten();
+    super::air::after();
 }
 
 const MOVES_OFF: f32 = 0.3;
@@ -244,7 +262,8 @@ struct Parked {
 
 /// A copy that stands some 20 m or more off sleeps: a speed given to it and ACTIVATE_PHYSICS do nothing, so its
 /// owner drove off and it stood there until it was put metres further on. SET_VEHICLE_FORWARD_SPEED moves it.
-/// For cars a player drives only: with the street's cars pushed too, FasterMP's game crashed.
+/// For cars a player drives only: with the street's cars pushed too, FasterMP's game crashed. Bicycles too: the
+/// function looks itself whether each part it needs is there (213B820).
 pub fn set_off(e: Entity, vel: [f32; 3], player: Entity) {
     static PARKED: Mutex<Vec<Parked>> = Mutex::new(Vec::new());
     let now = Instant::now();
@@ -271,10 +290,10 @@ pub fn set_off(e: Entity, vel: [f32; 3], player: Entity) {
     let way = [-yaw.sin() * push.signum(), yaw.cos() * push.signum()];
     let reach = 3.5 + (push.abs() * 1.5).max(3.0);
     let to = [from[0] + way[0] * reach, from[1] + way[1] * reach, from[2]];
-    if !on_road(e) || in_use(e) || crate::damage::loose(e) || !ready(e) || game::collided(e) || nearby(game::position(player), from, to) {
+    if !(on_road(e) || super::ground::two_wheels(e)) || in_use(e) || crate::damage::loose(e) || !ready(e) || game::collided(e) || nearby(game::position(player), from, to) {
         return;
     }
-    let seated: Vec<Entity> = (DRIVER..8).filter_map(|s| game::in_seat(e, s)).collect();
+    let seated: Vec<Entity> = game::everyone_in(e);
     if game::vehicles().into_iter().any(|o| o != e && in_lane(from, way, game::position(o), reach + 2.5, 2.5))
         || game::peds().into_iter().any(|o| !seated.contains(&o) && in_lane(from, way, game::position(o), reach, 2.0))
     {
@@ -451,9 +470,9 @@ mod tests {
 
     #[test]
     fn only_what_has_a_wheel_counts_as_a_road_car() {
-        assert!(runs_on_roads(0, 0) && runs_on_roads(2, 3) && runs_on_roads(7, 6));
+        assert!(runs_on_roads(0, 0) && runs_on_roads(2, 2) && runs_on_roads(7, 7));
         assert!([1, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 255].into_iter().all(|k| !runs_on_roads(k, 0)));
-        assert!(!runs_on_roads(0, 7));
+        assert!(!runs_on_roads(0, 7) && !runs_on_roads(7, 8));
     }
 
     #[test]

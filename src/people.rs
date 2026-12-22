@@ -20,6 +20,12 @@ const MOST_KNOWN: usize = 400;
 const CLOSE: f32 = 40.0;
 const WRONG_MS: f64 = 5000.0;
 const KNOCK_MS: u32 = 8000;
+const FELL_MS: f64 = 40.0;
+const ASTRAY: f32 = 4.0;
+const FOLLOW_MS: f64 = 2500.0;
+const THROWN: f32 = 15.0;
+const OWED_MS: f64 = 5000.0;
+const MOST_OWED: usize = 60;
 const SLOW_MS: f64 = 10_000.0;
 const MOST_SLOW: usize = 3;
 const REPEATS: u8 = 4;
@@ -203,6 +209,8 @@ pub struct Sender {
     pub friend: Option<Entity>,
     looked_at: f64,
     to_read: Vec<Entity>,
+    owed: Vec<(Hit, f64)>,
+    owed_pace: crate::cars::Every,
 }
 
 #[derive(Default)]
@@ -316,14 +324,36 @@ impl Sender {
         looks::tell(now, whose, self.ids.values_mut().filter(|k| k.sent).map(|k| (k.id, k.model, &mut k.look)))
     }
 
-    pub fn hit(&mut self, hits: &Hits, me: Entity) {
-        let here = game::position(me);
+    pub fn id_of(&self, e: Entity) -> Option<u16> {
+        self.ids.get(&e).filter(|k| k.sent).map(|k| k.id)
+    }
+    pub fn with_id(&self, id: u16) -> Option<Entity> {
+        self.ids.iter().find(|(_, k)| k.id == id).map(|(e, _)| *e)
+    }
+
+    pub fn hit(&mut self, hits: &Hits, now: f64) {
         for h in &hits.0 {
-            let Some((e, k)) = self.ids.iter_mut().find(|(_, k)| k.id == h.id) else { continue };
-            if !game::alive(*e) || game::dead(*e) || game::in_story(*e) || distance(game::position(*e), here) > HURT_AROUND {
-                continue;
+            let room = self.owed.len() < MOST_OWED && self.ids.values().any(|k| k.id == h.id);
+            match self.owed.iter_mut().find(|o| o.0.id == h.id) {
+                Some((o, at)) => (o.lost, o.dead, *at) = (o.lost.max(h.lost), o.dead || h.dead, now),
+                None if room => self.owed.push((*h, now)),
+                None => {}
             }
-            if game::in_vehicle(*e) || !game::steady(*e) || !game::still(*e) {
+        }
+    }
+
+    pub fn settle(&mut self, now: f64, me: Entity) {
+        self.owed.retain(|o| now - o.1 < OWED_MS);
+        if self.owed.is_empty() || !self.owed_pace.may(now, 30.0) {
+            return;
+        }
+        let here = game::position(me);
+        let ids = &mut self.ids;
+        self.owed.retain(|(h, _)| ids.iter().find(|(_, k)| k.id == h.id).is_some_and(|(e, k)| game::alive(*e) && !game::dead(*e) && (h.dead || h.lost > k.lost)));
+        for i in 0..self.owed.len() {
+            let h = self.owed[i].0;
+            let Some((e, k)) = ids.iter_mut().find(|(_, k)| k.id == h.id) else { continue };
+            if game::in_story(*e) || distance(game::position(*e), here) > HURT_AROUND || game::in_vehicle(*e) || !game::steady(*e) || !game::still(*e) {
                 continue;
             }
             let more = k.owes(h.lost);
@@ -331,11 +361,13 @@ impl Sender {
             let before = game::health(*e);
             if h.dead {
                 game::kill(*e);
-            } else if more > 0 {
+            } else {
                 game::hurt(*e, more);
                 let gap = self.friend.filter(|f| game::alive(*f)).map(|f| distance(game::position(f), game::position(*e)));
                 self.last_hit = format!("id {} hp {before} -> {} (-{more}), friend {gap:.1?} m away", h.id, game::health(*e));
             }
+            self.owed.swap_remove(i);
+            return;
         }
     }
 }
@@ -507,6 +539,18 @@ enum Doing {
     Posing,
 }
 
+#[derive(Default)]
+struct Lie {
+    since: Option<f64>,
+    at: f64,
+    times: u32,
+    dead: bool,
+    fell: bool,
+    first: bool,
+    pushed: f64,
+    due: Option<f64>,
+}
+
 struct Shown {
     lost: bool,
     who: Someone,
@@ -523,6 +567,7 @@ struct Shown {
     posed: Posed,
     order: (f64, f32, f32),
     lying: (bool, bool),
+    lie: Lie,
     wrong_since: Option<f64>,
     health: Health,
 }
@@ -579,6 +624,7 @@ pub struct Walkers {
     time: u32,
     heard: f64,
     pace: crate::cars::Pace,
+    fells: crate::cars::Every,
     next_at: f64,
     making: Vec<Making>,
     reports: Reports,
@@ -653,7 +699,7 @@ impl Walkers {
         self.walk_on(now, here, bin);
         self.collect(now, bin);
         for s in self.people.values_mut() {
-            if s.drive(now, me, here, host, bin) {
+            if s.drive(now, me, here, host, &mut self.fells, bin) {
                 self.reports.add(Hit { id: s.who.id, lost: s.health.lost, dead: s.health.dead });
             }
             if std::mem::take(&mut s.lost)
@@ -686,6 +732,13 @@ impl Walkers {
         {
             self.trust.seen(s.who.model, key, wears);
         }
+    }
+
+    pub fn id_of(&self, e: Entity) -> Option<u16> {
+        self.people.iter().find(|(_, s)| s.entity == Some(e)).map(|(id, _)| *id)
+    }
+    pub fn with_id(&self, id: u16) -> Option<Entity> {
+        self.people.get(&id)?.entity
     }
 
     pub fn made(&self) -> Vec<Entity> {
@@ -850,6 +903,7 @@ impl Shown {
             posed: Posed::default(),
             order: (0.0, 0.0, 0.0),
             lying: (false, false),
+            lie: Lie::default(),
             wrong_since: None,
             lost: false,
             health: Health::default(),
@@ -865,10 +919,11 @@ impl Shown {
         self.made_at = now;
         (self.entity, self.tries, self.moved_at, self.looked_at) = (Some(e), 0, now, 0.0);
         (self.doing, self.lying, self.wrong_since, self.posed) = (Doing::Nothing, (false, false), None, Posed::default());
+        self.lie = Lie::default();
         self.health.start_over();
     }
 
-    fn drive(&mut self, now: f64, player: Entity, me: [f32; 3], host: Option<Entity>, bin: &mut Bin) -> bool {
+    fn drive(&mut self, now: f64, player: Entity, me: [f32; 3], host: Option<Entity>, fells: &mut crate::cars::Every, bin: &mut Bin) -> bool {
         let Some(e) = self.entity else { return false };
         if distance(self.who.pos, me) > CLOSE && now - self.moved_at < 50.0 {
             return false;
@@ -885,17 +940,30 @@ impl Shown {
         let news = self.look(now, e);
         let here = game::position(e);
         if self.who.act.lying() {
-            if distance(here, me) < HURT_AROUND {
-                self.lie(now, e);
+            let since = *self.lie.since.get_or_insert_with(|| {
+                self.lie.first = self.lying.0;
+                now
+            });
+            let near = distance(here, me) < HURT_AROUND;
+            if near {
+                self.lie(now, e, fells);
             }
             self.posed = Posed::default();
-            self.lost = distance(here, self.who.pos) > 4.0;
+            let off = distance(here, self.who.pos);
+            let coming = near && off < THROWN && (self.lie.first || now - since < FOLLOW_MS);
+            self.lost = off > ASTRAY && !coming;
+            if coming && !self.lie.first {
+                self.follow(now, e, here);
+            }
             return news;
         }
         if self.doing == Doing::Lying {
-            game::get_out_now(e);
+            if !self.lie.fell {
+                game::get_out_now(e);
+            }
             self.doing = Doing::Nothing;
         }
+        self.lie = Lie::default();
         if self.lying.0 {
             (self.doing, self.posed) = (Doing::Nothing, Posed::default());
             if now - *self.wrong_since.get_or_insert(now) > WRONG_MS {
@@ -927,19 +995,51 @@ impl Shown {
         self.health.see(game::health(e), game::max_health(e), dead)
     }
 
-    fn lie(&mut self, now: f64, e: Entity) {
+    fn lie(&mut self, now: f64, e: Entity, fells: &mut crate::cars::Every) {
         let dead = self.who.act == Act::Dead;
-        let (done, every) = if dead { (self.lying.1, 1000.0) } else { (self.lying.0, 4000.0) };
-        if done || self.doing == Doing::Lying && now - self.order.0 < every {
+        if if dead { self.lying.1 } else { self.lying.0 } {
             return;
         }
+        let l = &self.lie;
+        let same = self.doing == Doing::Lying && l.dead == dead;
+        let wait = match (dead, l.times) {
+            (true, ..3) => 400.0,
+            (true, _) => 2000.0,
+            (false, _) if l.fell => 1000.0,
+            (false, _) => 4000.0,
+        };
+        if same && now - l.at < wait || game::dead(e) || !dead && game::down(e) {
+            return;
+        }
+        if !game::still(e) && now - *self.lie.due.get_or_insert(now) < 300.0 || !fells.may(now, FELL_MS) {
+            return;
+        }
+        let mut fell = false;
         if dead {
             game::only_mine_to_hurt(e, false);
             game::kill(e);
         } else {
-            game::knock_out(e, KNOCK_MS);
+            fell = !same && game::steady(e) && !game::in_vehicle(e) && crate::moves::fall_over(e, false);
+            if !fell {
+                game::knock_out(e, KNOCK_MS);
+            }
         }
-        (self.doing, self.order.0) = (Doing::Lying, now);
+        self.lie = Lie { at: now, times: if same { self.lie.times + 1 } else { 1 }, dead, fell, due: None, ..std::mem::take(&mut self.lie) };
+        self.doing = Doing::Lying;
+    }
+
+    /// Pushes a limp body to where the host's one lies: someone thrown over a wall goes over it here too. By its speed
+    /// only, as the friend's own character is when it falls (moves.rs) and as FasterMP does with the dead: moving a
+    /// limp body by hand ends the fall, and that can crash the game.
+    fn follow(&mut self, now: f64, e: Entity, here: [f32; 3]) {
+        let gap: [f32; 3] = std::array::from_fn(|i| self.who.pos[i] - here[i]);
+        let off = distance(here, self.who.pos);
+        if off < 0.7 || !off.is_finite() || now - self.lie.pushed < 50.0 || !game::limp(e) {
+            return;
+        }
+        self.lie.pushed = now;
+        let speed = (off * 3.0).min(8.0);
+        game::push(e, gap.map(|g| g / off * speed));
     }
 
     fn pose(&mut self, now: f64, e: Entity, player: Entity, here: [f32; 3], me: [f32; 3], host: Option<Entity>) -> bool {
@@ -1392,5 +1492,181 @@ mod tests {
         }
         assert_eq!((said, taken), (2 + i32::from(REPEATS), 75));
         assert!(r.0.is_empty());
+    }
+
+    use crate::game::pretend::{self, Thing};
+
+    struct Street {
+        w: Walkers,
+        bin: Bin,
+        now: f64,
+    }
+
+    const THERE: [f32; 3] = [10.0, 0.0, 0.0];
+
+    impl Street {
+        fn with(ids: std::ops::RangeInclusive<u16>) -> (Street, Vec<Entity>) {
+            let now = pretend::time().unwrap().1;
+            let mut s = Street { w: Walkers::default(), bin: Bin::default(), now };
+            s.says(ids.clone(), Act::Up, THERE);
+            let all = ids.map(|id| {
+                let e = pretend::add(Thing { pos: THERE, model: 7, hp: 150, most: 150, ..Thing::default() });
+                s.w.people.get_mut(&id).unwrap().made(e, now);
+                e
+            });
+            let all = all.collect();
+            s.goes_on(600.0, 1, Act::Up, THERE, |_| false);
+            (s, all)
+        }
+        fn says(&mut self, ids: std::ops::RangeInclusive<u16>, act: Act, pos: [f32; 3]) {
+            let people = ids.map(|id| Someone { id, model: 7, pos, vel: [0.0; 2], heading: 0.0, act }).collect();
+            self.w.hear(Crowd { time: self.now as u32, people }, self.now, true);
+        }
+        fn goes_on(&mut self, ms: f64, most: u16, act: Act, pos: [f32; 3], until: impl Fn(&Street) -> bool) -> f64 {
+            let (from, mut said) = (self.now, 0.0);
+            while self.now - from < ms && !until(self) {
+                if self.now - said >= 90.0 {
+                    said = self.now;
+                    self.says(1..=most, act, pos);
+                }
+                pretend::step(16.0);
+                self.now += 16.0;
+                self.w.run(self.now, pretend::with(|w| w.me), [0.0; 3], None, &[], true, &mut self.bin);
+            }
+            self.now - from
+        }
+    }
+
+    fn odd() -> Vec<String> {
+        pretend::with(|w| w.odd.keys().filter(|k| !k.contains("_THIS_FRAME")).cloned().collect())
+    }
+
+    fn body(e: Entity) -> Thing {
+        pretend::with(|w| w.all[&e].clone())
+    }
+
+    #[test]
+    fn who_is_knocked_down_and_then_dies_lies_at_once_and_is_dead_at_once() {
+        let _game = pretend::start();
+        let (mut s, all) = Street::with(1..=1);
+        let e = all[0];
+        let now = |s: &Street| s.now;
+        let took = s.goes_on(3000.0, 1, Act::Down, THERE, |s| body(e).limp > now(s));
+        assert!(took < 150.0, "{took} ms until they fell");
+        s.goes_on(200.0, 1, Act::Down, THERE, |_| false);
+        let took = s.goes_on(5000.0, 1, Act::Dead, THERE, |_| body(e).dead);
+        assert!(took < 150.0, "{took} ms until they were dead");
+        s.goes_on(5000.0, 1, Act::Dead, THERE, |_| false);
+        assert_eq!(pretend::often("APPLY_DAMAGE_TO_PED"), 1);
+        assert_eq!(odd(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn who_lies_on_at_the_host_after_the_fall_is_kept_down_here() {
+        let _game = pretend::start();
+        let (mut s, all) = Street::with(1..=1);
+        s.goes_on(6000.0, 1, Act::Down, THERE, |_| false);
+        assert!(body(all[0]).out > s.now && pretend::often("_0x54B629567F80CD9A") == 1);
+        assert_eq!(pretend::often("TASK_KNOCKED_OUT"), 1);
+        s.goes_on(200.0, 1, Act::Up, THERE, |_| false);
+        assert_eq!(pretend::often("CLEAR_PED_TASKS"), 1);
+    }
+
+    #[test]
+    fn who_is_thrown_over_a_wall_falls_there_in_the_same_body() {
+        let _game = pretend::start();
+        let (mut s, all) = Street::with(1..=1);
+        let e = all[0];
+        let lands = [17.0, 3.0, 0.0];
+        s.goes_on(200.0, 1, Act::Down, [12.0, 1.0, 1.0], |_| false);
+        s.goes_on(1500.0, 1, Act::Down, lands, |_| false);
+        s.goes_on(1500.0, 1, Act::Dead, lands, |_| false);
+        assert_eq!(s.w.people[&1].entity, Some(e), "made again");
+        let b = body(e);
+        assert!(b.dead && distance(b.pos, lands) < 1.5, "{:?}", b.pos);
+        assert_eq!(odd(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_body_that_cannot_get_to_where_it_lies_is_made_again_there() {
+        let _game = pretend::start();
+        let (mut s, all) = Street::with(1..=1);
+        pretend::with(|w| w.all.get_mut(&all[0]).unwrap().anchored = true);
+        s.goes_on(2000.0, 1, Act::Dead, [18.0, 0.0, 0.0], |_| false);
+        assert_eq!(s.w.people[&1].entity, Some(all[0]));
+        s.goes_on(1500.0, 1, Act::Dead, [18.0, 0.0, 0.0], |_| false);
+        assert_eq!(s.w.people[&1].entity, None);
+    }
+
+    #[test]
+    fn a_whole_crowd_blown_up_is_dead_soon_but_never_in_one_frame() {
+        let _game = pretend::start();
+        let (mut s, all) = Street::with(1..=20);
+        let dead = || all.iter().filter(|e| body(**e).dead).count();
+        let (mut was, mut most) = (0, 0);
+        for _ in 0..125 {
+            s.goes_on(16.0, 20, Act::Dead, THERE, |_| false);
+            (was, most) = (dead(), most.max(dead() - was));
+        }
+        assert_eq!((was, most), (20, 1));
+    }
+
+    #[test]
+    fn what_the_friend_did_is_done_as_soon_as_the_real_one_can_be_touched() {
+        let _game = pretend::start();
+        let me = pretend::with(|w| w.me);
+        for falls in (0..4500).step_by(300) {
+            let mut now = pretend::time().unwrap().1;
+            let up = now + f64::from(falls);
+            let e = pretend::add(Thing { pos: THERE, model: 7, hp: 150, most: 150, limp: up, ..Thing::default() });
+            let (mut host, mut friend) = (Sender::default(), Reports::default());
+            host.look(now, me, THERE, &[], true);
+            friend.add(Hit { id: host.ids[&e].id, lost: 150, dead: true });
+            while !body(e).dead && now < up + 1000.0 {
+                pretend::step(16.0);
+                now += 16.0;
+                friend.due(now).into_iter().for_each(|h| host.hit(&h, now));
+                host.settle(now, me);
+                assert!(!body(e).dead || now >= up, "hurt while falling");
+            }
+            assert!(now - up < 100.0, "{} ms after they were up", now - up);
+            pretend::remove(e);
+        }
+    }
+
+    #[test]
+    fn hits_are_done_one_at_a_time_counted_once_and_forgotten_in_the_end() {
+        let _game = pretend::start();
+        let me = pretend::with(|w| w.me);
+        let mut now = pretend::time().unwrap().1;
+        let all: Vec<Entity> = (0..8).map(|_| pretend::add(Thing { pos: THERE, model: 7, hp: 150, most: 150, ..Thing::default() })).collect();
+        let mut host = Sender::default();
+        host.look(now, me, THERE, &[], true);
+        let ids: Vec<u16> = all.iter().map(|e| host.ids[e].id).collect();
+        for _ in 0..200 {
+            host.hit(&Hits(ids.iter().map(|id| Hit { id: *id, lost: 40, dead: false }).chain((900..1000).map(|id| Hit { id, lost: 9, dead: true })).collect()), now);
+            let was = pretend::often("APPLY_DAMAGE_TO_PED");
+            host.settle(now, me);
+            assert!(pretend::often("APPLY_DAMAGE_TO_PED") - was <= 1);
+            pretend::step(16.0);
+            now += 16.0;
+        }
+        assert!(all.iter().all(|e| body(*e).hp == 110) && host.owed.len() <= all.len());
+        pretend::with(|w| w.all.get_mut(&all[0]).unwrap().limp = now + OWED_MS);
+        host.hit(&Hits(vec![Hit { id: ids[0], lost: 90, dead: false }]), now);
+        pretend::step(OWED_MS + 100.0);
+        host.settle(now + OWED_MS + 100.0, me);
+        assert!(host.owed.is_empty() && body(all[0]).hp == 110);
+    }
+
+    #[test]
+    fn who_this_player_threw_stays_where_they_were_seen_to_land() {
+        let _game = pretend::start();
+        let (mut s, all) = Street::with(1..=1);
+        pretend::with(|w| w.all.get_mut(&all[0]).unwrap().dead = true);
+        s.goes_on(400.0, 1, Act::Up, THERE, |_| false);
+        pretend::asked();
+        s.goes_on(6000.0, 1, Act::Dead, [17.0, 0.0, 0.0], |_| false);
+        assert_eq!((s.w.people[&1].entity, pretend::often("SET_ENTITY_VELOCITY")), (Some(all[0]), 0));
     }
 }

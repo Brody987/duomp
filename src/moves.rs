@@ -303,8 +303,9 @@ fn limp(e: Entity) -> bool {
 }
 
 /// Lets the stand-in fall over: the game's own limp fall, as LuzLink asks for it (reconcile.h). For at least
-/// 1.5 s and at most 3 s, then it gets up by itself. `other`: the kind FasterMP asks for (takeoff.rs).
-fn fall_over(e: Entity, other: bool) {
+/// 1.5 s and at most 3 s, then it gets up by itself. `other`: the kind FasterMP asks for (takeoff.rs). Whether the
+/// game took it.
+pub(crate) fn fall_over(e: Entity, other: bool) -> bool {
     const ASK: &str = "_0x54B629567F80CD9A";
     #[repr(C, align(16))]
     struct Fall([u64; 32]);
@@ -313,6 +314,7 @@ fn fall_over(e: Entity, other: bool) {
     order_to("SET_PED_CAN_RAGDOLL", e, &[1]);
     let taken = exists(ASK) && yes(call(ASK, &[e.lo, e.hi, &raw mut fall.0 as u64]));
     crate::arms::told("fall", &format!("taken {taken}, other kind {other}"));
+    taken
 }
 
 fn task(e: Entity, number: u64) -> bool {
@@ -953,7 +955,7 @@ impl Player {
                 order_to("TASK_PUT_PED_DIRECTLY_INTO_COVER", e, &[xy(p), float(p[2]), -1i64 as u64, 0, 0, 0, 0, 0, 0, 0, 0]);
                 crate::arms::told("cover", "ordered");
             }
-            (A::Ragdoll, _) => fall_over(e, way == 1),
+            (A::Ragdoll, _) => { fall_over(e, way == 1); }
             (A::SkyDive, _) => order_to("TASK_SKY_DIVE", e, &[1]),
             (A::Parachute, 0) => order_to("TASK_PARACHUTE", e, &[1, 1]),
             (A::Parachute, _) => order_to("FORCE_PED_TO_OPEN_PARACHUTE", e, &[]),

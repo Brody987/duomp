@@ -16,7 +16,11 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThreadId, GetThreadId, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, WaitForSingleObject,
 };
 
+mod contacts;
 pub mod events;
+mod rounds;
+mod gone;
+mod scheme;
 mod helpers;
 mod known;
 mod more;
@@ -39,6 +43,7 @@ const GUN: usize = 0x870;
 const SLOTS: usize = 6;
 const LOCKS: usize = 0x900;
 const FRAMES: usize = 0xB40;
+const INSIDE: usize = 0xF00;
 static DATA: AtomicUsize = AtomicUsize::new(0);
 static GUARDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -49,7 +54,7 @@ fn went_in(n: usize) {
     GUARDS[n / 64].fetch_or(1 << (n % 64), Relaxed);
 }
 
-const NAMES: [&str; 111] = [
+const NAMES: [&str; 124] = [
     "no object to ask", "part update", "part place", "list walk", "menu opens", "menu eases", "scripts", "focus", "camera",
     "aim without a gun", "entering", "health", "part link", "part kind", "part near", "held object", "vehicle piece", "missing list",
     "model part", "linked object", "component pool", "seating", "crash camera", "wheel rim", "gone owner",
@@ -73,6 +78,9 @@ const NAMES: [&str; 111] = [
     "late answer", "object without a kind", "no object",
     "tasks begun", "tasks done", "destroyed task", "weapon record", "task record", "task record above", "task record below",
     "wheel's ground", "speed of a wheel's ground",
+    "contacts begun", "contacts done", "contact gone", "body of a contact", "contact gone early",
+    "round begun", "round done", "last round begun", "last round done", "first round begun", "first round done",
+    "pose parts exchanged", "event gone",
 ];
 const SCRIPTS: usize = 6;
 const SHOW_GUNS: usize = 25;
@@ -579,6 +587,10 @@ fn sites(b: usize, data: usize) -> Vec<Site> {
     all.extend(scripts::sites(b, data));
     all.extend(trees::sites(b, data));
     all.extend(wheels::sites(b, data));
+    all.extend(contacts::sites(b, data));
+    all.extend(rounds::sites(b, data));
+    all.extend(scheme::sites(b, data));
+    all.extend(gone::sites(b, data));
     all
 }
 
@@ -605,7 +617,7 @@ fn lay(at: usize, sites: &[Site]) -> Option<Vec<usize>> {
         }
         code.extend_from_slice(&s.code);
     }
-    if code.len() > CODE || FRAMES + FRAME.len() + frames.len() * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>() > PAGE {
+    if code.len() > CODE || FRAMES + FRAME.len() + frames.len() * size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>() > INSIDE {
         return None;
     }
     let (mut old, info) = (0, at + CODE + FRAMES);

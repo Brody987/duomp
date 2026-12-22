@@ -122,6 +122,10 @@ const CONTROLS: usize = 0x4EC_2D10;
 /// looking, and end the game for something without it, such as a trailer (found by larp-coop,
 /// https://github.com/d1ll3x3/larp-coop, GPL-3.0-or-later).
 pub fn steerable(e: crate::game::Entity) -> bool {
+    #[cfg(test)]
+    if let Some(k) = crate::game::pretend::kind(e) {
+        return k != crate::game::pretend::HITCHED;
+    }
     fn look(e: crate::game::Entity) -> Option<bool> {
         static SAME: OnceLock<bool> = OnceLock::new();
         let base = base()?;

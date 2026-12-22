@@ -9,7 +9,7 @@ const MARK_ALL: usize = 107;
 const MARK_CHILD: usize = 108;
 const AT_THEM: usize = 0x8D0;
 const _: () = assert!(AT_THEM >= events::AT_THEM + 4 && AT_THEM + 4 <= super::LOCKS);
-pub(super) const TURNS: events::Turns = events::Turns { begins: BEGINS, ends: ENDS, at: AT_THEM };
+pub(super) const TURNS: events::Turns = events::Turns { begins: BEGINS, ends: ENDS, at: AT_THEM, whole: false };
 
 const BEGINS_IS: [u8; 16] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58];
 const ENDS_IS: [u8; 15] = [0x80, 0xA6, 0xC9, 0, 0, 0, 0xFD, 0x48, 0x83, 0xC4, 0x58, 0x5B, 0x5D, 0x5F, 0x5E];

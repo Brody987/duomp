@@ -1228,7 +1228,7 @@ impl World for Game {
             health: self.health(e),
             doors: bits("_IS_VEHICLE_DOOR_BROKEN", &[], true),
             tyres: bits("IS_VEHICLE_TYRE_BURST", &[0], true),
-            glass: if game::alive(e) && ask("IS_ENTITY_A_VEHICLE", e, &[]) == Some(true) { bits("IS_VEHICLE_WINDOW_INTACT", &[], false) } else { 0 },
+            glass: if game::alive(e) && crate::cars::has_windows(e) && ask("IS_ENTITY_A_VEHICLE", e, &[]) == Some(true) { bits("IS_VEHICLE_WINDOW_INTACT", &[], false) } else { 0 },
             fire: ask("IS_ENTITY_ON_FIRE", e, &[]) == Some(true),
         }
     }
@@ -1253,6 +1253,7 @@ impl World for Game {
     }
     fn obey(&mut self, e: Entity, o: Order) {
         match o {
+            Order::Door(_) | Order::Tyre(_) | Order::Window(_) if crate::cars::air::flies(e) => {}
             Order::Health(i, v) => {
                 let whole = FULL.lock().unwrap_or_else(|e| e.into_inner()).get(&(e.lo, e.hi)).map_or(0.0, |w| w[i]);
                 let want = v.clamp(0.0, 1.0) * whole;

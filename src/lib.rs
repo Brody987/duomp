@@ -93,6 +93,8 @@ mod seats;
 #[cfg(windows)]
 mod signals;
 #[cfg(windows)]
+mod swing;
+#[cfg(windows)]
 mod spent;
 #[cfg(windows)]
 mod turns;

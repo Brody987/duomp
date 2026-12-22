@@ -525,7 +525,6 @@ pub fn tame(e: Entity, player: Entity) {
     }
 }
 
-#[allow(dead_code)]
 pub fn falling(e: Entity) -> bool {
     maybe("IS_PED_FALLING", e)
 }
@@ -649,7 +648,16 @@ pub fn ride(e: Entity) -> Option<(Entity, i32)> {
     }
     let r = call("GET_VEHICLE_PED_IS_USING", &[e.lo, e.hi, 0]);
     let car = Entity { lo: r[0], hi: r[1] }.some()?;
-    (DRIVER..8).find(|s| in_seat(car, *s) == Some(e)).map(|s| (car, s))
+    SEATS.into_iter().find(|s| in_seat(car, *s) == Some(e)).map(|s| (car, s))
+}
+const SEATS: std::ops::Range<i32> = DRIVER..15;
+fn passengers(car: Entity) -> Option<i32> {
+    const MOST: &str = "GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS";
+    exists(MOST).then(|| call(MOST, &[car.lo, car.hi])[0] as i32)
+}
+pub fn everyone_in(car: Entity) -> Vec<Entity> {
+    let end = passengers(car).map_or(8, |n| n.clamp(8, SEATS.end));
+    (DRIVER..end).filter_map(|s| in_seat(car, s)).collect()
 }
 pub fn in_seat(car: Entity, seat: i32) -> Option<Entity> {
     let r = call("GET_PED_IN_VEHICLE_SEAT", &[car.lo, car.hi, seat as i64 as u64]);
@@ -666,20 +674,24 @@ pub fn entering(e: Entity) -> Option<(Entity, i32)> {
     let r = call(ENTERING, &[e.lo, e.hi, 0]);
     let car = Entity { lo: r[0], hi: r[1] }.some().filter(|c| alive(*c))?;
     let seat = call("GET_SEAT_PED_IS_TRYING_TO_ENTER", &[e.lo, e.hi])[0] as i32;
-    Some((car, if (DRIVER..8).contains(&seat) { seat } else { DRIVER }))
+    Some((car, if SEATS.contains(&seat) { seat } else { DRIVER }))
 }
 pub fn pulls_out(e: Entity, other: Entity) -> bool {
     ask("IS_PED_JACKING", e, false) && alive(other) && ask("IS_PED_BEING_JACKED", other, false)
 }
 fn has_seat(seat: i32, passengers: Option<i32>) -> bool {
-    seat == DRIVER || (0..passengers.map_or(8, |n| n.clamp(0, 16))).contains(&seat)
+    (DRIVER..passengers.map_or(8, |n| n.clamp(DRIVER, SEATS.end))).contains(&seat)
+}
+/// Whether anyone can be put into this seat at all: not into a wreck, which ended the game for FasterMP
+/// (world.rs, seatable, GPL-3.0-or-later), nor into one that isn't there.
+pub fn seatable(car: Entity, seat: i32) -> bool {
+    alive(car) && !dead(car) && has_seat(seat, passengers(car))
 }
 fn can_sit(e: Entity, car: Entity, seat: i32) -> bool {
-    let passengers = || exists("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS").then(|| call("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[car.lo, car.hi])[0] as i32);
-    let ok = alive(car) && has_seat(seat, passengers()) && in_seat(car, seat).is_none_or(|p| p == e) && !blind();
+    let ok = seatable(car, seat) && in_seat(car, seat).is_none_or(|p| p == e) && !blind();
     static TOLD: Seldom = Seldom::new(5000.0);
     if !ok && TOLD.may(car) {
-        note(&format!("seats: seat {seat} isn't there or is taken: not put into it"));
+        note(&format!("seats: seat {seat} isn't there, is taken or in a wreck: not put into it"));
     }
     ok
 }
@@ -720,6 +732,22 @@ pub fn peace(me: Entity, group: u64, how: u32, on: bool) {
 pub fn only_driver(car: Entity, who: Option<Entity>) {
     let who = who.unwrap_or_default();
     tell("SET_VEHICLE_EXCLUSIVE_DRIVER", &[car.lo, car.hi, who.lo, who.hi, 0]);
+}
+/// Marks a character as not to be dragged out of a car, or ends that. The game's own check whether one may
+/// pull another out (0x167D380) says no to it before anything begins, whoever asks. The only-driver above
+/// isn't enough: a way in can skip it, and a copy in the player's own group was still dragged out (0.3.8,
+/// two players; the same measured in FasterMP, world.rs, GPL-3.0-or-later).
+pub fn stays_in(e: Entity, on: bool) {
+    const DRAGGED: u64 = 3;
+    tell("SET_PED_CONFIG_FLAG", &[e.lo, e.hi, DRAGGED, on.into()]);
+    static TOLD: Seldom = Seldom::new(60_000.0);
+    if on && exists("GET_PED_CONFIG_FLAG") && !yes(call("GET_PED_CONFIG_FLAG", &[e.lo, e.hi, DRAGGED])) && TOLD.may(e) {
+        note("seats: the game didn't take it that the friend stays in the car");
+    }
+}
+pub fn wants_in() -> bool {
+    const PRESSED: &str = "IS_CONTROL_JUST_PRESSED";
+    exists(PRESSED) && yes(call(PRESSED, &[0, hash("INPUT_ENTER") & 0xFFFF_FFFF]))
 }
 pub fn wanted(me: Entity) -> u8 {
     if !exists("GET_PLAYER_WANTED_LEVEL") {
@@ -793,12 +821,12 @@ pub fn board(me: Entity, car: Entity, seat: i32) {
     forget(me, OUT);
     when_still(me, BOARD, &[me.lo, me.hi, car.lo, car.hi, seat as i64 as u64]);
 }
-fn can_climb_out(upright: f32, speed: f32) -> bool {
-    upright > 0.5 && speed < 3.0
+fn can_climb_out(upright: f32, speed: f32, airborne: bool) -> bool {
+    upright > 0.5 && speed < 3.0 && !airborne
 }
 pub fn get_out(e: Entity, car: Entity) {
     let get = |name: &'static str, missing: f32| if exists(name) { unf(call(name, &[car.lo, car.hi])[0]) } else { missing };
-    if ride(e).is_none_or(|r| r.0 != car) || !can_climb_out(get("GET_ENTITY_UPRIGHT_VALUE", 1.0), get("GET_ENTITY_SPEED", 0.0)) {
+    if ride(e).is_none_or(|r| r.0 != car) || !can_climb_out(get("GET_ENTITY_UPRIGHT_VALUE", 1.0), get("GET_ENTITY_SPEED", 0.0), crate::cars::aboard::airborne(car)) {
         return get_out_now(e);
     }
     forget(e, INTO);
@@ -840,7 +868,7 @@ impl Seldom {
     }
 }
 
-fn clock_ms() -> f64 {
+pub fn clock_ms() -> f64 {
     #[cfg(test)]
     if let Some(t) = pretend::time() {
         return t.1;
@@ -893,6 +921,13 @@ pub fn push(e: Entity, v: [f32; 3]) {
 }
 pub fn engine_on(car: Entity) {
     call("SET_VEHICLE_ENGINE_ON", &[car.lo, car.hi, 1, 1, 0]);
+}
+pub fn in_air(e: Entity) -> bool {
+    ask("IS_ENTITY_IN_AIR", e, false)
+}
+pub fn above_ground(e: Entity) -> Option<f32> {
+    const HIGH: &str = "GET_ENTITY_HEIGHT_ABOVE_GROUND";
+    exists(HIGH).then(|| unf(call(HIGH, &[e.lo, e.hi, 0])[0])).filter(|h| h.is_finite())
 }
 pub fn speed(e: Entity) -> f32 {
     if exists("GET_ENTITY_SPEED") { unf(call("GET_ENTITY_SPEED", &[e.lo, e.hi])[0]) } else { 0.0 }
@@ -983,7 +1018,7 @@ pub fn let_go(car: Entity, driver: Option<Entity>, speed: f32) {
         call("SET_ENTITY_INVINCIBLE", &[d.lo, d.hi, 0]);
         call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &[d.lo, d.hi, 0]);
         visible(d, true);
-        if !floats(car) {
+        if !floats(car) && !crate::cars::air::flies(car) {
             tell("TASK_VEHICLE_DRIVE_WANDER", &[d.lo, d.hi, car.lo, car.hi, f(speed.max(10.0)), 786_603, 0]);
         }
         let h = Held([d.lo, d.hi]);
@@ -1015,7 +1050,7 @@ pub fn put_away(car: Entity, on: bool) {
     tell("FREEZE_ENTITY_POSITION", &[car.lo, car.hi, on.into()]);
 }
 fn in_and(car: Entity) -> Vec<Entity> {
-    (DRIVER..8).filter_map(|s| in_seat(car, s)).chain([car]).collect()
+    everyone_in(car).into_iter().chain([car]).collect()
 }
 pub fn set_aside(e: Entity, on: bool) {
     visible(e, !on);
@@ -1137,18 +1172,27 @@ pub fn vehicle_model(model: u64) -> bool {
 }
 
 pub fn floats(e: Entity) -> bool {
-    static KNOWN: std::sync::Mutex<Vec<(u64, bool)>> = std::sync::Mutex::new(Vec::new());
-    const BOAT: &str = "IS_THIS_MODEL_A_BOAT";
-    let model = model(e);
-    if model == 0 || !exists(BOAT) {
+    boat_model(model(e))
+}
+pub fn boat_model(model: u64) -> bool {
+    static KNOWN: Known = Known::new(Vec::new());
+    model_is("IS_THIS_MODEL_A_BOAT", &KNOWN, model)
+}
+pub fn train_model(model: u64) -> bool {
+    static KNOWN: Known = Known::new(Vec::new());
+    model_is("IS_THIS_MODEL_A_TRAIN", &KNOWN, model)
+}
+type Known = std::sync::Mutex<Vec<(u64, bool)>>;
+fn model_is(question: &'static str, known: &Known, model: u64) -> bool {
+    if model == 0 || !exists(question) {
         return false;
     }
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(k) = known.iter().find(|k| k.0 == model) {
         return k.1;
     }
-    let is = yes(call(BOAT, &[model]));
-    if known.len() < 1000 && !is_broken(BOAT) {
+    let is = yes(call(question, &[model]));
+    if known.len() < 1000 && !is_broken(question) {
         known.push((model, is));
     }
     is
@@ -1720,7 +1764,10 @@ mod tests {
     fn only_seats_a_car_has_and_only_standing_cars_are_climbed_out_of() {
         assert!(has_seat(DRIVER, Some(0)) && !has_seat(0, Some(0)) && has_seat(2, Some(3)) && !has_seat(3, Some(3)));
         assert!(has_seat(7, None) && !has_seat(8, None) && !has_seat(-2, None) && !has_seat(0, Some(-1)));
-        assert!(can_climb_out(1.0, 0.0) && !can_climb_out(0.2, 0.0) && !can_climb_out(1.0, 3.5));
+        assert!(!has_seat(DRIVER, Some(-1)), "a trailer");
+        assert!(has_seat(14, Some(40)) && !has_seat(15, Some(40)), "the game has no more");
+        assert!(can_climb_out(1.0, 0.0, false) && !can_climb_out(0.2, 0.0, false) && !can_climb_out(1.0, 3.5, false));
+        assert!(!can_climb_out(1.0, 0.0, true), "a helicopter that hovers");
     }
 
     #[test]

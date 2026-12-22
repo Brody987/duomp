@@ -21,7 +21,7 @@ pub fn way<T: PartialEq>(going: Option<(T, i32)>, theirs: Option<(T, i32)>, boar
 
 pub fn pick(theirs: Option<i32>, free: impl Fn(i32) -> bool) -> Option<i32> {
     let wheel = theirs.filter(|t| *t != DRIVER).map(|_| DRIVER);
-    wheel.into_iter().chain(0..7).find(|s| theirs != Some(*s) && free(*s))
+    wheel.into_iter().chain(0..8).find(|s| theirs != Some(*s) && free(*s))
 }
 
 pub struct Pair {

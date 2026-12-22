@@ -272,7 +272,7 @@ struct Halt {
 }
 
 fn goes_whole(car: Entity, all: &[(Entity, bool)]) -> bool {
-    all.contains(&(car, true)) && !in_use(car) && (DRIVER..8).filter_map(|s| game::in_seat(car, s)).all(|p| all.contains(&(p, false)))
+    all.contains(&(car, true)) && !in_use(car) && game::everyone_in(car).into_iter().all(|p| all.contains(&(p, false)))
 }
 
 impl Halts {
@@ -317,7 +317,7 @@ fn facts(t: f64, x: &Trash, crowded: bool, halts: &Halts, all: &[(Entity, bool)]
     }
     f.still = game::still(e) && !crate::paint::busy(e);
     if x.vehicle {
-        let seated: Vec<Entity> = (DRIVER..8).filter_map(|s| game::in_seat(e, s)).collect();
+        let seated: Vec<Entity> = game::everyone_in(e);
         f.seats = match () {
             () if in_use(e) || seated.iter().any(|p| game::is_player(*p) || game::belongs_here(*p)) => Seats::Known,
             () if seated.is_empty() => Seats::Empty,
@@ -412,6 +412,9 @@ impl Bin {
             let ours = there && [car, d].into_iter().all(|e| game::belongs_here(e) || !game::in_story(e));
             match parting(t - *l.since.get_or_insert(t), there, ours, ours && ready(car)) {
                 Parting::Go if pace.may(t, AWAY_MS) => {
+                    if ground::two_wheels(car) {
+                        game::holds_on(d, false);
+                    }
                     game::let_go(car, Some(d), l.speed);
                     LET_GO.fetch_add(1, Relaxed);
                 }

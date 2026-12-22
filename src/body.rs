@@ -1,4 +1,4 @@
-use crate::cars::STANDS;
+use crate::cars::{STANDS, aboard::airborne};
 use crate::exact::{Exact, Snap};
 use crate::game::{self, Created, Creating, Entity};
 use crate::moves::{Control, Moves, Player};
@@ -13,6 +13,7 @@ fn reach(exact: bool, hidden: bool) -> f32 {
 fn worth_making(range: f32, exact: bool, seat: bool) -> bool {
     range < if seat { NEAR } else { reach(exact, true) }
 }
+const UNSURE_MS: f64 = 3000.0;
 const REST_MS: f64 = 300.0;
 
 #[derive(Default)]
@@ -34,6 +35,8 @@ pub struct Body {
     jumped_at: f64,
     sat: Option<(Entity, i32)>,
     out_until: f64,
+    unsure: Option<f64>,
+    dropping: f64,
     rest_until: f64,
     boarding: (Option<(Entity, i32)>, u32, f64),
     evict_at: f64,
@@ -60,6 +63,7 @@ pub struct Body {
     pub look: Look,
     left: Left,
     stops: Stops,
+    fall: crate::cars::air::Fall,
 }
 
 /// A car being brought to a stop before somebody is taken out of it: out of one that rolls, the game's physics
@@ -85,6 +89,9 @@ impl Stops {
     }
 
     fn may_get_out(&mut self, now: f64, car: Entity, me: Entity) -> bool {
+        if airborne(car) {
+            return true;
+        }
         let (out, tell) = self.step(now, car, game::speed(car), game::in_seat(car, game::DRIVER) == Some(me));
         if tell && game::still(car) {
             game::push(car, [0.0; 3]);
@@ -215,7 +222,9 @@ impl Body {
                     self.doing = "no friend, getting out";
                     return;
                 }
-                game::stand(e);
+                if !(game::in_air(e) || game::falling(e)) {
+                    game::stand(e);
+                }
                 unseen(e, true);
                 (self.hidden, self.walking, self.settled) = (true, false, false);
             }
@@ -225,6 +234,7 @@ impl Body {
         if now < self.rest_until {
             return;
         }
+        self.fall.step(now, f);
         let range = distance(f.pos, game::position(me));
         let near = range < NEAR;
         let left = near && !self.hidden && !down && !self.lost
@@ -256,7 +266,7 @@ impl Body {
     fn left_lying(&mut self, now: f64, e: Entity, f: &State, m: &Moves, heard: bool) -> bool {
         let down = game::down(e);
         let (limp, off) = if down { (game::limp(e), distance(game::position(e), f.pos)) } else { (false, 0.0) };
-        let up = down && on_their_feet(f, m, heard) && !game::in_vehicle(e) && !game::carried(e);
+        let up = down && !self.fall.on() && on_their_feet(f, m, heard) && !game::in_vehicle(e) && !game::carried(e);
         let due = self.left.due(now, down, limp, up, off);
         if due {
             game::note(&format!("body: lies here {off:.1} m from them while they are up, making it again"));
@@ -272,6 +282,11 @@ impl Body {
         if let Some(c) = self.creating.take() {
             crate::cars::no_longer_wanted(c);
         }
+    }
+
+    pub fn swinging(&mut self) {
+        crate::exact::unwant();
+        (self.walking, self.settled, self.doing, self.go) = (false, false, "swinging", None);
     }
 
     pub fn shown(&self) -> bool {
@@ -300,17 +315,29 @@ impl Body {
     fn let_go(&mut self, e: Entity) {
         if std::mem::take(&mut self.holding_on) {
             game::holds_on(e, false);
+            game::stays_in(e, false);
         }
     }
 
     fn ride(&mut self, now: f64, e: Entity, me: Entity, f: &State, seat: Option<(Entity, i32)>, m: &Moves) -> bool {
-        if let Some((car, n)) = seat.filter(|_| f.flags & state::IN_VEHICLE != 0) {
+        let riding = f.flags & state::IN_VEHICLE != 0;
+        if riding && seat.is_none() && self.sat.is_some_and(|(car, n)| game::alive(car) && !game::dead(car) && game::in_seat(car, n) == Some(e)
+            && f.ride.as_ref().is_some_and(|r| r.model == game::model(car)))
+        {
+            if now - *self.unsure.get_or_insert(now) < UNSURE_MS {
+                self.doing = "in a car, waiting for it";
+                return true;
+            }
+        } else {
+            self.unsure = None;
+        }
+        if let Some((car, n)) = seat.filter(|_| riding) {
             if self.sat != seat || game::in_seat(car, n) != Some(e) {
                 if now < self.moved_at + 250.0 {
                     return self.sat == seat;
                 }
                 let far = distance(game::position(car), game::position(me));
-                if far > SEAT_NEAR || !game::seats_people() {
+                if far > SEAT_NEAR || !game::seats_people() || !game::seatable(car, n) {
                     return false;
                 }
                 if let Some(p) = game::in_seat(car, n).filter(|p| *p != e) {
@@ -347,6 +374,7 @@ impl Body {
                 self.boarding.1 = 0;
                 if !std::mem::replace(&mut self.holding_on, true) {
                     game::holds_on(e, true);
+                    game::stays_in(e, true);
                 }
                 self.moves.ride(now, e, f, m);
             }
@@ -355,7 +383,8 @@ impl Body {
         self.boarding = (None, 0, 0.0);
         self.let_go(e);
         if let Some((car, _)) = self.sat.take().filter(|s| game::alive(s.0) && game::in_vehicle(e)) {
-            game::get_out(e, car);
+            self.dropping = if airborne(car) { now + 10_000.0 } else { 0.0 };
+            if crate::cars::air::aloft(car) { game::get_out_now(e) } else { game::get_out(e, car) }
             (self.out_until, self.doing) = (now + 2000.0, "getting out");
         }
         if !game::in_vehicle(e) {
@@ -390,6 +419,14 @@ impl Body {
             return;
         }
         let here = game::position(e);
+        // Given no orders and not made again: it falls too, and is kept beside them for as long as it isn't limp. The
+        // game fails in an order to walk or stand to one who falls (FasterMP, world.rs, can_take_task). One just out of
+        // an aircraft is on the way down before that can be seen of its owner.
+        if self.fall.on() || now < self.dropping && (game::in_air(e) || game::falling(e)) {
+            if game::down(e) { crate::exact::unwant() } else if let Some(x) = self.exact.as_ref() { x.want(e, f.pos, f.vel, here, &mut self.feedback) }
+            (self.walking, self.settled, self.doing, self.go, self.behind) = (false, false, "falling", None, None);
+            return;
+        }
         let off = distance(here, f.pos);
         // Never one that lies: moved then, the game takes the limp body's memory from under its own workers
         // (FasterMP, limp_guard.rs). It gets up by itself.
@@ -658,11 +695,86 @@ fn unseen(e: Entity, on: bool) {
 #[cfg(test)]
 mod tests {
     use super::{Body, Entity, Left, STANDS, Stops, Look, Stuck, on_their_feet, reach, worth_making};
+    use crate::game::pretend::{self, Thing};
     use crate::moves::{Action, Moves};
     use crate::state::{self, State};
 
     const LUCIA: u64 = 1;
     const JASON: u64 = 2;
+
+    fn pilot() -> (Body, Entity, Entity, State) {
+        let car = pretend::add(Thing { car: true, model: 50, pos: [20.0, 0.0, 100.0], air: true, ..Thing::default() });
+        let e = pretend::add(Thing { model: 2000, pos: [20.0, 0.0, 100.0], ..Thing::default() });
+        pretend::with(|w| w.all.get_mut(&car).unwrap().seats[0] = e);
+        let ride = state::Ride { model: 50, pos: [20.0, 0.0, 100.0], seat: -1, ..state::Ride::default() };
+        let f = State { model: 2000, pos: ride.pos, flags: state::IN_VEHICLE, ride: Some(ride), ..State::default() };
+        let mut b = Body { entity: Some(e), ..Body::default() };
+        frames(&mut b, &f, Some((car, -1)), 500.0);
+        assert_eq!(b.sat, Some((car, -1)));
+        (b, e, car, f)
+    }
+
+    fn frames(b: &mut Body, f: &State, seat: Option<(Entity, i32)>, ms: f64) {
+        let me = pretend::with(|w| w.me);
+        for _ in 0..(ms / 16.0) as u32 {
+            pretend::step(16.0);
+            crate::game::new_frame();
+            let now = pretend::time().unwrap().1;
+            b.drive(now, me, Some(f), seat, false, &Moves::default(), Some(f));
+            crate::game::held_calls();
+        }
+    }
+
+    #[test]
+    fn a_pilot_stays_in_the_seat_while_their_helicopter_is_out_of_reach_for_a_moment() {
+        let _game = pretend::start();
+        let (mut b, e, car, f) = pilot();
+        frames(&mut b, &f, None, 1000.0);
+        assert!(pretend::with(|w| w.left.is_empty() && w.all[&car].seats[0] == e));
+        frames(&mut b, &f, Some((car, -1)), 1000.0);
+        assert!(pretend::with(|w| w.left.is_empty() && w.odd.is_empty()));
+        let other = State { ride: Some(state::Ride { model: 51, ..f.ride.clone().unwrap() }), ..f };
+        frames(&mut b, &other, None, 500.0);
+        assert_eq!(pretend::with(|w| w.left.len()), 1);
+    }
+
+    #[test]
+    fn who_jumps_from_a_helicopter_is_out_at_once_and_told_nothing_on_the_way_down() {
+        let _game = pretend::start();
+        let (mut b, e, _, f) = pilot();
+        let falls = State { flags: 0, ride: None, vel: [0.0, 0.0, -1.0], ..f };
+        frames(&mut b, &falls, None, 2000.0);
+        assert_eq!(pretend::with(|w| w.left.clone()), [(e, 16)], "no climbing out up there");
+        assert_eq!(pretend::with(|w| w.odd.clone()), Default::default());
+        assert_eq!(b.doing, "falling");
+        pretend::with(|w| w.all.get_mut(&e).unwrap().air = false);
+        frames(&mut b, &State { vel: [0.0; 3], ..falls }, None, 1000.0);
+        assert_eq!(b.doing, "standing");
+    }
+
+    #[test]
+    fn nobody_is_put_into_a_wreck_or_a_seat_that_is_not_there() {
+        let _game = pretend::start();
+        for (what, dead, model, seat) in [("a wreck", true, 50, -1), ("a trailer", false, pretend::TRAILER, -1), ("a car", false, 50, 5), ("a bus", false, pretend::BUS, 5)] {
+            let car = pretend::add(Thing { car: true, dead, model, ..Thing::default() });
+            let e = pretend::add(Thing { model: 2000, ..Thing::default() });
+            let ride = state::Ride { model, seat: seat as i8, ..state::Ride::default() };
+            let f = State { model: 2000, flags: state::IN_VEHICLE, ride: Some(ride), ..State::default() };
+            let mut b = Body { entity: Some(e), ..Body::default() };
+            frames(&mut b, &f, Some((car, seat)), 1500.0);
+            assert_eq!((crate::game::in_seat(car, seat) == Some(e), b.hidden), (what == "a bus", what != "a bus"), "{what}");
+        }
+    }
+
+    #[test]
+    fn everyone_in_a_bus_is_seen() {
+        let _game = pretend::start();
+        let bus = pretend::add(Thing { car: true, model: pretend::BUS, ..Thing::default() });
+        let e = pretend::add(Thing::default());
+        crate::game::sit(e, bus, 12);
+        assert_eq!(crate::game::everyone_in(bus), [e]);
+        assert_eq!(crate::game::ride(e), Some((bus, 12)));
+    }
 
     #[test]
     fn a_new_look_is_seen_on_every_player_and_again_when_picked_again() {

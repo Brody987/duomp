@@ -42,6 +42,12 @@ struct Drive {
     next: u16,
     fleet: Fleet,
     friend: FriendCar,
+    rides: Vec<u64>,
+    ride_ms: f64,
+    tow: Tow,
+    towed: f64,
+    trailer: (u32, u32),
+    calm: f64,
     bin: Bin,
     apart: bool,
     quiet: bool,
@@ -58,7 +64,7 @@ impl Drive {
         let me = pretend::with(|w| w.me);
         let car = pretend::add(Thing { car: true, model: 90, seats: std::array::from_fn(|i| if i == 0 { me } else { Entity::default() }), ..Thing::default() });
         let now = pretend::time().expect("a game").1;
-        Drive { d: Dice(seed), now, me, car, way: 0.0, speed: 60.0, wants: 60.0, street: Vec::new(), next: 0, fleet: Fleet::default(), friend: FriendCar::default(), bin: Bin::default(),
+        Drive { d: Dice(seed), now, me, car, way: 0.0, speed: 60.0, wants: 60.0, street: Vec::new(), next: 0, fleet: Fleet::default(), friend: FriendCar::default(), rides: vec![20, 21, 22], ride_ms: 7000.0, tow: Tow::default(), towed: 0.0, trailer: (0, 0), calm: now, bin: Bin::default(),
             apart: false, quiet: false, silent: 0.0, in_copy: None, hits: 0, early: 0, lost: 0, nowhere: HashMap::new() }
     }
 
@@ -190,20 +196,81 @@ impl Drive {
     fn mod_runs(&mut self, drives: Entity, here: [f32; 3], vel: [f32; 3]) {
         let ahead = std::array::from_fn(|i| here[i] + vel[i] * 3.0);
         let mine = Some((drives, DRIVER));
-        let r = Ride { model: 20 + (self.now / 7000.0) as u64 % 3, pos: at(here, self.way, 14.0, 3.5), rot: [0.0, 0.0, self.way], vel, seat: -1, yours: false, id: 0 };
-        self.friend.run(self.now, self.me, mine, &r, None, &self.bin);
+        let model = self.rides[(self.now / self.ride_ms) as usize % self.rides.len()];
+        let r = Ride { model, pos: at(here, self.way, if model == pretend::LORRY { 30.0 } else { 14.0 }, 3.5), rot: [0.0, 0.0, self.way], vel, seat: -1, yours: false, id: 0 };
+        let seat = if self.now >= self.silent { self.friend.run(self.now, self.me, mine, &r, None, &self.bin) } else { None };
         self.friend.tidy(self.now, self.me, mine, false, &mut self.bin);
         self.fleet.gone.clear();
+        self.pull(model, &r, seat.map(|s| s.0), ahead, drives);
         self.fleet.run(self.now, self.me, ahead, Some(drives), 0, false, u32::MAX, &HashSet::new(), &mut self.bin, self.apart);
         (0..3).for_each(|_| self.bin.empty(self.now));
         place_wanted();
         let now = self.now;
+        if self.now < self.silent || self.in_copy.is_some() || model != pretend::LORRY || self.tow.copies().any(|e| state(e).is_none_or(|t| t.hit > 0.0)) || self.tow.copies().count() != 1 {
+            self.calm = now;
+        } else if now - self.calm > 5000.0 {
+            let belongs = at(r.pos, self.way, -9.0, 0.0);
+            let near = self.tow.copies().filter_map(state).all(|t| distance(t.pos, belongs) < 6.0);
+            if near || !self.tow.copies().filter_map(state).any(|t| nearby(self.here(), t.pos, belongs)) {
+                self.trailer.0 += u32::from(near);
+                self.trailer.1 += 1;
+            }
+        }
         self.nowhere.retain(|e, _| state(*e).is_some_and(|t| !t.pos[0].is_finite()));
         for (_, e) in self.fleet.copies().filter(|c| state(c.1).is_some_and(|t| !t.pos[0].is_finite())) {
             let since = *self.nowhere.entry(e).or_insert(now);
             self.lost += u32::from(now - since > 20_000.0);
         }
     }
+}
+
+impl Drive {
+    fn pull(&mut self, model: u64, r: &Ride, lorry: Option<Entity>, ahead: [f32; 3], drives: Entity) {
+        if self.now >= self.silent && self.now - self.towed >= 100.0 && model == pretend::LORRY {
+            self.towed = self.now;
+            let trailer = Car { id: 1, model: pretend::TRAILER, driver: 0, pos: at(r.pos, self.way, -9.0, 0.0), rot: r.rot, vel: r.vel };
+            let p: Vec<u8> = [ground::TAG].into_iter().chain(crate::state::Message::Traffic(Traffic { time: self.now as u32, cars: vec![trailer] }).encode()).collect();
+            assert!(self.tow.hear(self.now, &p));
+        }
+        self.tow.run(self.now, self.me, ahead, Some(drives), lorry, false, u32::MAX, self.apart, &mut self.fleet, &mut self.friend, &HashSet::new(), &mut self.bin);
+    }
+}
+
+#[test]
+fn a_friend_drives_every_kind_there_is_for_a_minute_each_with_crashes_and_a_stalling_line() {
+    use pretend::*;
+    let _game = start();
+    let was = EXACT.load(Relaxed);
+    const KINDS: [u64; 9] = [BIKE, BICYCLE, QUAD, BOAT, JETSKI, ROWING, LORRY, TRAIN, 20];
+    for exact in [0, 1] {
+        EXACT.store(exact, Relaxed);
+        let mut g = Drive::new(31 + u64::from(exact));
+        (g.rides, g.ride_ms) = (KINDS.to_vec(), 30_000.0);
+        let own = add(Thing { car: true, model: TRAIN, pos: [20.0, 40.0, 0.0], ..Thing::default() });
+        let mut seen: HashMap<u64, u32> = HashMap::new();
+        let end = g.now + 30_000.0 * KINDS.len() as f64;
+        while g.now < end {
+            if g.street.iter().all(|c| c.model != TRAIN) {
+                g.another(false);
+                g.street.last_mut().expect("just added").model = TRAIN;
+            }
+            g.frame();
+            for t in g.friend.entity().into_iter().chain(g.tow.copies()).filter_map(state) {
+                *seen.entry(t.model).or_default() += 1;
+            }
+        }
+        for k in KINDS {
+            assert_eq!(seen.get(&k).is_some_and(|n| *n > 700), k != TRAIN, "kind {k}: {seen:?}");
+        }
+        let odd = with(|w| w.odd.clone());
+        assert!(odd.is_empty(), "exact {exact}: {odd:#?}");
+        assert_eq!(state(own).map(|t| t.pos), Some([20.0, 40.0, 0.0]));
+        println!("exact {exact}: {} hits, the trailer in its place in {:?} frames, seen {seen:?}", g.hits, g.trailer);
+        assert!(g.hits > 10 && seen.get(&TRAILER).is_some_and(|n| *n > 200), "{} hits, seen {seen:?}", g.hits);
+        assert!(g.trailer.1 < 100 || g.trailer.0 * 2 > g.trailer.1, "{:?}", g.trailer);
+        with(|w| { let me = w.me; w.all.retain(|e, _| *e == me); w.order.retain(|e| *e == me); w.calls.clear() });
+    }
+    EXACT.store(was, Relaxed);
 }
 
 fn drive(seed: u64, frames: u32) -> Drive {

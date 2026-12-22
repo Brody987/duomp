@@ -33,7 +33,7 @@ const AIM_LIST_END: usize = 63;
 const ACTION: usize = 64;
 
 impl Code {
-    fn call_for(&mut self, how: &[u8], back: usize) -> &mut Code {
+    pub(super) fn call_for(&mut self, how: &[u8], back: usize) -> &mut Code {
         self.put(&[0xFF, 0x35, how.len() as u8, 0, 0, 0]).put(how).put(&back.to_le_bytes()) // push [the number after how]
     }
 }

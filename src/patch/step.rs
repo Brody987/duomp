@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 const STEP: usize = 82;
 pub(super) const CHANGING: usize = 0x8C8;
 const _: () = assert!(CHANGING >= super::tasks::GIVING + 4 && CHANGING % 4 == 0 && CHANGING + 4 <= super::LOCKS);
-const TICKS: u32 = 8_000_000;
+pub(super) const TICKS: u32 = 8_000_000;
 const BUDGET: Duration = Duration::from_millis(8);
 
 const STEP_IS: [u8; 16] = [0xC5, 0xF8, 0x28, 0xF1, 0xC5, 0xFA, 0x11, 0x81, 0x2C, 0x0C, 2, 0, 0x48, 0x83, 0xC1, 0x28];
-pub(super) fn wait(c: &mut Code, data: usize, n: usize) {
+fn wait(c: &mut Code, data: usize, n: usize) {
     c.put(&[0x48, 0xB9]).put(&(data + CHANGING).to_le_bytes()).put(&[0x0F, 0xAE, 0xF0]); // mov rcx, changing; mfence
     c.put(&[0x8B, 0x01, 0x85, 0xC0]); // mov eax, [rcx]; test eax, eax
     let nobody = c.hop(0x74);
@@ -94,10 +94,17 @@ fn turn_with(steps: bool) -> Turn {
         SPENT[1].store(0, Relaxed);
     }
     let left = BUDGET.saturating_sub(Duration::from_micros(SPENT[1].load(Relaxed).into()));
+    let at_it = || {
+        if word.is_some() {
+            // SAFETY: as above.
+            unsafe { &*((data + super::events::GAVE_UP) as *const AtomicU32) }.store(0, SeqCst);
+        }
+        super::events::at_work(steps)
+    };
     // SAFETY: a plain question.
     let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-    let (turn, waited) = take(word, me, left, || super::events::at_work() || steps && crate::world::physics_at_work());
-    if !turn.clear && waited.is_some_and(|w| w >= BUDGET / 2) && super::events::at_work() {
+    let (turn, waited) = take(word, me, left, at_it, || steps && crate::world::physics_at_work());
+    if !turn.clear && waited.is_some_and(|w| w >= BUDGET / 2) && super::events::at_work(true) {
         super::events::forget();
     }
     if let Some(waited) = waited {
@@ -110,13 +117,20 @@ fn turn_with(steps: bool) -> Turn {
     turn
 }
 
-fn take(word: Option<&'static AtomicU32>, me: u32, most: Duration, at_work: impl Fn() -> bool) -> (Turn, Option<Duration>) {
+pub(super) fn take(word: Option<&'static AtomicU32>, me: u32, most: Duration, at_it: impl Fn() -> bool, at_work: impl Fn() -> bool) -> (Turn, Option<Duration>) {
     let mut since: Option<Instant> = None;
     loop {
         if let Some(word) = word {
             word.store(me, SeqCst);
         }
         fence(SeqCst);
+        while at_it() {
+            if since.get_or_insert_with(Instant::now).elapsed() >= most {
+                drop(Turn { word, clear: false });
+                return (Turn { word: None, clear: false }, since.map(|s| s.elapsed()));
+            }
+            std::thread::yield_now();
+        }
         if !at_work() {
             return (Turn { word, clear: true }, since.map(|s| s.elapsed()));
         }
@@ -226,7 +240,7 @@ mod tests {
         let mut waited = 0;
         let began = Instant::now();
         while began.elapsed() < Duration::from_millis(200) {
-            let (turn, w) = take(Some(&WORD), 7, Duration::from_secs(20), || ON.load(SeqCst));
+            let (turn, w) = take(Some(&WORD), 7, Duration::from_secs(20), || false, || ON.load(SeqCst));
             assert!(turn.clear);
             IN.store(true, SeqCst);
             BOTH.fetch_add(ON.load(SeqCst) as u32 * u32::from(WORD.load(SeqCst) == 0), SeqCst);
@@ -241,16 +255,18 @@ mod tests {
     #[test]
     fn a_change_goes_ahead_when_the_step_does_not_end() {
         static WORD: AtomicU32 = AtomicU32::new(0);
-        let (turn, waited) = take(Some(&WORD), 7, Duration::from_millis(5), || true);
+        let (turn, waited) = take(Some(&WORD), 7, Duration::from_millis(5), || false, || true);
         assert!(!turn.clear && waited.unwrap() >= Duration::from_millis(5));
         assert_eq!(WORD.load(SeqCst), 0);
-        assert!(take(None, 7, Duration::ZERO, || true).1.unwrap() < Duration::from_millis(5));
-        let (turn, waited) = take(Some(&WORD), 7, Duration::ZERO, || false);
+        let (turn, waited) = take(Some(&WORD), 7, Duration::from_millis(5), || true, || false);
+        assert!(!turn.clear && waited.unwrap() >= Duration::from_millis(5) && WORD.load(SeqCst) == 0);
+        assert!(take(None, 7, Duration::ZERO, || false, || true).1.unwrap() < Duration::from_millis(5));
+        let (turn, waited) = take(Some(&WORD), 7, Duration::ZERO, || false, || false);
         assert_eq!((turn.clear, waited, WORD.load(SeqCst)), (true, None, 7));
         drop(turn);
         assert_eq!(WORD.load(SeqCst), 0);
         let r = std::panic::catch_unwind(|| {
-            let _turn = take(Some(&WORD), 7, Duration::ZERO, || false);
+            let _turn = take(Some(&WORD), 7, Duration::ZERO, || false, || false);
             panic!("on purpose");
         });
         assert!(r.is_err() && WORD.load(SeqCst) == 0);
