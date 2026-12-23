@@ -106,13 +106,15 @@ pub fn place_of(e: crate::game::Entity) -> Option<usize> {
 
 const GUN: usize = 0x523_F870;
 pub fn gun_of(e: crate::game::Entity) -> Option<usize> {
+    gun_by(object(e)?.1)
+}
+pub fn gun_by(id: u32) -> Option<usize> {
     static SAME: OnceLock<bool> = OnceLock::new();
     let base = base()?;
     let first = [0x48, 0x83, 0xEC, 0x28, 0xE8, 0x57, 0xA7, 0xCF, 0xFF, 0x48, 0x85, 0xC0, 0x74, 0x0C, 0x48, 0x8B, 0x80, 0x08, 0x1F, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3];
     if !*SAME.get_or_init(|| bytes(base + GUN, first.len()).is_some_and(|b| b == first)) {
         return None;
     }
-    let (_, id) = object(e)?;
     // SAFETY: the game's own look-up, its bytes just checked. It only reads, and gives 0 for anything else.
     unsafe { safely::call("the look-up of a gun", base + GUN, [id.into()]) }.map(|g| g as usize).filter(|g| *g != 0)
 }

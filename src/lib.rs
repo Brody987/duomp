@@ -75,6 +75,7 @@ mod travel;
 mod plugin;
 #[cfg(windows)]
 mod story;
+mod things;
 #[cfg(windows)]
 mod unpaused;
 #[cfg(windows)]

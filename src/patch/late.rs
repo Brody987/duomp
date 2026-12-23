@@ -3,15 +3,38 @@ use super::{Code, Site, jump};
 const FREED: usize = 124;
 const SHAPE: usize = 125;
 const PLACE: usize = 126;
+const WALKED: usize = 127;
+const WALKED_LARGE: usize = 128;
 
 const FREED_IS: [u8; 17] = [0xC4, 0x62, 0xB9, 0xF7, 0xC5, 0x4D, 0x09, 0xC1, 0x4C, 0x89, 0x4C, 0xD1, 0x30, 0x48, 0x8B, 0x58, 0x08];
 fn freed(data: usize, back: usize, next: usize) -> Vec<u8> {
     let mut c = Code(Vec::new());
-    c.put(&[0x48, 0x85, 0xC0]); // test rax, rax
+    c.put(&[0x48, 0x89, 0xC3, 0x48, 0xC1, 0xEB, 32]);
     let none = c.hop(0x74);
     c.put(&FREED_IS).put(&jump(back));
     c.land(none);
     c.count(data, FREED).put(&jump(next));
+    c.0
+}
+
+const WALKED_IS: [u8; 15] = [0x48, 0xBA, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0x48, 0x39, 0xD0, 0x74, 0xE9];
+const LARGE_IS: [u8; 15] = [0x49, 0xBB, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0x4C, 0x39, 0xD8, 0x74, 0xDB];
+fn walked(data: usize, n: usize, further: usize, back: usize, next: usize) -> Vec<u8> {
+    let mut c = Code(Vec::new());
+    let (is, high): (&[u8], [u8; 7]) = if n == WALKED {
+        (&WALKED_IS, [0x48, 0x89, 0xC2, 0x48, 0xC1, 0xEA, 32]) // mov rdx, rax; shr rdx, 32
+    } else {
+        (&LARGE_IS, [0x49, 0x89, 0xC3, 0x49, 0xC1, 0xEB, 32]) // mov r11, rax; shr r11, 32
+    };
+    c.put(&high);
+    let none = c.hop(0x74);
+    c.put(&is[..13]);
+    let filling = c.hop(0x74);
+    c.put(&jump(back));
+    c.land(filling);
+    c.put(&jump(further));
+    c.land(none);
+    c.count(data, n).put(&jump(next));
     c.0
 }
 
@@ -49,6 +72,12 @@ pub(super) fn sites(b: usize, data: usize) -> Vec<Site> {
         site(0x4C_2710, &SHAPE_IS, shape(data, b + 0x4C_2722, b + 0x4C_2871))
             .out(b + 0x4C_2871, &[0x8D, 0x55, 1, 0x66, 0x39, 0xDA, 0x0F, 0x83, 0x4A, 0xFC, 0xFF, 0xFF]),
         site(0x67_205D, &PLACE_IS, place(data, b + 0x67_206D, b + 0x67_2058)).out(b + 0x67_2058, &[0x45, 0x31, 0xF6, 0xEB, 0x36]),
+        site(0x538_22AF, &WALKED_IS, walked(data, WALKED, b + 0x538_22A7, b + 0x538_22BE, b + 0x538_22E9))
+            .out(b + 0x538_22A7, &[0x48, 0x8B, 0x41, 8, 0x48, 0x83, 0xC1, 8])
+            .out(b + 0x538_22E9, &[0x4D, 1, 0xFD, 0x4D, 1, 0xFE]),
+        site(0x538_242C, &LARGE_IS, walked(data, WALKED_LARGE, b + 0x538_2416, b + 0x538_243B, b + 0x538_2491))
+            .out(b + 0x538_2416, &[0x48, 0x8B, 0x41, 8, 0x4C, 0x89, 0xD2])
+            .out(b + 0x538_2491, &[0x4C, 1, 0xFB, 0x4D, 1, 0xFC]),
     ]
 }
 
@@ -78,10 +107,29 @@ mod tests {
         let kind = thing(&[(8, 0x55)]);
         let block = thing(&[(0x40, 0x100)]);
         let regs = |kind| [(RAX, kind), (RCX, at(&block)), (RDX, 2), (RBP, 1), (R8, 5), (R9, 0x100)];
-        comes_out(&rig, code, FREED, &regs(0), 2, &[], 1);
+        comes_out(&rig, code, FREED, &regs(0), 2, &[RBX], 1);
+        comes_out(&rig, code, FREED, &regs(0x5_0000), 2, &[RBX], 2);
         assert_eq!(std::hint::black_box(&block)[8], 0x100);
-        let out = comes_out(&rig, code, FREED, &regs(at(&kind)), 1, &[RBX, R8, R9], 1);
+        let out = comes_out(&rig, code, FREED, &regs(at(&kind)), 1, &[RBX, R8, R9], 2);
         assert_eq!((out[RBX], out[R8], out[R9], std::hint::black_box(&block)[8]), (0x55, 0x20, 0x120, 0x120));
+    }
+
+    #[test]
+    fn a_place_with_a_small_number_in_it_is_walked_past() {
+        const FILLING: u64 = 0xCCCC_CCCC_CCCC_CCCC;
+        for (n, reg) in [(WALKED, RDX), (WALKED_LARGE, 11)] {
+            let rig = Rig::new();
+            let code = made(|d| walked(d, n, rig.way(3), rig.way(1), rig.way(2)));
+            let mut times = 0;
+            for kind in [0x1_0000, 0x5_0000, 0xFFFF_FFFF, 0] {
+                times += 1;
+                comes_out(&rig, code, n, &[(RAX, kind)], 2, &[reg], times);
+            }
+            for (kind, way) in [(0x1_0000_0000, 1), (0x7FFC_922B_24F0, 1), (FILLING, 3)] {
+                let out = comes_out(&rig, code, n, &[(RAX, kind)], way, &[reg], times);
+                assert_eq!((out[RAX], out[reg]), (kind, FILLING));
+            }
+        }
     }
 
     #[test]
@@ -117,7 +165,8 @@ mod tests {
     #[test]
     fn the_places_are_in_the_order_of_their_names() {
         let all = super::super::sites(0x1_4000_0000, 0x5000);
-        for (n, at, name) in [(FREED, 0x1C_45C3, "freed object held"), (SHAPE, 0x4C_2710, "part without a shape"), (PLACE, 0x67_205D, "answer for a free place")] {
+        for (n, at, name) in [(FREED, 0x1C_45C3, "freed object held"), (SHAPE, 0x4C_2710, "part without a shape"), (PLACE, 0x67_205D, "answer for a free place"),
+            (WALKED, 0x538_22AF, "freed object walked"), (WALKED_LARGE, 0x538_242C, "freed object walked, large")] {
             assert_eq!((all[n].at, NAMES[n]), (0x1_4000_0000 + at, name));
             let own = [&[0xF0, 0xFF, 0x81][..], &((COUNTS + n * 4) as u32).to_le_bytes()].concat();
             assert!(all[n].code.windows(7).any(|w| *w == own[..]), "{name}");

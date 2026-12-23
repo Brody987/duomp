@@ -65,6 +65,7 @@ pub struct Thing {
     pub firm: bool,
     pub group: u64,
     pub through: Option<Entity>,
+    pub unseen: bool,
     pub born: Option<f64>,
 }
 
@@ -82,6 +83,8 @@ pub struct World {
     pub odd: BTreeMap<String, u32>,
     pub left: Vec<(Entity, u64)>,
     pub fists: f32,
+    pub sees: bool,
+    pub humans: bool,
 }
 
 impl World {
@@ -301,6 +304,11 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
                 return [0; 2];
             }
             "SET_AI_MELEE_WEAPON_DAMAGE_MODIFIER" => { w.fists = unf(args[0]); return [0; 2] }
+            "GET_SCREEN_COORD_FROM_WORLD_COORD" if w.sees => {
+                // SAFETY: the mod's own two numbers.
+                [args[2], args[3]].into_iter().for_each(|at| unsafe { *(at as *mut f32) = 0.5 });
+                return [1, 0];
+            }
             "RESET_AI_MELEE_WEAPON_DAMAGE_MODIFIER" => { w.fists = 1.0; return [0; 2] }
             "TASK_MELEE" => {
                 // SAFETY: the mod's block, which begins with who swings and at whom.
@@ -330,7 +338,7 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
             }
             _ => None,
         };
-        let ms = w.ms;
+        let (ms, humans) = (w.ms, w.humans);
         if name == "IS_ENTITY_ATTACHED_TO_ANY_VEHICLE" {
             return [w.all.get(&of).and_then(|t| w.all.get(&t.on)).is_some_and(|o| o.car).into(), 0];
         }
@@ -350,6 +358,7 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
             "GET_ENTITY_HEIGHT_ABOVE_GROUND" => [f(if flies(t.model) { t.pos[2] } else if t.air { 80.0 } else { 0.5 }), 0],
             "GET_ENTITY_UPRIGHT_VALUE" => [f(1.0), 0],
             "GET_ENTITY_ATTACHED_TO" => cells(t.on),
+            "IS_PED_HUMAN" => [(humans && !t.car).into(), 0],
             "IS_ENTITY_A_PED" => [(!t.car).into(), 0],
             "IS_ENTITY_ATTACHED" => [(t.on != Entity::default()).into(), 0],
             "IS_PED_IN_ANY_VEHICLE" => [sits.is_some().into(), 0],
@@ -389,6 +398,7 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
             "WAS_PED_KNOCKED_OUT" => [(t.out > ms).into(), 0],
             "_0x54B629567F80CD9A" => { t.limp = ms + 2000.0; [1, 0] }
             "TASK_KNOCKED_OUT" => { t.out = ms + args[2] as f64; [0; 2] }
+            "SET_ENTITY_VISIBLE" => { t.unseen = args[2] == 0; [0; 2] }
             "GET_ENTITY_HEALTH" => [t.hp.into(), 0],
             "GET_ENTITY_MAX_HEALTH" => [t.most.into(), 0],
             "APPLY_DAMAGE_TO_PED" => {

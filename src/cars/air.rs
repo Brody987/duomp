@@ -162,6 +162,10 @@ fn speed_for(here: [f32; 3], pos: [f32; 3], vel: [f32; 3], most: f32, dt: f32) -
     std::array::from_fn(|i| vel[i] + gap[i] * share + lift[i])
 }
 
+pub(super) fn held_up(here: [f32; 3], pos: [f32; 3], vel: [f32; 3], dt: f32) -> [f32; 3] {
+    speed_for(here, pos, vel, MOST[0], dt)
+}
+
 struct Craft {
     e: Entity,
     since: f64,

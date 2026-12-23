@@ -7,6 +7,43 @@ const SURE_MS: f64 = 250.0;
 const AGAIN_MS: f64 = 800.0;
 const AFTER_MS: f64 = 1000.0;
 
+const WISH_MS: f64 = 1500.0;
+
+pub struct Wish {
+    down: bool,
+    at: Option<f64>,
+}
+
+impl Default for Wish {
+    fn default() -> Self {
+        Wish { down: true, at: None }
+    }
+}
+
+impl Wish {
+    pub fn look(&mut self, now: f64, button: Option<[bool; 2]>, free: bool) {
+        if let Some([just, down]) = button {
+            if just || down && !self.down {
+                self.at = Some(now);
+            }
+            self.down = down;
+        }
+        self.at = self.at.filter(|t| free && now - t < WISH_MS);
+    }
+
+    pub fn key(&mut self, now: f64) {
+        self.at = Some(now);
+    }
+
+    pub fn since(&self) -> Option<f64> {
+        self.at
+    }
+
+    pub fn done(&mut self) {
+        self.at = None;
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Way {
     Leave,
@@ -152,6 +189,37 @@ mod tests {
         assert!(hear_way_in(&say_way_in(&Ride { seat: 40, ..r.clone() })).is_none());
         assert!(hear_way_in(&say_way_in(&Ride { pos: [f32::NAN; 3], ..r })).is_none());
         assert!(crate::damage::Damage::default().hear(0.0, &b));
+    }
+
+    #[test]
+    fn a_press_counts_once_and_for_a_moment() {
+        let (up, just, held) = (Some([false; 2]), Some([true; 2]), Some([false, true]));
+        let mut w = Wish::default();
+        w.look(0.0, held, true);
+        assert_eq!(w.since(), None, "down before anyone looked");
+        w.look(16.0, up, true);
+        w.look(32.0, just, true);
+        assert_eq!(w.since(), Some(32.0));
+        w.done();
+        w.look(48.0, held, true);
+        w.look(56.0, None, true);
+        w.look(60.0, held, true);
+        assert_eq!(w.since(), None, "held is no second press");
+        w.look(64.0, up, true);
+        w.look(120.0, held, true);
+        assert_eq!(w.since(), Some(120.0), "the frame it went down in was missed");
+        w.look(1000.0, up, true);
+        assert_eq!(w.since(), Some(120.0));
+        w.look(1700.0, up, true);
+        assert_eq!(w.since(), None, "too long ago");
+        w.look(1716.0, just, false);
+        w.look(1732.0, held, true);
+        assert_eq!(w.since(), None);
+        w.key(1800.0);
+        w.look(1816.0, held, true);
+        assert_eq!(w.since(), Some(1800.0));
+        w.look(1832.0, held, false);
+        assert_eq!(w.since(), None);
     }
 
     #[test]

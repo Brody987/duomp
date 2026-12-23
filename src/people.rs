@@ -16,6 +16,8 @@ const AROUND: f32 = 130.0;
 const AROUND_HOST: f32 = 40.0;
 const KEEP: f32 = 1.2;
 const FORGET_MS: f64 = 1500.0;
+const HELD_UP_MS: f64 = 6000.0;
+const GONE_MS: f64 = 5000.0;
 const MOST_KNOWN: usize = 400;
 const CLOSE: f32 = 40.0;
 const WRONG_MS: f64 = 5000.0;
@@ -26,6 +28,9 @@ const FOLLOW_MS: f64 = 2500.0;
 const THROWN: f32 = 15.0;
 const OWED_MS: f64 = 5000.0;
 const MOST_OWED: usize = 60;
+const KILL_AGAIN_MS: f64 = 1000.0;
+const KILLS: u8 = 5;
+const BODY: f32 = 2.0;
 const SLOW_MS: f64 = 10_000.0;
 const MOST_SLOW: usize = 3;
 const REPEATS: u8 = 4;
@@ -212,6 +217,8 @@ pub struct Sender {
     to_read: Vec<Entity>,
     owed: Vec<(Hit, f64)>,
     owed_pace: crate::cars::Every,
+    pub left_out: [usize; 3],
+    pub bodies: usize,
 }
 
 #[derive(Default)]
@@ -227,6 +234,9 @@ struct Known {
     act: Act,
     asked_at: f64,
     lost: u16,
+    dead: bool,
+    fell: Option<[f32; 3]>,
+    killed: (f64, u8),
     look: looks::Telling,
 }
 
@@ -242,15 +252,19 @@ impl Sender {
         if now - std::mem::replace(&mut self.looked_at, now) > 2000.0 {
             self.ids.values_mut().for_each(|k| k.look.say_again());
         }
+        let owed = &self.owed;
+        self.ids.values_mut().filter(|k| k.fell.is_some() && !owed.iter().any(|o| o.0.dead && o.0.id == k.id)).for_each(|k| k.fell = None);
         let here = game::position(me);
         let mut near = Vec::new();
+        self.left_out = [0; 3];
         for e in game::peds() {
             if e == me || not.contains(&e) {
                 continue;
             }
-            let pos = game::position(e);
-            let was_sent = self.ids.get(&e).is_some_and(|k| k.sent);
-            let Some(rank) = rank(distance(pos, friend), distance(pos, here), was_sent) else {
+            let (was_sent, body, fell) = self.ids.get(&e).map_or((false, false, None), |k| (k.sent, k.dead || k.fell.is_some(), k.fell.filter(|_| !k.dead)));
+            let pos = fell.unwrap_or_else(|| game::position(e));
+            let rank = rank(distance(pos, friend), distance(pos, here), was_sent);
+            let Some(rank) = rank.map(|r| if body { r / BODY } else { r }) else {
                 self.ids.get_mut(&e).into_iter().for_each(|k| k.sent = false);
                 continue;
             };
@@ -261,23 +275,31 @@ impl Sender {
             });
             k.step(pos, now);
             k.sent = false;
-            if k.human && k.model != 0 && !game::in_vehicle(e) && (if self.police_only { game::police(e) } else { !self.skip_police || !game::police(e) }) {
+            let rides = k.human && game::in_vehicle(e);
+            self.left_out[0] += usize::from(rides);
+            self.left_out[1] += usize::from(!k.human);
+            if k.human && k.model != 0 && !rides && (if self.police_only { game::police(e) } else { !self.skip_police || !game::police(e) }) {
                 near.push((rank, e));
             }
         }
-        self.ids.retain(|_, k| now - k.at < 5000.0);
+        self.ids.retain(|_, k| now - k.at < GONE_MS);
+        self.left_out[2] = near.len().saturating_sub(MOST_SENT);
         nearest(&mut near);
         self.sent = near.len();
         self.ask(now, me, here, &near, full);
         self.to_read = near.iter().map(|n| n.1).collect();
         let acts = &mut self.acts;
         let held = self.held;
+        let bodies = &mut self.bodies;
+        *bodies = 0;
         let people = near.into_iter().map(|(_, e)| {
             let k = self.ids.get_mut(&e).expect("just seen");
             k.sent = true;
             let limp = game::limp(e);
             let still = k.vel[0].hypot(k.vel[1]) < 0.3;
-            let act = if game::dead(e) {
+            k.dead = game::dead(e);
+            let act = if k.dead || k.fell.is_some() {
+                *bodies += 1;
                 Act::Dead
             } else if held.contains(&Some(e)) {
                 Act::Down
@@ -296,7 +318,7 @@ impl Sender {
     }
 
     fn ask(&mut self, now: f64, me: Entity, here: [f32; 3], near: &[(f32, Entity)], full: bool) {
-        let mut turn: Vec<(f64, Entity)> = near.iter().map(|(_, e)| (self.ids[e].asked_at, *e)).collect();
+        let mut turn: Vec<(f64, Entity)> = near.iter().map(|(_, e)| (&self.ids[e], *e)).filter(|(k, _)| !k.dead).map(|(k, e)| (k.asked_at, e)).collect();
         turn.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, e) in turn.into_iter().take(if full { ASK_MOST } else { 0 }) {
             let k = self.ids.get_mut(&e).expect("just seen");
@@ -341,23 +363,46 @@ impl Sender {
             match self.owed.iter_mut().find(|o| o.0.id == h.id) {
                 Some((o, at)) => (o.lost, o.dead, *at) = (o.lost.max(h.lost), o.dead || h.dead, now),
                 None if room => self.owed.push((*h, now)),
-                None => {}
+                None => continue,
+            }
+            if h.dead
+                && let Some((e, k)) = self.ids.iter_mut().find(|(_, k)| k.id == h.id && k.fell.is_none() && !k.dead)
+                && game::alive(*e) && !game::in_vehicle(*e)
+            {
+                let story = game::in_story(*e);
+                crate::arms::told("killed by the friend", &format!("id {}, the story's {story}", h.id));
+                (k.fell, k.killed) = ((!story).then_some(k.pos), (f64::MIN, 0));
             }
         }
     }
 
     pub fn settle(&mut self, now: f64, me: Entity) {
-        self.owed.retain(|o| now - o.1 < OWED_MS);
+        let ids = &self.ids;
+        let waits = |id: u16| ids.values().any(|k| k.id == id && k.fell.is_some() && k.killed.1 < KILLS && now - k.at < GONE_MS);
+        self.owed.retain(|o| now - o.1 < OWED_MS || o.0.dead && waits(o.0.id));
         if self.owed.is_empty() || !self.owed_pace.may(now, 30.0) {
             return;
         }
         let here = game::position(me);
         let ids = &mut self.ids;
-        self.owed.retain(|(h, _)| ids.iter().find(|(_, k)| k.id == h.id).is_some_and(|(e, k)| game::alive(*e) && !game::dead(*e) && (h.dead || h.lost > k.lost)));
+        self.owed.retain(|(h, _)| ids.iter().find(|(_, k)| k.id == h.id).is_some_and(|(e, k)| h.dead && now - k.killed.0 < KILL_AGAIN_MS || game::alive(*e) && !game::dead(*e) && (h.dead || h.lost > k.lost)));
         for i in 0..self.owed.len() {
             let h = self.owed[i].0;
             let Some((e, k)) = ids.iter_mut().find(|(_, k)| k.id == h.id) else { continue };
-            if game::in_story(*e) || distance(game::position(*e), here) > HURT_AROUND || game::in_vehicle(*e) || !game::hurtable(*e) || !game::still(*e) {
+            if h.dead && now - k.killed.0 < KILL_AGAIN_MS {
+                continue;
+            }
+            if game::in_vehicle(*e) {
+                k.fell = None;
+                continue;
+            }
+            if distance(game::position(*e), here) > HURT_AROUND {
+                if h.dead {
+                    k.killed.0 = now;
+                }
+                continue;
+            }
+            if game::in_story(*e) || !game::hurtable(*e) || !game::still(*e) {
                 continue;
             }
             let more = k.owes(h.lost);
@@ -365,6 +410,10 @@ impl Sender {
             let before = game::health(*e);
             if h.dead {
                 game::kill(*e);
+                k.killed = (now, k.killed.1 + 1);
+                if k.fell.is_some() {
+                    return;
+                }
             } else {
                 let gap = self.friend.filter(|f| game::alive(*f)).map(|f| distance(game::position(f), game::position(*e)));
                 match self.friend.filter(|_| gap.is_some_and(|g| g < 40.0)) {
@@ -577,6 +626,7 @@ struct Shown {
     lie: Lie,
     wrong_since: Option<f64>,
     health: Health,
+    unseen: bool,
 }
 
 struct Making {
@@ -593,6 +643,9 @@ const ON_MS: f64 = 30_000.0;
 const ON_MOST_MS: f64 = 60_000.0;
 const ON_WAIT_MS: f64 = 500.0;
 const ON_SAME: f32 = 4.0;
+const LAID_AROUND: f32 = HURT_AROUND - 5.0;
+const LAID_MS: f64 = 1000.0;
+const UNSEEN_MS: f64 = 3000.0;
 
 /// Someone the host's game took away beside this player, who walks on here (FasterMP hands them to the game
 /// that still sees them, npcs.rs, GPL-3.0-or-later). They stay this mod's and go into the bin in the end: the
@@ -641,6 +694,9 @@ pub struct Walkers {
     trust: looks::Trust,
     pub keep_own: bool,
     pub keep_police: bool,
+    pub quiet: bool,
+    ran: f64,
+    spoke: f64,
 }
 
 impl Walkers {
@@ -662,7 +718,7 @@ impl Walkers {
         if c.time <= self.time && self.time - c.time < 5000 {
             return;
         }
-        (self.time, self.heard) = (c.time, now);
+        (self.time, self.heard, self.spoke) = (c.time, now, now);
         for who in c.people {
             let room = self.people.len() < MOST_KNOWN;
             match self.people.get_mut(&who.id) {
@@ -684,6 +740,10 @@ impl Walkers {
         self.time != 0 && now - self.heard < FORGET_MS
     }
 
+    pub fn held_up(&self, now: f64) -> bool {
+        self.time != 0 && (700.0..HELD_UP_MS).contains(&(now - self.spoke))
+    }
+
     pub fn slept(&mut self, ms: f64) {
         self.heard += ms;
         self.people.values_mut().for_each(|s| s.heard += ms);
@@ -692,6 +752,10 @@ impl Walkers {
     pub fn gaps(&self) -> Vec<f32> {
         let there = self.people.values().filter_map(|s| s.entity.filter(|e| game::alive(*e)).map(|e| (e, s.who.pos)));
         there.map(|(e, p)| distance(game::position(e), p)).collect()
+    }
+
+    pub fn stay(&self) -> (usize, usize) {
+        (self.people.values().filter(|s| s.entity.is_some() && s.lying.1).count(), self.own.story.len())
     }
 
     pub fn count(&self) -> (usize, usize) {
@@ -709,9 +773,15 @@ impl Walkers {
     #[allow(clippy::too_many_arguments)]
     pub fn run(&mut self, now: f64, me: Entity, ahead: [f32; 3], host: Option<Entity>, not: &[Entity], wait: bool, bin: &mut Bin) {
         let here = game::position(me);
+        let since = now - std::mem::replace(&mut self.ran, now);
+        if self.quiet {
+            self.slept(since.clamp(0.0, 250.0));
+            self.people.values_mut().for_each(|s| s.who.vel = [0.0; 2]);
+        }
         self.walk_on(now, here, bin);
         self.collect(now, bin);
         for s in self.people.values_mut() {
+            s.come_out(now);
             if s.entity.is_some() && self.held.contains(&s.entity) {
                 continue;
             }
@@ -732,7 +802,7 @@ impl Walkers {
                 game::no_own_people();
             }
             if !wait {
-                self.start(now, ahead);
+                self.start(now, ahead, here);
             }
         }
         let made = |e| self.people.values().any(|s| s.entity == Some(e)) || self.on.iter().any(|o| o.entity == e);
@@ -796,6 +866,11 @@ impl Walkers {
                 return true;
             }
             let Some(e) = s.entity else { return false };
+            if active && on.len() < MOST_ON && s.lies_on(e, here) {
+                crate::arms::told("body lies on here", &format!("{} do", on.len() + 1));
+                on.push(On { id: *id, model: s.who.model, entity: e, since: now });
+                return false;
+            }
             if active && late < ON_WAIT_MS && on.len() < MOST_ON && s.strolls_off(e, here) {
                 if !game::still(e) || !pace.may(now, 100.0) {
                     return true;
@@ -832,6 +907,10 @@ impl Walkers {
                     Some(s) => {
                         game::passer_by(e);
                         s.made(e, now);
+                        if s.who.act.lying() {
+                            game::visible(e, false);
+                            s.unseen = true;
+                        }
                         s.look = m.look;
                     }
                     None => bin.add(e, false),
@@ -841,7 +920,7 @@ impl Walkers {
         });
     }
 
-    fn start(&mut self, now: f64, here: [f32; 3]) {
+    fn start(&mut self, now: f64, here: [f32; 3], is: [f32; 3]) {
         if self.busy(now) || now < self.next_at || !self.pace.may(now) {
             return;
         }
@@ -855,7 +934,8 @@ impl Walkers {
         let far = |s: &Shown| distance(s.who.pos, here);
         let (making, looks) = (&self.making, &self.looks);
         let ready = |s: &Shown| !looks::on() || looks.ready(s.who.id, s.who.model, s.since, now);
-        let wanting = self.people.values_mut().filter(|s| s.entity.is_none() && now >= s.retry_at && ready(s) && !making.iter().any(|m| m.id == s.who.id));
+        let can_lie = |s: &Shown| !s.who.act.lying() || distance(s.who.pos, is) < LAID_AROUND;
+        let wanting = self.people.values_mut().filter(|s| s.entity.is_none() && now >= s.retry_at && can_lie(s) && ready(s) && !making.iter().any(|m| m.id == s.who.id));
         let Some(s) = wanting.min_by(|a, b| far(a).total_cmp(&far(b))) else { return };
         if !game::person_model(s.who.model) {
             s.retry_at = now + 60_000.0;
@@ -903,6 +983,21 @@ impl Shown {
         left(distance(pos, me)).strolls() && !game::in_vehicle(e) && game::steady(e) && !game::falling(e) && game::on_screen(pos).is_some()
     }
 
+    fn lies_on(&self, e: Entity, me: [f32; 3]) -> bool {
+        self.who.act == Act::Dead && self.lying.1 && !self.unseen && game::alive(e) && {
+            let pos = game::position(e);
+            distance(pos, me) < ON_NEAR && game::on_screen(pos).is_some()
+        }
+    }
+
+    fn come_out(&mut self, now: f64) {
+        let down = !self.who.act.lying() || self.lying.0 && now - self.lie.at > LAID_MS || now - self.made_at > UNSEEN_MS;
+        if self.unseen && down {
+            self.unseen = false;
+            self.entity.filter(|e| game::alive(*e)).into_iter().for_each(|e| game::visible(e, true));
+        }
+    }
+
     fn new(who: Someone, now: f64) -> Shown {
         Shown {
             who,
@@ -923,6 +1018,7 @@ impl Shown {
             wrong_since: None,
             lost: false,
             health: Health::default(),
+            unseen: false,
         }
     }
 
@@ -932,7 +1028,7 @@ impl Shown {
     }
 
     fn made(&mut self, e: Entity, now: f64) {
-        self.made_at = now;
+        (self.made_at, self.unseen) = (now, false);
         (self.entity, self.tries, self.moved_at, self.looked_at) = (Some(e), 0, now, 0.0);
         (self.doing, self.lying, self.wrong_since, self.posed) = (Doing::Nothing, (false, false), None, Posed::default());
         self.lie = Lie::default();
@@ -967,7 +1063,8 @@ impl Shown {
             self.posed = Posed::default();
             let off = distance(here, self.who.pos);
             let coming = near && off < THROWN && (self.lie.first || now - since < FOLLOW_MS);
-            self.lost = off > ASTRAY && !coming;
+            let stands = self.who.act == Act::Dead && !near && !self.lying.1 && now - since > LAID_MS;
+            self.lost = off > ASTRAY && !coming || stands;
             if coming && !self.lie.first {
                 self.follow(now, e, here);
             }
@@ -1005,8 +1102,11 @@ impl Shown {
         let dead = game::dead(e);
         self.lying = (dead || game::limp(e) || game::knocked_out(e), dead);
         if self.who.act.lying() || self.doing == Doing::Lying {
+            let told = self.health.dead;
+            let killed = dead && self.who.act != Act::Dead && !self.lie.dead;
             self.health.start_over();
-            return false;
+            self.health.dead = told || killed;
+            return killed && !told;
         }
         self.health.see(game::health(e), game::max_health(e), dead)
     }
@@ -1175,6 +1275,7 @@ struct Own {
     hidden: HashSet<Entity>,
     known: HashSet<Entity>,
     seen: HashSet<Entity>,
+    story: HashSet<Entity>,
     left: Vec<Entity>,
     next_at: f64,
 }
@@ -1187,6 +1288,7 @@ impl Own {
             self.left.clear();
             self.known.clear();
             self.seen.clear();
+            self.story.clear();
             let some: Vec<Entity> = self.hidden.iter().copied().take(A_FRAME).collect();
             some.into_iter().for_each(|e| self.show(e));
             return;
@@ -1200,6 +1302,7 @@ impl Own {
             self.left = game::peds();
             let left: HashSet<&Entity> = self.left.iter().collect();
             self.hidden.retain(|e| left.contains(e));
+            self.story.retain(|e| left.contains(e));
         }
         for _ in 0..A_FRAME {
             let Some(e) = self.left.pop() else { return };
@@ -1212,13 +1315,23 @@ impl Own {
             self.seen.insert(e);
             if self.hidden.contains(&e) {
                 game::visible(e, false);
-            } else if self.known.contains(&e) && distance(game::position(e), here) < 2.0 * AROUND && game::human(e) && !game::in_story(e)
+            } else if self.known.contains(&e) && distance(game::position(e), here) < 2.0 * AROUND && game::human(e) && !self.storys(e)
                 && game::still(e) && self.aside.may(now, 10.0) {
                 game::set_aside(e, true);
                 crate::arms::told("own person put aside", &format!("{} aside", self.hidden.len() + 1));
                 self.hidden.insert(e);
             }
         }
+    }
+
+    fn storys(&mut self, e: Entity) -> bool {
+        let is = game::in_story(e);
+        if is && self.story.insert(e) {
+            crate::arms::told("own person stays", &format!("the story's, model {:016X}, dead {}", game::model(e), game::dead(e)));
+        } else if !is {
+            self.story.remove(&e);
+        }
+        is
     }
 
     fn show(&mut self, e: Entity) {
@@ -1687,6 +1800,180 @@ mod tests {
         pretend::step(OWED_MS + 100.0);
         host.settle(now + OWED_MS + 100.0, me);
         assert!(host.owed.is_empty() && body(all[0]).hp == 110);
+    }
+
+    #[test]
+    fn whom_this_player_kills_as_they_lie_is_told_of_once_and_stays_down() {
+        let _game = pretend::start();
+        let (mut s, all) = Street::with(1..=1);
+        s.goes_on(1000.0, 1, Act::Down, THERE, |_| false);
+        assert!(s.w.hits(s.now).is_none());
+        pretend::with(|w| w.all.get_mut(&all[0]).unwrap().dead = true);
+        s.goes_on(300.0, 1, Act::Down, THERE, |_| false);
+        assert_eq!(s.w.hits(s.now), Some(Hits(vec![Hit { id: 1, lost: 0, dead: true }])));
+        let mut said = 1;
+        for _ in 0..100 {
+            s.goes_on(100.0, 1, Act::Down, THERE, |_| false);
+            said += s.w.hits(s.now).map_or(0, |h| h.0.len());
+        }
+        assert_eq!(said, usize::from(REPEATS));
+        s.goes_on(10_000.0, 1, Act::Dead, THERE, |_| false);
+        assert!(s.w.people[&1].entity == Some(all[0]) && s.w.hits(s.now).is_none());
+        assert_eq!(odd(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn who_died_by_the_hosts_hand_is_not_told_back() {
+        let _game = pretend::start();
+        let (mut s, _) = Street::with(1..=1);
+        s.goes_on(1000.0, 1, Act::Down, THERE, |_| false);
+        for _ in 0..30 {
+            s.goes_on(100.0, 1, Act::Dead, THERE, |_| false);
+            assert!(s.w.hits(s.now).is_none());
+        }
+    }
+
+    fn comes_up_to(s: &mut Street, pos: [f32; 3], ms: f64) -> Vec<(bool, bool)> {
+        let mut seen = Vec::new();
+        for _ in 0..(ms / 16.0) as u32 {
+            pretend::step(16.0);
+            s.now += 16.0;
+            let who = Someone { id: 1, model: 700, pos, act: Act::Dead, ..Someone::default() };
+            s.w.hear(Crowd { time: s.now as u32, people: vec![who] }, s.now, true);
+            s.w.run(s.now, pretend::with(|w| w.me), [0.0; 3], None, &[], false, &mut s.bin);
+            if let Some(e) = s.w.people[&1].entity {
+                let b = body(e);
+                seen.push((!b.unseen, b.dead));
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn one_who_died_before_the_player_came_is_never_seen_to_stand() {
+        let _game = pretend::start();
+        let mut s = Street { w: Walkers::default(), bin: Bin::default(), now: pretend::time().unwrap().1 };
+        assert!(comes_up_to(&mut s, [80.0, 0.0, 0.0], 8000.0).is_empty());
+        let seen = comes_up_to(&mut s, [50.0, 0.0, 0.0], 8000.0);
+        assert!(seen.iter().all(|(seen, dead)| !seen || *dead), "stood there");
+        assert_eq!(seen.last(), Some(&(true, true)));
+        assert_eq!((s.w.count(), s.w.stay().0), ((1, 1), 1));
+    }
+
+    #[test]
+    fn who_dies_too_far_off_to_be_laid_down_does_not_stand_there() {
+        let _game = pretend::start();
+        let (mut s, all) = Street::with(1..=1);
+        let far = [80.0, 0.0, 0.0];
+        pretend::with(|w| w.all.get_mut(&all[0]).unwrap().pos = far);
+        s.goes_on(2000.0, 1, Act::Dead, far, |_| false);
+        assert_eq!((s.w.people[&1].entity, body(all[0]).dead), (None, false));
+        let (mut s, all) = Street::with(1..=1);
+        s.goes_on(2000.0, 1, Act::Dead, THERE, |_| false);
+        pretend::with(|w| { let me = w.me; w.all.get_mut(&me).unwrap().pos = [-90.0, 0.0, 0.0] });
+        s.goes_on(20_000.0, 1, Act::Dead, THERE, |_| false);
+        assert_eq!((s.w.people[&1].entity, body(all[0]).dead), (Some(all[0]), true));
+    }
+
+    #[test]
+    fn a_body_the_hosts_game_takes_away_does_not_vanish_before_this_players_eyes() {
+        for sees in [true, false] {
+            let _game = pretend::start();
+            let (mut s, all) = Street::with(1..=2);
+            s.goes_on(2000.0, 2, Act::Dead, THERE, |_| false);
+            pretend::with(|w| w.sees = sees);
+            s.goes_on(5000.0, 1, Act::Dead, THERE, |_| false);
+            assert_eq!((s.w.on.len(), s.w.made().contains(&all[1])), (usize::from(sees), sees));
+            s.goes_on(2000.0, 2, Act::Dead, THERE, |_| false);
+            assert!(s.w.on.is_empty() && s.w.people[&2].entity == sees.then_some(all[1]) && s.w.people[&1].entity == Some(all[0]));
+            s.goes_on(5000.0, 1, Act::Dead, THERE, |_| false);
+            pretend::with(|w| w.sees = false);
+            s.goes_on(ON_MS, 1, Act::Dead, THERE, |_| false);
+            assert!(s.w.on.is_empty() && !s.w.made().contains(&all[1]));
+        }
+    }
+
+    #[test]
+    fn bodies_are_told_of_before_the_people_who_come_to_look_and_cost_no_more() {
+        let _game = pretend::start();
+        pretend::with(|w| w.humans = true);
+        let me = pretend::with(|w| w.me);
+        let at = |x: f32| Thing { pos: [x, 0.0, 0.0], model: 7, hp: 100, most: 100, ..Thing::default() };
+        let mut host = Sender::default();
+        let look = |host: &mut Sender| {
+            pretend::step(90.0);
+            pretend::asked();
+            let c = host.look(pretend::time().unwrap().1, me, [0.0; 3], &[], true);
+            (c, pretend::asked())
+        };
+        let bodies: Vec<Entity> = (0..10).map(|i| pretend::add(at(90.0 + i as f32))).collect();
+        let stand = (look(&mut host), look(&mut host).1).1;
+        bodies.iter().for_each(|e| pretend::with(|w| w.all.get_mut(e).unwrap().dead = true));
+        look(&mut host);
+        assert!(look(&mut host).1 <= stand);
+        (0..100).for_each(|i| { pretend::add(at(60.0 + i as f32 * 0.2)); });
+        for _ in 0..5 {
+            let (c, _) = look(&mut host);
+            let told: HashSet<u16> = c.people.iter().filter(|p| p.act == Act::Dead).map(|p| p.id).collect();
+            assert_eq!((c.people.len(), told.len(), host.bodies), (MOST_SENT, 10, 10));
+            assert!(bodies.iter().all(|e| told.contains(&host.ids[e].id)));
+            assert_eq!(host.left_out, [0, 0, 110 - MOST_SENT]);
+        }
+    }
+
+    #[test]
+    fn those_killed_far_off_wait_for_the_host_at_little_cost() {
+        let _game = pretend::start();
+        pretend::with(|w| w.humans = true);
+        let me = pretend::with(|w| w.me);
+        let far = [100.0, 0.0, 0.0];
+        let all: Vec<Entity> = (0..30).map(|_| pretend::add(Thing { pos: far, model: 7, hp: 100, most: 100, ..Thing::default() })).collect();
+        let mut host = Sender::default();
+        let frames = |host: &mut Sender, n: u32| {
+            let mut asked = 0;
+            for i in 0..n {
+                pretend::step(16.0);
+                let now = pretend::time().unwrap().1;
+                if i % 6 == 0 { host.look(now, me, far, &[], true); }
+                pretend::asked();
+                host.settle(now, me);
+                asked += pretend::asked();
+            }
+            asked as f32 / n as f32
+        };
+        frames(&mut host, 1);
+        host.hit(&Hits(all.iter().map(|e| Hit { id: host.ids[e].id, lost: 100, dead: true }).collect()), pretend::time().unwrap().1);
+        let cost = frames(&mut host, 4000);
+        assert!(cost < 5.0 && host.bodies == 30 && all.iter().all(|e| !body(*e).dead), "{cost} questions a frame");
+        pretend::with(|w| w.all.get_mut(&me).unwrap().pos = [60.0, 0.0, 0.0]);
+        frames(&mut host, 200);
+        assert!(all.iter().all(|e| body(*e).dead));
+    }
+
+    #[test]
+    fn a_death_that_does_not_take_is_asked_for_again_and_given_up_in_the_end() {
+        let _game = pretend::start();
+        pretend::with(|w| w.humans = true);
+        let me = pretend::with(|w| w.me);
+        let e = pretend::add(Thing { pos: THERE, model: 7, ..Thing::default() });
+        let mut host = Sender::default();
+        let mut acts = Vec::new();
+        for i in 0..1000 {
+            pretend::step(16.0);
+            let now = pretend::time().unwrap().1;
+            if i % 6 == 0 {
+                acts.push(host.look(now, me, THERE, &[], true).people[0].act);
+            }
+            if i == 3 {
+                host.hit(&Hits(vec![Hit { id: host.ids[&e].id, lost: 0, dead: true }]), now);
+            }
+            host.settle(now, me);
+            pretend::with(|w| w.all.get_mut(&e).unwrap().dead = false);
+        }
+        assert_eq!(pretend::often("APPLY_DAMAGE_TO_PED"), u32::from(KILLS));
+        let up = acts.iter().rposition(|a| *a == Act::Dead).unwrap() + 1;
+        assert!(acts[0] == Act::Up && acts[1..up].iter().all(|a| *a == Act::Dead) && (40..90).contains(&up), "{up}");
+        assert!(host.owed.is_empty() && host.ids[&e].fell.is_none());
     }
 
     #[test]

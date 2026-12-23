@@ -36,6 +36,9 @@ const WATCHED: f32 = 45.0;
 const CLOSE: f32 = 12.0;
 const REACH: f32 = 2.5;
 const REACH_DRIVING: f32 = 4.5;
+const REACH_WIDE: f32 = 8.0;
+const REACH_WIDE_DRIVING: f32 = 12.0;
+const WIDEST: f32 = 20.0;
 const DOUBLE: f32 = 8.0;
 const AS_NEAR: f32 = 0.15;
 const SHOWN: f32 = 60.0;
@@ -149,6 +152,7 @@ struct Near {
     id: u64,
     at: [f32; 3],
     other: Option<[f32; 3]>,
+    wide: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +187,7 @@ struct Known {
     id: u64,
     at: [f32; 3],
     other: Option<[f32; 3]>,
+    wide: bool,
     turn: u16,
     n: u16,
     by: Option<Id>,
@@ -210,7 +215,7 @@ fn goal(to: f32, speed: f32) -> f32 {
 impl Known {
     fn new(id: u64, at: [f32; 3]) -> Known {
         Known {
-            id, at, other: None, turn: 0, n: 0, by: None, tugs: 0, active: f64::MIN, due: 0.0, was: None, base: 0.0, opened: false, unsaid: None,
+            id, at, other: None, wide: false, turn: 0, n: 0, by: None, tugs: 0, active: f64::MIN, due: 0.0, was: None, base: 0.0, opened: false, unsaid: None,
             telling: None, following: None, shared: None, applied: None, unlocks: 0, around: 0, again: (0, 0.0),
         }
     }
@@ -285,8 +290,13 @@ struct Players<'a> {
     connected: bool,
 }
 
-fn reach(driving: bool) -> f32 {
-    if driving { REACH_DRIVING } else { REACH }
+fn reach(driving: bool, k: &Known) -> f32 {
+    match (driving, k.wide) {
+        (false, false) => REACH,
+        (true, false) => REACH_DRIVING,
+        (false, true) => REACH_WIDE,
+        (true, true) => REACH_WIDE_DRIVING,
+    }
 }
 
 fn gap(p: [f32; 3], at: [f32; 3], other: Option<[f32; 3]>) -> f32 {
@@ -299,13 +309,13 @@ fn gap(p: [f32; 3], at: [f32; 3], other: Option<[f32; 3]>) -> f32 {
 
 impl Players<'_> {
     fn at_it(&self, k: &Known) -> bool {
-        gap(self.me, k.at, k.other) <= reach(self.driving)
+        gap(self.me, k.at, k.other) <= reach(self.driving, k)
     }
     fn before(&self, k: &Known) -> u32 {
         let d = gap(self.me, k.at, k.other);
         self.others.iter().filter(|o| {
             let theirs = gap(o.at, k.at, k.other);
-            theirs <= reach(o.driving) && (theirs < d - AS_NEAR || theirs <= d + AS_NEAR && o.id < self.id)
+            theirs <= reach(o.driving, k) && (theirs < d - AS_NEAR || theirs <= d + AS_NEAR && o.id < self.id)
         }).count() as u32
     }
     fn wait(&self, k: &Known) -> f64 {
@@ -359,7 +369,7 @@ impl Share {
             return;
         }
         let Some(k) = self.entry(now, t.id, t.at) else { return };
-        if distance(k.at, t.at) > 3.0 || !k.newer(now, &t, from) {
+        if distance(k.at, t.at) > if k.wide { WIDEST } else { 3.0 } || !k.newer(now, &t, from) {
             return;
         }
         let theirs = k.turn == t.turn && k.by == Some(from);
@@ -380,7 +390,7 @@ impl Share {
             return;
         }
         let done = k.following.is_none() && k.applied.is_some_and(|a| (a - to).abs() < 0.01) && !new;
-        if theirs && t.rests && done && here.is_some_and(|(p, driving)| gap(p, k.at, k.other) <= reach(driving)) {
+        if theirs && t.rests && done && here.is_some_and(|(p, driving)| gap(p, k.at, k.other) <= reach(driving, k)) {
             return;
         }
         let was = k.following.filter(|_| theirs);
@@ -448,7 +458,7 @@ impl Share {
         (self.me, self.here) = (p.id, Some((p.me, p.driving)));
         for n in near.iter().filter(|n| distance(n.at, p.me) <= WATCHED) {
             if let Some(k) = self.entry(now, n.id, n.at) {
-                k.other = n.other;
+                (k.other, k.wide) = (n.other, n.wide);
             }
         }
         self.known.retain(|k| {
@@ -466,7 +476,7 @@ impl Share {
         for i in due.into_iter().take(LOOKS_A_FRAME) {
             let k = &mut self.known[i];
             let far = distance(k.at, p.me);
-            let lively = k.telling.is_some_and(|t| t.rest < REST_TIMES) || k.following.is_some() || k.unsaid.is_some() || gap(p.me, k.at, k.other) <= reach(p.driving) + 1.0;
+            let lively = k.telling.is_some_and(|t| t.rest < REST_TIMES) || k.following.is_some() || k.unsaid.is_some() || gap(p.me, k.at, k.other) <= reach(p.driving, k) + 1.0;
             k.due = now + if lively { LOOK_MS } else if far <= CLOSE || k.telling.is_some() { IDLE_MS } else { FAR_MS };
             let Some(l) = (if far <= SHOWN { here.look(k.id) } else { None }) else {
                 k.gone();
@@ -738,6 +748,9 @@ impl Record {
     fn hinged(&self) -> bool {
         matches!(word(&self.0, 0x20) as u16, 1 | 2)
     }
+    fn moves(&self) -> bool {
+        word(&self.0, 0x20) as u16 != 0
+    }
     fn layer(&self, n: usize, flag: u32) -> Option<bool> {
         let at = 0x40 + n * 8;
         (word(&self.0, at) & flag != 0).then(|| word(&self.0, at + 4) & flag != 0)
@@ -840,7 +853,7 @@ impl List {
     }
 
     fn usable(&self, id: u64) -> Option<Record> {
-        self.find(id).filter(|r| r.hinged() && r.kept() && self.place(r).is_some())
+        self.find(id).filter(|r| r.moves() && r.kept() && self.place(r).is_some())
     }
 
     fn other(&self, r: &Record, at: [f32; 3]) -> Option<[f32; 3]> {
@@ -969,6 +982,24 @@ impl Room {
     }
 }
 
+#[cfg(feature = "dev")]
+pub fn list_for_test(me: [f32; 3], far: f32) {
+    let Some((list, room)) = List::open().and_then(|l| Some((Room::open(l.base)?, l))).map(|(r, l)| (l, r)) else { return crate::game::note("doors: no list") };
+    let mut all: Vec<(f32, String)> = room.loaded(0, room.most).into_iter().filter(|r| long(&r.0, 0) == list.base + DOOR_IS && r.id() != 0).filter_map(|r| {
+        let at = list.place(&r)?;
+        let d = distance(at, me);
+        (d <= far).then(|| (d, format!("{:016X} kind {} open {:.2} kept {} held {} flags {:08X} {d:.1} m at {at:.1?}: {:?}", r.id(), word(&r.0, 0x20) as u16, half(word(&r.0, 0xE4) as u16), r.kept(), r.held(), r.flags(), r.look())))
+    }).collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    crate::game::note(&format!("doors: {} within {far} m", all.len()));
+    all.iter().take(60).for_each(|a| crate::game::note(&format!("doors: {}", a.1)));
+}
+
+#[cfg(feature = "dev")]
+pub fn swing_for_test(id: u64, to: f32) {
+    crate::game::note(&format!("swing: {id:016X} to {to}: {:?}", with(id, |_| Some(Act::Swing(to)))));
+}
+
 #[derive(Default)]
 struct Finder {
     next: usize,
@@ -999,7 +1030,7 @@ impl Finder {
         let from = self.next;
         self.next += Self::PLACES;
         let all = room.loaded(from, Self::PLACES);
-        let doors = all.into_iter().filter(|r| long(&r.0, 0) == list.base + DOOR_IS && r.id() != 0 && r.hinged());
+        let doors = all.into_iter().filter(|r| long(&r.0, 0) == list.base + DOOR_IS && r.id() != 0 && r.moves());
         for (n, r) in doors.enumerate() {
             if n == Self::LOOKS {
                 self.next = (r.1 - room.items) / Room::EACH;
@@ -1008,7 +1039,7 @@ impl Finder {
             if let Some(at) = list.place(&r).filter(|at| distance(*at, me) <= WATCHED + 3.0)
                 && self.found.len() < 256
             {
-                let near = Near { id: r.id(), at, other: list.other(&r, at) };
+                let near = Near { id: r.id(), at, other: list.other(&r, at), wide: !r.hinged() };
                 self.found.push(near);
                 if !self.near.iter().any(|n| n.id == near.id) && self.near.len() < Self::MOST {
                     self.near.push(near);
@@ -1139,7 +1170,7 @@ mod tests {
         if id == ID { AT } else { off(20.0) }
     }
     fn near(id: u64) -> Near {
-        Near { id, at: place(id), other: None }
+        Near { id, at: place(id), other: None, wide: false }
     }
 
     #[derive(Clone, Default)]
@@ -1232,6 +1263,8 @@ mod tests {
     struct Side {
         share: Share,
         doors: Fake,
+        wide: bool,
+        slid: f32,
         me: [f32; 3],
         out: bool,
         packets: u32,
@@ -1250,7 +1283,7 @@ mod tests {
 
     impl Games {
         fn new(n: usize, lose: u32, late: f64) -> Games {
-            let side = |i| Side { share: Share::default(), doors: Fake::default(), me: off(if i == 0 { 1.0 } else { -6.0 }), out: false, packets: 0, said: 0 };
+            let side = |i| Side { share: Share::default(), doors: Fake::default(), me: off(if i == 0 { 1.0 } else { -6.0 }), out: false, wide: false, slid: 0.0, packets: 0, said: 0 };
             let mut t = Games { now: 10_000.0, sides: (0..n).map(side).collect(), line: Vec::new(), lose, late, dice: 7, passed: 0 };
             t.run(1000.0, |_, _| {});
             t
@@ -1270,7 +1303,7 @@ mod tests {
                     s.doors.0.iter_mut().for_each(|d| d.step(16.0));
                     let others: Vec<Player> = all.iter().filter(|o| o.id != i as Id).copied().collect();
                     let p = Players { id: i as Id, me: s.me, driving: false, others: &others, connected: !others.is_empty() };
-                    let near: Vec<Near> = [ID, NEXT].into_iter().filter(|id| !s.doors.of(*id).gone && distance(place(*id), s.me) < WATCHED).map(near).collect();
+                    let near: Vec<Near> = [ID, NEXT].into_iter().filter(|id| !s.doors.of(*id).gone && distance(place(*id), s.me) < WATCHED).map(|id| Near { wide: s.wide, at: [place(id)[0], place(id)[1] + s.slid, place(id)[2]], ..near(id) }).collect();
                     let said = s.share.run(now, &p, &near, &mut s.doors);
                     if said.is_empty() {
                         continue;
@@ -1331,6 +1364,20 @@ mod tests {
             let (passed, orders) = (t.passed, t.door(1).orders);
             t.run(8000.0, |_, _| {});
             assert_eq!((passed, orders), (t.passed, t.door(1).orders));
+        }
+    }
+
+    #[test]
+    fn a_gate_opened_with_its_button_some_way_off_opens_for_everyone() {
+        for wide in [true, false] {
+            let mut t = Games::new(2, 0, 60.0);
+            t.sides.iter_mut().for_each(|s| s.wide = wide);
+            t.sides[1].slid = if wide { 6.0 } else { 0.0 };
+            t.sides[0].me = off(6.0);
+            t.sides[1].me = off(-25.0);
+            t.run(3000.0, |at, s| s[0].doors.0[0].open = (at as f32 / 2500.0).min(1.0));
+            assert_eq!(t.all_at(1.0), wide, "{:?}", t.open());
+            assert!(t.sides[1].said == 0);
         }
     }
 
@@ -1941,7 +1988,7 @@ mod tests {
         assert!(r.story() && r.mark() != mark);
         for kind in [0, 3, 4, 5, 6, 9] {
             put(&mut r, 0x20, kind);
-            assert!(!r.hinged() && !r.kept(), "a sliding, rolling or rising one");
+            assert!(!r.hinged() && !r.kept() && r.moves() == (kind != 0), "a sliding, rolling or rising one");
         }
         put(&mut r, 0xE4, 0x7E00);
         assert_eq!(r.look(), None);

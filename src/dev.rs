@@ -145,6 +145,12 @@ pub fn obey(order: &str, me: Entity) {
             game::load_ground([*x, *y, *z]);
             game::place(me, [*x, *y, *z]);
         }
+        ("doors", _) => crate::doors::list_for_test(here, words.get(1).and_then(|w| w.parse().ok()).unwrap_or(40.0)),
+        ("swing", _) => {
+            if let (Some(id), Some(to)) = (words.get(1).and_then(|w| u64::from_str_radix(w, 16).ok()), words.get(2).and_then(|w| w.parse().ok())) {
+                crate::doors::swing_for_test(id, to);
+            }
+        }
         ("tpwp", _) if game::steady(me) => match crate::map::read() {
             Some(w) => {
                 let to = [w[0], w[1], if w[2].abs() > 0.5 { w[2] + 1.0 } else { here[2] + 1.0 }];

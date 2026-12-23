@@ -630,7 +630,24 @@ pub struct FriendCar {
     since: Option<f64>,
     ridden: Option<(f64, bool)>,
     blocked: Option<f64>,
+    along: Along,
 }
+
+#[derive(Default)]
+struct Along {
+    with: bool,
+    tries: i32,
+    next: f64,
+    put: Option<f64>,
+    held: Option<f64>,
+    ground: f64,
+    at: f64,
+}
+
+const LEFT_BEHIND: f32 = 30.0;
+const WITH_THEM: f32 = 15.0;
+const HELD_MS: [f64; 2] = [1000.0, 10_000.0];
+const RESTS_MS: f64 = crate::pause::REST_MS + 2000.0;
 
 impl FriendCar {
     pub fn entity(&self) -> Option<Entity> {
@@ -753,11 +770,73 @@ impl FriendCar {
                 shield(e);
                 set_off(e, r.vel, me);
             }
-            drive_from(e, r.pos, r.rot, r.vel, game::position(me), Some((&mut self.wheels.steering, now)));
+            if !self.brings(now, me, mine, e, r) {
+                drive_from(e, r.pos, r.rot, r.vel, game::position(me), Some((&mut self.wheels.steering, now)));
+            }
         } else {
             self.wheels.steering = Default::default();
         }
         Some((e, i32::from(r.seat)))
+    }
+
+    fn brings(&mut self, now: f64, me: Entity, mine: Option<(Entity, i32)>, e: Entity, r: &Ride) -> bool {
+        let dt = ((now - std::mem::replace(&mut self.along.at, now)) / 1000.0).clamp(0.0, 0.1) as f32;
+        if i32::from(r.seat) != DRIVER || !mine.is_some_and(|m| m.0 == e && m.1 != DRIVER) {
+            self.along = Along { at: now, ..Along::default() };
+            return false;
+        }
+        let here = places::position(e);
+        let off = distance(here, r.pos);
+        let far = LEFT_BEHIND.max(distance(r.vel, [0.0; 3]));
+        let a = &mut self.along;
+        if off < WITH_THEM {
+            (a.with, a.tries) = (true, 0);
+        }
+        if a.with && off > far && now >= a.next && may_put(e, here, r.pos, CONTACT) {
+            a.next = now + f64::from(500 << a.tries.min(5));
+            a.tries += 1;
+            game::load_ground(r.pos);
+            game::place(e, r.pos);
+            orient(e, r.rot, true);
+            game::push(e, air::held_up(r.pos, r.pos, r.vel, dt));
+            (a.put, a.held, a.ground) = (Some(now), Some(now), now);
+            self.wheels.steering = Default::default();
+            game::note(&format!("seats: {off:.0} m behind the friend, put there with {:016X}, try {}: {:.0} m off, in seat {:?}",
+                r.model, a.tries, distance(game::position(e), r.pos), game::ride(me).map(|m| m.1)));
+            return true;
+        }
+        let Some(held) = a.held.map(|t| now - t) else { return false };
+        if held > HELD_MS[1] || held > HELD_MS[0] && (air::flies(e) || game::floats(e) || off > far || game::road_there(e)) {
+            game::note(&format!("seats: {off:.1} m off the friend {held:.0} ms later, ground {}", game::road_there(e)));
+            a.held = None;
+            return false;
+        }
+        if air::flies(e) || game::floats(e) || off > far {
+            return false;
+        }
+        if now - a.ground > 200.0 {
+            a.ground = now;
+            game::load_ground(r.pos);
+        }
+        orient(e, r.rot, false);
+        game::push(e, air::held_up(here, r.pos, r.vel, dt));
+        true
+    }
+
+    pub fn goes_on(&mut self, now: f64, me: Entity, mine: Option<(Entity, i32)>, r: &Ride) {
+        let ours = !r.yours && i32::from(r.seat) == DRIVER && self.along.with && self.along.put.is_some_and(|t| now - t < RESTS_MS);
+        let sits = |e: &Entity| mine.is_some_and(|m| m.0 == *e && m.1 != DRIVER) && game::alive(*e) && game::model(*e) == r.model;
+        if ours && let Some(e) = self.entity().filter(sits) && !self.brings(now, me, mine, e, r) {
+            drive_from(e, r.pos, r.rot, r.vel, game::position(me), Some((&mut self.wheels.steering, now)));
+        }
+    }
+
+    pub fn alone(&mut self) {
+        self.along = Along::default();
+    }
+
+    pub fn along(&self, e: Entity) -> bool {
+        self.along.with && self.entity() == Some(e)
     }
 
     fn wrecked_here(&mut self, now: f64, e: Entity) -> bool {
@@ -774,7 +853,7 @@ impl FriendCar {
     }
 
     fn leave(&mut self) {
-        (self.id, self.since) = (0, None);
+        (self.id, self.since, self.along) = (0, None, Along::default());
         let was = std::mem::take(&mut self.wheels).give_up();
         self.left.extend(was.filter(|_| self.ours));
     }

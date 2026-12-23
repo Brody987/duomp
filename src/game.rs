@@ -746,9 +746,8 @@ pub fn stays_in(e: Entity, on: bool) {
         note("seats: the game didn't take it that the friend stays in the car");
     }
 }
-pub fn wants_in() -> bool {
-    const PRESSED: &str = "IS_CONTROL_JUST_PRESSED";
-    exists(PRESSED) && yes(call(PRESSED, &[0, hash("INPUT_ENTER") & 0xFFFF_FFFF]))
+pub fn enter_button() -> [bool; 2] {
+    ["IS_CONTROL_JUST_PRESSED", "IS_CONTROL_PRESSED"].map(|n| exists(n) && yes(call(n, &[0, hash("INPUT_ENTER") & 0xFFFF_FFFF])))
 }
 pub fn wanted(me: Entity) -> u8 {
     if !exists("GET_PLAYER_WANTED_LEVEL") {
