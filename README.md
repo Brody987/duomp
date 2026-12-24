@@ -147,3 +147,5 @@ Based on GotTwoApples by TideOPL and contributors: https://github.com/TideOPL/Go
 
 `cargo build --release` with Rust and the Visual C++ build tools on Windows. The result goes in twice, as
 `mods\duomp.dll` and `mods\duomp\shvi\plugins\duomp.asi`.
+
+For Linux (PengVIn), see [pengvin/README.md](pengvin/README.md).
