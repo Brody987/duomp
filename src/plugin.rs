@@ -101,6 +101,9 @@ impl Settings {
         let get = |k: &str| text.lines().find_map(|l| l.split_once('=').filter(|(n, _)| n.trim() == k).map(|(_, v)| v.trim()));
         let on = |k, d| get(k).map_or(d, |v| v == "1");
         let always = |_: &str, _: bool| true;
+        if get("draw_with") == Some("vise") && !crate::screen::start() {
+            game::log("draw_with=vise: no place for the list, so ScriptHook VI draws");
+        }
         Settings {
             name: clean_name(get("name").unwrap_or_default()),
             names: always("names", true),
@@ -139,6 +142,9 @@ impl Settings {
 
     fn save(&self, dir: &Path) {
         let mut text = format!("name={}\nlook={}\n", self.name, self.look);
+        if crate::screen::on() {
+            text += "draw_with=vise\n";
+        }
         for (k, v) in [("names", self.names), ("share_time", self.share_time), ("share_traffic", self.share_traffic),
             ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("no_police", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("share_scenes", self.share_scenes), ("auto_update", self.auto_update), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("same_clothes", self.same_clothes), ("run_in_menus", self.run_in_menus), ("same_cars", self.same_cars), ("doors_shared", self.share_doors), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp), ("share_paint", self.share_paint), ("share_load", self.share_load), ("share_things", self.share_things), ("share_songs", self.share_songs), ("allow_bring", self.allow_bring), ("debug", self.debug)] {
             text += &format!("{k}={}\n", v as u8);
