@@ -83,7 +83,7 @@ impl Flight {
             }
         }
         self.car.tidy(now, self.me, None, false, &mut self.bin);
-        after(now, self.car.entity().filter(|_| self.rides).map(|e| (e, DRIVER)), None);
+        after(now, &self.car.entity().filter(|_| self.rides).map(|e| (e, DRIVER)).into_iter().collect::<Vec<_>>(), None);
         self.bin.empty(now);
         place_wanted();
         e
@@ -347,7 +347,7 @@ fn what_flies_without_a_player_is_each_games_own() {
     let parked = pretend::add(Thing { car: true, model: PLANE, pos: [30.0, 0.0, 0.0], ..Thing::default() });
     let road = pretend::add(Thing { car: true, model: 5, pos: [40.0, 0.0, 0.0], ..Thing::default() });
     assert!(moored(flown) && moored(parked) && !moored(road));
-    let told = Sender::default().look(pretend::time().unwrap().1, [0.0; 3], [0.0; 3], false, &[], &[]);
+    let told = Sender::default().tell_one(pretend::time().unwrap().1, [0.0; 3], [0.0; 3], true, &[], &[]);
     let models: Vec<u64> = told.iter().flat_map(|t| &t.cars).map(|c| c.model).collect();
     assert_eq!(models, [5]);
     game::let_go(flown, Some(pilot), 20.0);
@@ -363,7 +363,7 @@ fn what_a_player_used_is_told_of_wherever_it_stands() {
     let told = |s: &mut Sender, off: f32| {
         let now = pretend::time().unwrap().1;
         pretend::step(100.0);
-        let mut m: Vec<u64> = s.look(now, [off, 0.0, 0.0], [off, 0.0, 0.0], false, &[], &[]).iter().flat_map(|t| &t.cars).map(|c| c.model).collect();
+        let mut m: Vec<u64> = s.tell_one(now, [off, 0.0, 0.0], [off, 0.0, 0.0], true, &[], &[]).iter().flat_map(|t| &t.cars).map(|c| c.model).collect();
         m.sort_unstable();
         m
     };
@@ -389,7 +389,7 @@ fn police_in_the_air_are_told_of_and_others_are_not() {
     let (police, other) = (up("COP", 30.0), up("CIVMALE", 60.0));
     assert!(air::flown_by_police(police) && !air::flown_by_police(other));
     let mut s = Sender { police_only: true, ..Sender::default() };
-    let told = s.look(pretend_ms(), [0.0; 3], [0.0; 3], false, &[], &[]);
+    let told = s.tell_one(pretend_ms(), [0.0; 3], [0.0; 3], true, &[], &[]);
     let cars: Vec<_> = told.iter().flat_map(|t| &t.cars).collect();
     assert!(cars.len() == 1 && cars[0].pos[0] == 30.0, "{}", cars.len());
     let (street, craft) = air::apart(told.into_iter().next().unwrap());
@@ -405,7 +405,7 @@ fn a_player_on_the_friends_boat_stays_on_their_feet() {
     let go = |d: &mut aboard::Deck, ms: f64, boat: Option<Entity>| {
         for _ in 0..(ms / 16.0) as u32 {
             pretend::step(16.0);
-            d.look(pretend_ms(), me, boat);
+            d.look(pretend_ms(), me, boat.as_slice());
         }
         (thing(me).firm, d.holds())
     };

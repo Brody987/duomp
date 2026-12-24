@@ -1,5 +1,6 @@
 use crate::game::Entity;
 
+#[derive(Clone, Copy)]
 pub struct Exact {
     base: usize,
 }
@@ -88,25 +89,29 @@ struct Want {
     placed: Option<[f32; 3]>,
 }
 
-static WANT: std::sync::Mutex<Option<Want>> = std::sync::Mutex::new(None);
+static WANT: std::sync::Mutex<Vec<Want>> = std::sync::Mutex::new(Vec::new());
+const ROUND_US: u128 = 1000;
+const STALE_MS: u128 = 100;
+const KEPT_MS: u128 = 1000;
 static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static MISSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 impl Exact {
     pub fn want(&self, who: Entity, pos: [f32; 3], vel: [f32; 3], here: [f32; 3], feedback: &mut Feedback) {
-        let mut w = WANT.lock().unwrap_or_else(|e| e.into_inner());
-        if w.as_ref().is_some_and(|w| !w.done) {
+        let mut all = WANT.lock().unwrap_or_else(|e| e.into_inner());
+        let was = all.iter().position(|w| w.who == who).map(|i| all.swap_remove(i));
+        if was.as_ref().is_some_and(|w| !w.done) {
             MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        feedback.last = w.as_ref().and_then(|v| v.placed.map(|p| (v.who, p)));
+        feedback.last = was.and_then(|v| v.placed.map(|p| (v.who, p)));
         if !feedback.needs_write(who, here, pos, vel) {
-            *w = None;
             return;
         }
-        *w = Some(Want { base: self.base, who, pos, vel, at: std::time::Instant::now(), done: false, warp: crate::motion::distance(here, pos) > 1.0, placed: None });
-        drop(w);
-        place_wanted();
+        all.push(Want { base: self.base, who, pos, vel, at: std::time::Instant::now(), done: false, warp: crate::motion::distance(here, pos) > 1.0, placed: None });
+        if let Some(w) = all.last_mut() {
+            w.put();
+        }
     }
 
     pub fn broken() -> bool {
@@ -114,32 +119,49 @@ impl Exact {
     }
 }
 
-pub fn place_wanted() {
-    let mut w = WANT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(want) = w.as_mut().filter(|w| !w.done && !BROKEN.load(std::sync::atomic::Ordering::Relaxed)) else { return };
-    if want.at.elapsed().as_millis() > 100 || !crate::game::alive(want.who) {
-        *w = None;
-        return;
-    }
-    if !crate::game::still(want.who) || crate::game::down(want.who) {
-        return;
-    }
-    want.done = true;
-    let t = want.at.elapsed().as_secs_f32().min(0.1);
-    let p: [f32; 3] = std::array::from_fn(|i| want.pos[i] + want.vel[i] * t);
-    let x = Exact { base: want.base };
-    match x.place(want.who, p, want.warp) {
-        Ok(true) => {
-            want.placed = Some(p);
-            PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+impl Want {
+    fn put(&mut self) -> bool {
+        if self.done || BROKEN.load(std::sync::atomic::Ordering::Relaxed) || !crate::game::still(self.who) || crate::game::down(self.who) {
+            return false;
         }
-        Ok(false) => {}
-        Err(()) => BROKEN.store(true, std::sync::atomic::Ordering::Relaxed),
+        self.done = true;
+        let t = self.at.elapsed().as_secs_f32().min(0.1);
+        let p: [f32; 3] = std::array::from_fn(|i| self.pos[i] + self.vel[i] * t);
+        match (Exact { base: self.base }).place(self.who, p, self.warp) {
+            Ok(true) => {
+                self.placed = Some(p);
+                PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(()) => BROKEN.store(true, std::sync::atomic::Ordering::Relaxed),
+        }
+        true
     }
 }
 
-pub fn unwant() {
-    *WANT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+pub fn place_wanted() {
+    let mut all = WANT.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|w| w.at.elapsed().as_millis() <= if w.done { KEPT_MS } else { STALE_MS } && crate::game::alive(w.who));
+    all.sort_by_key(|w| w.at);
+    let began = std::time::Instant::now();
+    for w in all.iter_mut() {
+        if w.put() && began.elapsed().as_micros() >= ROUND_US {
+            break;
+        }
+    }
+}
+
+pub fn unwant_of(who: Option<Entity>) {
+    if let Some(who) = who {
+        WANT.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.who != who);
+    }
+}
+pub fn unwant_all() {
+    WANT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+#[cfg(test)]
+pub fn wanted(who: Entity) -> Option<[f32; 3]> {
+    WANT.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|w| w.who == who).map(|w| w.pos)
 }
 
 #[derive(Default)]
@@ -228,6 +250,31 @@ mod tests {
         assert_eq!(g.line(), "2.00/3.00 (2)");
         g.roll(10_000.0);
         assert_eq!(g.line(), "-");
+    }
+
+    #[test]
+    fn one_figures_part_never_drops_where_another_is_wanted() {
+        use crate::game::pretend::{self, Thing};
+        let _game = pretend::start();
+        let all: Vec<Entity> = (0..5).map(|i| pretend::add(Thing { pos: [i as f32, 0.0, 0.0], limp: f64::MAX, ..Thing::default() })).collect();
+        let mut feedback: Vec<Feedback> = (0..5).map(|_| Feedback::default()).collect();
+        let x = Exact { base: 0 };
+        for (i, e) in all.iter().enumerate() {
+            x.want(*e, [i as f32, 9.0, 0.0], [0.0; 3], [i as f32, 0.0, 0.0], &mut feedback[i]);
+        }
+        place_wanted();
+        assert!(all.iter().enumerate().all(|(i, e)| wanted(*e) == Some([i as f32, 9.0, 0.0])));
+        unwant_of(Some(all[2]));
+        unwant_of(None);
+        assert_eq!(all.iter().map(|e| wanted(*e).is_some()).collect::<Vec<_>>(), [true, true, false, true, true]);
+        x.want(all[0], [7.0; 3], [0.0; 3], [0.0; 3], &mut feedback[0]);
+        assert_eq!(wanted(all[0]), Some([7.0; 3]));
+        pretend::with(|w| { w.all.remove(&all[4]); w.order.retain(|e| *e != all[4]) });
+        place_wanted();
+        assert!(wanted(all[4]).is_none() && wanted(all[3]).is_some());
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        place_wanted();
+        assert!(all.iter().all(|e| wanted(*e).is_none()));
     }
 
     #[cfg(target_env = "msvc")]

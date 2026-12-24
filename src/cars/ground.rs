@@ -106,6 +106,7 @@ pub struct Tow {
     hitched: Vec<Entity>,
     dropped: Vec<Entity>,
     known: Vec<Known>,
+    pub me: Id,
     next: u16,
     look: Every,
     end: u8,
@@ -121,6 +122,10 @@ impl Tow {
         self.fleet.stop();
     }
 
+    pub fn stop_from(&mut self, id: Id) {
+        self.fleet.stop_from(id);
+    }
+
     pub fn copies(&self) -> impl Iterator<Item = Entity> + '_ {
         self.fleet.copies().map(|c| c.1)
     }
@@ -129,10 +134,12 @@ impl Tow {
         self.fleet.has(e) || self.hitched.contains(&e) || self.dropped.contains(&e)
     }
 
-    pub fn look(&mut self, now: f64, me: [f32; 3], car: Option<Entity>, not: Option<Entity>) -> Option<Vec<u8>> {
+    pub fn look(&mut self, now: f64, me: [f32; 3], car: Option<Entity>, not: &[Entity]) -> Option<Vec<u8>> {
         if !self.look.may(now, 100.0) {
             return None;
         }
+        let id = self.me;
+        self.known.retain(|k| sides::is_from(k.id, id));
         let car = car.filter(|c| game::alive(*c) && distance(game::position(*c), me) < AROUND);
         let is = car.map(behind).unwrap_or_default();
         let was = std::mem::replace(&mut self.hitched, is);
@@ -144,7 +151,7 @@ impl Tow {
         let extra = self.dropped.len().saturating_sub(MOST);
         self.dropped.drain(..extra);
         self.dropped.retain(|e| !self.hitched.contains(e) && game::alive(*e) && distance(game::position(*e), me) < TOGETHER);
-        let mine: Vec<Entity> = self.hitched.iter().copied().filter(|e| Some(*e) != not && !self.fleet.has(*e) && !game::train_model(game::model(*e))).collect();
+        let mine: Vec<Entity> = self.hitched.iter().copied().filter(|e| !not.contains(e) && !self.fleet.has(*e) && !game::train_model(game::model(*e))).collect();
         self.known.retain(|k| mine.contains(&k.e));
         let cars: Vec<Car> = mine.into_iter().map(|e| self.tell(now, e)).collect();
         if cars.is_empty() {
@@ -165,73 +172,85 @@ impl Tow {
                 (k.id, if distance(vel, [0.0; 3]) < 150.0 { vel } else { [0.0; 3] })
             }
             None => {
-                self.next = self.next.wrapping_add(1).max(1);
-                self.known.push(Known { e, id: self.next, pos, at: now });
-                (self.next, [0.0; 3])
+                let known = &self.known;
+                let id = sides::next_number(self.me, &mut self.next, |n| known.iter().any(|k| k.id == n));
+                self.known.push(Known { e, id, pos, at: now });
+                (id, [0.0; 3])
             }
         };
         Car { id, model: game::model(e), driver: 0, pos, rot: game::rotation(e), vel }
     }
 
+    #[cfg(test)]
     pub fn hear(&mut self, now: f64, p: &[u8]) -> bool {
+        self.hear_from(crate::link::HOST_ID, now, p)
+    }
+
+    pub fn hear_from(&mut self, from: Id, now: f64, p: &[u8]) -> bool {
         let Some((&TAG, rest)) = p.split_first() else { return false };
         if let Some(Message::Traffic(mut t)) = Message::decode(rest).filter(|m| matches!(m, Message::Traffic(t) if t.cars.len() <= MOST)) {
             t.cars.iter_mut().for_each(|c| c.driver = 0);
-            self.fleet.hear(t, now);
+            self.fleet.hear_from(from, t, now);
         }
         true
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn run(&mut self, now: f64, me: Entity, ahead: [f32; 3], mine: Option<Entity>, lorry: Option<Entity>, wait: bool, most: u32, keeps: bool, fleet: &mut Fleet, friend: &mut FriendCar,
+    pub fn run(&mut self, now: f64, me: Entity, ahead: [f32; 3], mine: Option<Entity>, lorries: &[Entity], wait: bool, most: u32, keeps: bool, fleet: &mut Fleet, friends: &mut [(Id, &mut FriendCar)],
         away: &HashSet<Entity>, bin: &mut Bin) -> Vec<Entity> {
-        self.take_over(fleet, friend);
-        self.hand_on(now, keeps, fleet, friend);
-        self.fleet.not = fleet.copies().map(|c| c.1).chain(friend.entity()).chain(friend.left.iter().copied()).chain(self.dropped.iter().copied()).chain(lorry).collect();
+        self.take_over(fleet, friends);
+        self.hand_on(now, keeps, fleet, friends, bin);
+        self.fleet.not = fleet.copies().map(|c| c.1).chain(friends.iter().flat_map(|f| f.1.entity().into_iter().chain(f.1.left.iter().copied())))
+            .chain(self.dropped.iter().copied()).chain(lorries.iter().copied()).collect();
         self.fleet.pulled = self.hitched.clone();
-        self.fleet.run(now, me, ahead, mine, 0, wait, most, away, bin, false);
-        self.apart(lorry);
+        self.fleet.run(now, me, ahead, mine, &[], wait, most, away, bin, None);
+        self.apart(lorries);
         fleet.not = self.copies().chain(self.hitched.iter().copied()).collect();
         fleet.pulled = self.hitched.clone();
         std::mem::take(&mut self.fleet.gone)
     }
 
-    fn take_over(&mut self, fleet: &mut Fleet, friend: &mut FriendCar) {
+    fn take_over(&mut self, fleet: &mut Fleet, friends: &mut [(Id, &mut FriendCar)]) {
         for s in self.fleet.cars.values_mut().filter(|s| s.wheels.entity.is_none() && !s.wheels.busy()) {
             let same = |model: u64, e: Entity| model == s.car.model && !BORN.did(e) && game::alive(e) && distance(places::lately(e), s.car.pos) < SAME_SPOT;
             let street = fleet.cars.iter().find(|(_, f)| f.driver.is_none() && f.making.is_none() && f.wheels.entity.is_some_and(|e| same(f.car.model, e))).map(|f| *f.0);
             if let Some(f) = street.and_then(|id| fleet.cars.remove(&id)) {
                 s.wheels = f.wheels;
-            } else if let Some(e) = friend.left.iter().copied().find(|e| same(game::model(*e), *e)) {
-                friend.left_here(e);
+            } else if let Some(e) = friends.iter().flat_map(|f| f.1.left.iter().copied()).find(|e| same(game::model(*e), *e)) {
+                friends.iter_mut().for_each(|f| _ = f.1.left_here(e));
                 s.wheels = Wheels { entity: Some(e), model: s.car.model, made_at: 1.0, ..Wheels::default() };
             }
         }
     }
 
-    fn hand_on(&mut self, now: f64, keeps: bool, fleet: &mut Fleet, friend: &mut FriendCar) {
-        if now - self.fleet.heard > LET_GO_MS {
-            return;
-        }
-        let over = self.fleet.cars.iter().filter(|(_, s)| now - s.heard > LET_GO_MS && s.wheels.entity.is_some_and(game::alive));
+    fn hand_on(&mut self, now: f64, keeps: bool, fleet: &mut Fleet, friends: &mut [(Id, &mut FriendCar)], bin: &mut Bin) {
+        let speaks = |from: Id| now - self.fleet.sources[usize::from(from)].heard <= LET_GO_MS;
+        let over = self.fleet.cars.iter().filter(|(_, s)| speaks(s.from) && now - s.heard > LET_GO_MS && s.wheels.entity.is_some_and(game::alive));
         for id in over.map(|s| *s.0).collect::<Vec<u16>>() {
             let car = &self.fleet.cars[&id].car;
             let street = fleet.cars.values_mut().find(|f| f.wheels.entity.is_none() && !f.wheels.busy() && f.car.model == car.model && distance(f.car.pos, car.pos) < SAME_SPOT);
             if street.is_none() && !keeps {
                 continue;
             }
-            let wheels = self.fleet.cars.remove(&id).expect("just seen").wheels;
+            let Shown { wheels, from, .. } = self.fleet.cars.remove(&id).expect("just seen");
             match street {
                 Some(f) => (f.wheels, f.twin) = (wheels, None),
-                None if wheels.made_at > 0.0 => friend.left.extend(wheels.entity),
+                None if wheels.made_at > 0.0 => {
+                    let i = friends.iter().position(|f| f.0 == from).unwrap_or(0);
+                    if let Some(f) = friends.get_mut(i) {
+                        f.1.left.extend(wheels.entity);
+                    } else {
+                        wheels.entity.into_iter().for_each(|e| bin.add(e, true));
+                    }
+                }
                 None => {}
             }
         }
     }
 
-    fn apart(&mut self, lorry: Option<Entity>) {
+    fn apart(&mut self, lorries: &[Entity]) {
         self.told.retain(|(a, b)| game::alive(*a) && game::alive(*b));
-        let all: Vec<Entity> = self.fleet.cars.values().filter(|s| s.wheels.fresh.is_none()).filter_map(|s| s.wheels.entity).chain(lorry).filter(|e| game::alive(*e)).collect();
+        let all: Vec<Entity> = self.fleet.cars.values().filter(|s| s.wheels.fresh.is_none()).filter_map(|s| s.wheels.entity).chain(lorries.iter().copied()).filter(|e| game::alive(*e)).collect();
         *PULLED.lock().unwrap_or_else(|e| e.into_inner()) = if self.fleet.cars.is_empty() { Vec::new() } else { all.clone() };
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {

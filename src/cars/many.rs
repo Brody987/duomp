@@ -1,0 +1,161 @@
+use super::*;
+use crate::game::pretend::{self, Thing};
+use crate::state::Message;
+
+struct Dice(u32);
+impl Dice {
+    fn of(&mut self, from: f32, to: f32) -> f32 {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        from + (to - from) * ((self.0 >> 8) as f32 / 16_777_216.0)
+    }
+}
+fn now() -> f64 {
+    pretend::time().unwrap().1
+}
+
+fn streets(places: &[[f32; 3]], each: usize) {
+    let d = &mut Dice(11);
+    for p in places {
+        for i in 0..each {
+            let v = if i % 3 == 0 { [d.of(-12.0, 12.0), d.of(-12.0, 12.0), 0.0] } else { [0.0; 3] };
+            pretend::add(Thing { car: true, model: 5, pos: [p[0] + d.of(-120.0, 120.0), p[1] + d.of(-120.0, 120.0), 0.0], vel: v, ..Thing::default() });
+        }
+    }
+}
+
+fn five() -> Vec<Listener> {
+    [[200.0, 0.0], [-200.0, 0.0], [0.0, 200.0], [0.0, -200.0], [190.0, 20.0]].iter().enumerate().map(|(i, p)| Listener { id: i as Id + 1, at: [p[0], p[1], 0.0], beside: true }).collect()
+}
+
+fn told(s: &mut Sender, friends: &[Listener], looks: usize) -> Vec<HashSet<u16>> {
+    let mut all = vec![HashSet::new(); friends.len()];
+    for _ in 0..looks {
+        pretend::step(100.0);
+        for (i, (id, t)) in s.look(now(), [0.0; 3], friends, &[], &[]).into_iter().enumerate() {
+            assert_eq!(id, friends[i].id);
+            assert!(t.len() <= 2, "two packets each time");
+            all[i].extend(t.iter().flat_map(|t| &t.cars).map(|c| c.id));
+        }
+    }
+    all
+}
+
+#[test]
+fn each_of_five_friends_has_as_full_a_street_as_one_alone() {
+    let _game = pretend::start();
+    let friends = five();
+    streets(&friends.iter().map(|f| f.at).collect::<Vec<_>>(), 60);
+    let alone: Vec<usize> = friends.iter().map(|f| told(&mut Sender::default(), &[*f], 8)[0].len()).collect();
+    let mut s = Sender::default();
+    let all = told(&mut s, &friends, 8);
+    for (i, ids) in all.iter().enumerate() {
+        assert!(ids.len() + 4 >= alone[i] && ids.len() > 60, "friend {}: {} of {}", i + 1, ids.len(), alone[i]);
+    }
+    let numbers: HashSet<u16> = s.ids.values().map(|k| k.id).collect();
+    assert_eq!(numbers.len(), s.ids.len());
+    assert!(all[0].intersection(&all[4]).count() > 40);
+    let stands = |s: &Sender| -> HashSet<u16> { s.ids.values().filter(|k| k.sent & 1 << 4 != 0 && distance(k.vel, [0.0; 3]) < 0.1).map(|k| k.id).collect() };
+    let before = stands(&s);
+    let mut moved = friends.clone();
+    for round in 0..20 {
+        moved[0].at[0] = 200.0 + if round % 2 == 0 { 2.0 } else { -2.0 };
+        told(&mut s, &moved, 1);
+        assert!(stands(&s).symmetric_difference(&before).count() <= 6, "round {round}");
+    }
+}
+
+#[test]
+fn a_friend_apart_is_told_only_of_the_hosts_side_and_one_far_away_of_nothing() {
+    let _game = pretend::start();
+    streets(&[[0.0; 3], [200.0, 0.0, 0.0], [400.0, 0.0, 0.0]], 40);
+    let friends = [Listener { id: 1, at: [200.0, 0.0, 0.0], beside: true }, Listener { id: 2, at: [400.0, 0.0, 0.0], beside: false }, Listener { id: 3, at: [2000.0, 0.0, 0.0], beside: false }];
+    let mut s = Sender::default();
+    for _ in 0..10 {
+        pretend::step(100.0);
+        let all = s.look(now(), [0.0; 3], &friends, &[], &[]);
+        assert_eq!(all.iter().map(|t| t.0).collect::<Vec<_>>(), [1, 2], "nothing for the third, not even that there is nothing");
+        for c in all.iter().flat_map(|t| &t.1).flat_map(|t| &t.cars) {
+            assert!(c.pos[0] < 300.0 + SIDE_GIVE, "{:?}", c.pos);
+        }
+        assert!(all[1].1.iter().map(|t| t.cars.len()).sum::<usize>() > 20);
+    }
+}
+
+#[test]
+fn the_streets_of_two_games_stand_side_by_side() {
+    let _game = pretend::start();
+    let (me, none) = (pretend::with(|w| w.me), HashSet::new());
+    let (mut f, mut bin) = (Fleet::default(), Bin::default());
+    let far = |from: Id| u16::from(from) << 13;
+    let one = |id: u16, x: f32| Car { id, model: 5, pos: [x, 40.0, 0.0], ..Car::default() };
+    let mut sides = Sides::default();
+    let mut go = |f: &mut Fleet, bin: &mut Bin, ms: f64, from: &[Id]| for _ in 0..(ms / 50.0) as u32 {
+        pretend::step(50.0);
+        let t = now();
+        sides.look(1, [0.0; 3], [(0, [-50.0, 0.0, 0.0]), (2, [300.0, 0.0, 0.0])], Some(true));
+        if from.contains(&0) { f.hear_from(0, Traffic { time: 5_000_000 + t as u32, cars: vec![one(9, -30.0), one(10, -45.0)] }, t); }
+        if from.contains(&2) { f.hear_from(2, Traffic { time: t as u32, cars: vec![one(far(2) | 9, 100.0)] }, t); }
+        if from.contains(&2) { f.hear_from(2, Traffic { time: t as u32 + 1, cars: vec![one(9, 60.0)] }, t); }
+        f.run(t, me, [0.0; 3], None, &[], false, u32::MAX, &none, bin, sides.apart().then_some(&sides));
+        bin.empty(t);
+    };
+    go(&mut f, &mut bin, 8000.0, &[0, 2]);
+    let at = |f: &Fleet, id: u16| f.cars.get(&id).and_then(|s| s.wheels.entity).map(|e| game::position(e)[0]);
+    assert_eq!([9, 10, far(2) | 9].map(|id| at(&f, id).map(|x| x.round())), [Some(-30.0), Some(-45.0), Some(100.0)]);
+    go(&mut f, &mut bin, 5000.0, &[0]);
+    assert!(f.active_from(0, now()) && !f.active_from(2, now()) && f.cars.len() == 2, "only those of the silent one are gone");
+    go(&mut f, &mut bin, 5000.0, &[0, 2]);
+    f.stop_from(0);
+    assert!(f.active(now()) && !f.active_from(0, now()));
+}
+
+#[test]
+fn a_games_own_cars_make_room_on_the_other_side_alone() {
+    let _game = pretend::start();
+    let driven = |x: f32| {
+        let who = pretend::add(Thing { pos: [x, 0.0, 0.0], ..Thing::default() });
+        let mut t = Thing { car: true, model: 5, pos: [x, 0.0, 0.0], vel: [0.0, 8.0, 0.0], ..Thing::default() };
+        t.seats[0] = who;
+        pretend::add(t)
+    };
+    let cars = [30.0, 200.0, 460.0, -460.0].map(driven);
+    let (mut own, mut f, mut sides) = (Own::default(), Fleet::default(), Sides::default());
+    for i in 0..1500u32 {
+        pretend::step(16.0);
+        game::new_frame();
+        sides.look(0, [0.0; 3], [(1, [180.0, 0.0, 0.0]), (2, [480.0, 0.0, 0.0]), (3, [-480.0, 0.0, 0.0])], None);
+        f.hear_from(2, Traffic { time: i * 16 + 1, cars: Vec::new() }, now());
+        own.run(now(), &sides, &f, |_| false);
+        for (e, x) in cars.iter().zip([30.0, 200.0, 460.0, -460.0]) {
+            pretend::with(|w| if let Some(t) = w.all.get_mut(e) { t.pos = [x, 0.0, 0.0] });
+        }
+        game::held_calls();
+    }
+    assert_eq!(cars.map(|e| own.away().contains(&e) || !game::alive(e)), [false, false, true, false]);
+}
+
+#[test]
+fn five_friends_cost_the_host_little_more_than_one() {
+    let mut cost = Vec::new();
+    for n in [1, 5] {
+        let _game = pretend::start();
+        let friends = &five()[..n];
+        streets(&five().iter().map(|f| f.at).collect::<Vec<_>>(), 60);
+        let mut s = Sender::default();
+        told(&mut s, friends, 5);
+        let (mut asked, mut bytes, mut took) = (0, 0, 0.0);
+        for _ in 0..50 {
+            pretend::step(100.0);
+            pretend::asked();
+            let began = std::time::Instant::now();
+            let all = s.look(now(), [0.0; 3], friends, &[], &[]);
+            took += began.elapsed().as_secs_f64() * 1000.0;
+            asked += pretend::asked();
+            bytes += all.into_iter().flat_map(|t| t.1).map(|t| Message::Traffic(t).encode().len()).sum::<usize>();
+        }
+        println!("{n} friends: {} questions a look, {:.2} ms in this slow build, {:.1} KB/s in all", asked / 50, took / 50.0, bytes as f64 / 5000.0);
+        cost.push((asked / 50, bytes));
+    }
+    assert!(cost[1].0 < cost[0].0 * 5 / 2, "{cost:?}");
+    assert!(cost[1].1 < cost[0].1 * 6, "{cost:?}");
+}

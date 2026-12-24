@@ -31,12 +31,14 @@ const HIT_MS: f64 = 1200.0;
 pub enum At {
     You,
     Person(u16),
+    Player(crate::link::Id),
 }
 
 fn pack(count: u8, at: At) -> Vec<u8> {
     let (who, id) = match at {
         At::You => (1, 0),
         At::Person(id) => (2, id),
+        At::Player(id) => (4, id.into()),
     };
     [&[people::TAG, KIND, count, who][..], &id.to_le_bytes()].concat()
 }
@@ -44,7 +46,32 @@ fn unpack(b: &[u8]) -> Option<(u8, At)> {
     match *b {
         [people::TAG, KIND, count, 1, 0, 0] => Some((count, At::You)),
         [people::TAG, KIND, count, 2, a, b] => Some((count, At::Person(u16::from_le_bytes([a, b])))),
+        [people::TAG, KIND, count, 4, id, 0] => Some((count, At::Player(id))),
         _ => None,
+    }
+}
+pub fn told_to(p: &[u8], to: crate::link::Id) -> Vec<u8> {
+    match unpack(p) {
+        Some((count, At::Player(id))) if id == to => pack(count, At::You),
+        _ => p.to_vec(),
+    }
+}
+thread_local! {
+    static SWINGING: std::cell::RefCell<Vec<Entity>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+fn harmless(who: Entity, on: bool) {
+    let others = SWINGING.with_borrow_mut(|all| {
+        all.retain(|e| *e != who && game::alive(*e));
+        let others = !all.is_empty();
+        if on {
+            all.push(who);
+        }
+        others
+    });
+    if on {
+        call(NO_HARM, &[0]);
+    } else if !others {
+        call(HARM, &[]);
     }
 }
 
@@ -143,8 +170,8 @@ impl Shove {
             self.at_them = None;
             return None;
         }
-        let r = call(TARGET, &[me.lo, me.hi]);
-        if swings(me) || (Entity { lo: r[0], hi: r[1] }) == e || off < Self::TOUCH && game::gait(me) >= 2 {
+        let r = game::once("melee target", me, || call(TARGET, &[me.lo, me.hi]));
+        if game::once("swings", me, || swings(me)) || (Entity { lo: r[0], hi: r[1] }) == e || off < Self::TOUCH && game::gait(me) >= 2 {
             self.at_them = Some(now);
         }
         if !(stood && lies) || self.at_them.is_none_or(|t| now - t > Self::AFTER_MS) || self.told.is_some_and(|t| now - t < FALLS_MS) {
@@ -169,6 +196,7 @@ struct Going {
 pub struct Swings {
     mine: Mine,
     heard: Option<u8>,
+    heard_fall: Option<u8>,
     next: Option<(At, f64)>,
     going: Option<Going>,
     last: Option<f64>,
@@ -199,7 +227,7 @@ impl Swings {
 
     pub fn hear(&mut self, p: &[u8], now: f64) {
         if let [people::TAG, KIND, count, 3, 0, 0] = *p {
-            if self.heard.replace(count) != Some(count) {
+            if self.heard_fall.replace(count) != Some(count) {
                 self.fallen = Some(now);
             }
             return;
@@ -243,7 +271,7 @@ impl Swings {
             return false;
         }
         (self.next, self.last) = (None, Some(now));
-        call(NO_HARM, &[0]);
+        harmless(e, true);
         self.going = Some(Going { who: e, since: now, ended: None });
         swing(e, other);
         crate::arms::told("swing shown", &format!("{at:?}"));
@@ -258,7 +286,7 @@ impl Swings {
         (self.next, self.fallen) = (None, None);
         if let Some(g) = self.going.take() {
             quit(g.who);
-            call(HARM, &[]);
+            harmless(g.who, false);
         }
     }
 }
@@ -361,6 +389,47 @@ mod tests {
         let (n, harmless) = seen(&mut s, 1, 3000.0, e, me);
         assert!(n == 0 && harmless < 1000.0 && fists() == 1.0 && s.going.is_none(), "{harmless}");
         assert_eq!(pretend::often(HARM), 1);
+    }
+
+    #[test]
+    fn as_long_as_one_players_character_swings_no_blow_does_harm() {
+        let _game = pretend::start();
+        let (a, b, me) = (pretend::add(at(0.0)), pretend::add(at(2.0)), pretend::add(at(1.0)));
+        let (mut s, mut t) = (Swings::default(), Swings::default());
+        let begin = |s: &mut Swings, e| {
+            let now = pretend::time().unwrap().1;
+            s.hear(&pack(1, At::You), now);
+            assert!(s.run(now, Some(e), |_| Some(me)));
+        };
+        begin(&mut s, a);
+        begin(&mut t, b);
+        assert_eq!(fists(), 0.0);
+        s.stop();
+        assert!(fists() == 0.0 && t.going.is_some());
+        t.stop();
+        assert_eq!((fists(), pretend::often(HARM)), (1.0, 1));
+        begin(&mut Swings { last: None, ..Swings::default() }, a);
+        pretend::with(|w| { w.all.remove(&a); w.order.retain(|e| *e != a) });
+        let ms = pretend::time().unwrap().1;
+        change(b, |t| t.melee = 0.0);
+        pretend::step(3000.0);
+        t = Swings::default();
+        let _ = ms;
+        begin(&mut t, b);
+        t.stop();
+        assert_eq!(fists(), 1.0);
+    }
+
+    #[test]
+    fn whoever_is_swung_at_is_you_to_themself_and_a_number_to_the_rest() {
+        let p = pack(7, At::Player(3));
+        assert_eq!((unpack(&told_to(&p, 3)), unpack(&told_to(&p, 2))), (Some((7, At::You)), Some((7, At::Player(3)))));
+        let street = pack(7, At::Person(3));
+        assert_eq!(told_to(&street, 3), street);
+        let mut s = Swings::default();
+        s.hear(&p, 0.0);
+        s.hear(&shoved(7), 0.0);
+        assert!(s.next.is_some() && s.fallen.is_some());
     }
 
     #[test]

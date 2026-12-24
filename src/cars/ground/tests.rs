@@ -28,8 +28,8 @@ impl Side {
     fn run(&mut self, now: f64, mine: Option<Entity>, lorry: Option<Entity>, keeps: bool) {
         let (me, none) = (game::player().unwrap(), HashSet::new());
         let here = game::position(me);
-        self.tow.run(now, me, here, mine, lorry, false, u32::MAX, keeps, &mut self.fleet, &mut self.friend, &none, &mut self.bin);
-        self.fleet.run(now, me, here, mine, 0, false, u32::MAX, &none, &mut self.bin, false);
+        self.tow.run(now, me, here, mine, lorry.as_slice(), false, u32::MAX, keeps, &mut self.fleet, &mut [(0, &mut self.friend)], &none, &mut self.bin);
+        self.fleet.run(now, me, here, mine, &[], false, u32::MAX, &none, &mut self.bin, None);
         (0..3).for_each(|_| self.bin.empty(now));
         place_wanted();
     }
@@ -47,7 +47,7 @@ fn trains_and_trams_are_each_games_own_and_never_made_told_of_moved_or_put_away(
     let train = put(TRAIN, [30.0, 0.0, 0.0]);
     let car = put(5, [40.0, 0.0, 0.0]);
     assert!(stays_put(train) && !stays_put(car));
-    let told: Vec<u64> = Sender::default().look(now, [0.0; 3], [0.0; 3], false, &[], &[]).into_iter().flat_map(|t| t.cars).map(|c| c.model).collect();
+    let told: Vec<u64> = Sender::default().tell_one(now, [0.0; 3], [0.0; 3], true, &[], &[]).into_iter().flat_map(|t| t.cars).map(|c| c.model).collect();
     assert_eq!(told, [5]);
     let mut f = Fleet::default();
     f.hear(Traffic { time: 1, cars: vec![Car { id: 1, model: TRAIN, ..Car::default() }, Car { id: 2, model: 5, ..Car::default() }] }, now);
@@ -67,8 +67,8 @@ fn trains_and_trams_are_each_games_own_and_never_made_told_of_moved_or_put_away(
     f.hear(Traffic { time: 500, cars: Vec::new() }, now);
     for _ in 0..600 {
         let now = step();
-        (f.heard, f.received) = (now, 1);
-        own.run(now, true, [0.0; 3], None, &f, |_| false);
+        (f.sources[0].heard, f.sources[0].received) = (now, 1);
+        own.run(now, &Sides::for_test(true, [0.0; 3]), &f, |_| false);
     }
     assert!(!own.away().contains(&train) && own.away().contains(&car));
     nothing_odd();
@@ -162,7 +162,7 @@ fn a_street_trailer_this_player_hitches_goes_with_them_and_the_other_game_hears_
     let mut now = step();
     s.fleet.hear(Traffic { time: now as u32, cars: vec![still.clone()] }, now);
     s.fleet.cars.get_mut(&4).unwrap().wheels = Wheels { entity: Some(trailer), model: TRAILER, ..Wheels::default() };
-    assert_eq!(s.tow.look(now, [0.0; 3], Some(lorry), None), None);
+    assert_eq!(s.tow.look(now, [0.0; 3], Some(lorry), &[]), None);
     pretend::with(|w| { w.all.get_mut(&trailer).unwrap().on = lorry; w.all.get_mut(&lorry).unwrap().vel = [0.0, 20.0, 0.0] });
     let mut heard = Fleet::default();
     for i in 0..1200 {
@@ -170,7 +170,7 @@ fn a_street_trailer_this_player_hitches_goes_with_them_and_the_other_game_hears_
         let here = state(lorry).pos;
         pretend::with(|w| w.all.get_mut(&me).unwrap().pos = here);
         s.fleet.hear(Traffic { time: now as u32, cars: vec![still.clone()] }, now);
-        if let Some(p) = s.tow.look(now, here, Some(lorry), None) {
+        if let Some(p) = s.tow.look(now, here, Some(lorry), &[]) {
             let Some(Message::Traffic(t)) = Message::decode(&p[1..]) else { panic!() };
             assert_eq!((p[0], t.cars.len(), t.cars[0].model, t.cars[0].driver), (TAG, 1, TRAILER, 0));
             assert!(distance(t.cars[0].pos, state(trailer).pos) < 0.1);
@@ -186,7 +186,7 @@ fn a_street_trailer_this_player_hitches_goes_with_them_and_the_other_game_hears_
     let mut said = 0;
     for _ in 0..300 {
         now = step();
-        if let Some(p) = s.tow.look(now, state(lorry).pos, Some(lorry), None) {
+        if let Some(p) = s.tow.look(now, state(lorry).pos, Some(lorry), &[]) {
             let Some(Message::Traffic(t)) = Message::decode(&p[1..]) else { panic!() };
             assert!(t.cars.is_empty());
             said += 1;
@@ -318,5 +318,37 @@ fn only_what_has_windows_is_asked_for_them() {
         crate::damage::Game { fires: false }.parts(e);
     }
     assert_eq!(pretend::often("IS_VEHICLE_WINDOW_INTACT"), 3 * 6);
+    nothing_odd();
+}
+
+#[test]
+fn two_friends_pull_a_trailer_each() {
+    let _game = pretend::start();
+    let (me, none) = (game::player().unwrap(), HashSet::new());
+    let lorries = [put(LORRY, [30.0, 0.0, 0.0]), put(LORRY, [-30.0, 0.0, 0.0])];
+    let (mut tow, mut fleet, mut bin) = (Tow::default(), Fleet::default(), Bin::default());
+    let mut friends = [FriendCar::default(), FriendCar::default()];
+    let spots = [[30.0, -9.0, 0.0], [-30.0, -9.0, 0.0]];
+    let mut trailers = Vec::new();
+    for i in 0..900u32 {
+        let now = step();
+        for (n, spot) in spots.iter().enumerate() {
+            let id = n as Id + 1;
+            let car = Car { id: u16::from(id) << 13 | 1, model: TRAILER, pos: *spot, ..Car::default() };
+            let cars = if n == 1 && i > 450 { Vec::new() } else { vec![car] };
+            let p: Vec<u8> = [TAG].into_iter().chain(Message::Traffic(Traffic { time: now as u32 + n as u32 * 3_600_000, cars }).encode()).collect();
+            if i % 6 == 0 { assert!(tow.hear_from(id, now, &p)); }
+        }
+        let [a, b] = &mut friends;
+        tow.run(now, me, [0.0; 3], None, &lorries, false, u32::MAX, true, &mut fleet, &mut [(1, a), (2, b)], &none, &mut bin);
+        bin.empty(now);
+        place_wanted();
+        if i == 440 { trailers = tow.copies().collect(); }
+    }
+    assert_eq!(trailers.len(), 2);
+    let still: Vec<Entity> = tow.copies().collect();
+    assert!(still.len() == 1 && distance(state(still[0]).pos, spots[0]) < 3.0);
+    let left = *trailers.iter().find(|e| **e != still[0]).unwrap();
+    assert!(friends[1].knows(left) && !friends[0].knows(left) && game::alive(left), "it is the second's");
     nothing_odd();
 }

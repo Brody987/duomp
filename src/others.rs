@@ -45,7 +45,7 @@ impl Again {
 
 const TOUCH: f32 = 3.0;
 
-fn touching(all: &[(Entity, [f32; 3])]) -> Vec<(Entity, Entity)> {
+pub(crate) fn touching(all: &[(Entity, [f32; 3])]) -> Vec<(Entity, Entity)> {
     let near = |(i, a): (usize, &(Entity, [f32; 3]))| {
         let a = *a;
         all[i + 1..].iter().filter(move |b| crate::motion::distance(a.1, b.1) < TOUCH).map(move |b| (a.0, b.0)).collect::<Vec<_>>()
@@ -68,6 +68,7 @@ impl Others {
         for id in stale {
             let mut o = self.players.remove(&id).expect("listed");
             o.body.drop_making();
+            crate::patch::friend(id, None, None);
             log(&format!("others: player {id} ({}) taken away{}", o.name.as_deref().unwrap_or("no name yet"), if Some(id) == friend { ": the friend now" } else { "" }));
             o.body.entity.into_iter().for_each(|e| bin.add(e, false));
         }
@@ -107,6 +108,17 @@ impl Others {
         None
     }
 
+    pub fn slept(&mut self, ms: f64) {
+        self.players.values_mut().filter(|o| o.heard_at > 0.0).for_each(|o| o.heard_at += ms);
+    }
+
+    pub fn hand_over(&mut self, id: Id) -> Option<(Body, Track, Feed, Option<String>, f64)> {
+        self.players.remove(&id).map(|mut o| {
+            o.body.another = false;
+            (o.body, o.track, o.feed, o.name, if o.heard_at > 0.0 { o.heard_at } else { f64::MIN })
+        })
+    }
+
     pub fn name_of(&self, id: Id) -> Option<String> {
         self.players.get(&id).and_then(|o| o.name.clone())
     }
@@ -123,11 +135,11 @@ impl Others {
         self.players.values().any(|o| o.body.busy())
     }
 
-    pub fn run(&mut self, now: f64, me: Entity, friend: Option<Entity>, still: bool, bin: &mut Bin, log: &dyn Fn(&str)) {
+    pub fn run(&mut self, now: f64, me: Entity, still: bool, bin: &mut Bin, log: &dyn Fn(&str)) {
         if still {
             return;
         }
-        let (mut on_foot, mut standing) = (Vec::new(), Vec::new());
+        let mut on_foot = Vec::new();
         for (id, o) in &mut self.players {
             let them = o.track.now(now).filter(|_| now - o.heard_at < 4000.0);
             if (o.body.stray(them.as_ref()) || o.body.lost) && o.again.due(now, o.body.lost) {
@@ -144,15 +156,12 @@ impl Others {
             let down = them.as_ref().is_some_and(|f| f.flags & state::DEAD != 0);
             o.body.drive(now, me, them.as_ref(), None, down, &m, o.track.latest().filter(|_| !stale));
             if let Some(e) = o.body.entity.filter(|e| o.body.shown() && !game::in_vehicle(*e)) {
-                on_foot.extend(crate::world::place_of(e));
-                standing.push((e, game::position(e)));
+                on_foot.push((*id, crate::world::place_of(e)));
             }
         }
-        if !standing.is_empty() {
-            standing.extend(friend.filter(|e| game::alive(*e) && !game::in_vehicle(*e)).map(|e| (e, game::position(e))));
+        for id in self.players.keys() {
+            crate::patch::friend(*id, on_foot.iter().find(|f| f.0 == *id).and_then(|f| f.1), None);
         }
-        touching(&standing).into_iter().for_each(|(a, b)| game::pass_through(a, b));
-        crate::patch::others(&on_foot);
     }
 
     pub fn shown(&self, now: f64) -> Vec<State> {

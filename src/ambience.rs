@@ -274,6 +274,7 @@ struct Radio {
     clock: Clock,
     on: bool,
     heard_time: Option<u32>,
+    heard_times: Vec<(crate::link::Id, u32)>,
     heard: Option<(f64, Tuned)>,
     sent_at: Option<f64>,
     looked_at: f64,
@@ -306,10 +307,24 @@ impl Radio {
         }
     }
 
+    fn hear_from(&mut self, now: f64, from: crate::link::Id, leads: bool, packet: &[u8]) {
+        let Some(t) = Tuned::decode(packet) else { return };
+        let mut last = self.heard_times.iter().find(|h| h.0 == from).map(|h| h.1);
+        if !fresh(&mut last, t.time) {
+            return;
+        }
+        self.heard_times.retain(|h| h.0 != from);
+        self.heard_times.extend(last.map(|l| (from, l)));
+        if leads {
+            self.heard = Some((now, t));
+        }
+        self.dial.hear(t.stamp, t.station);
+    }
+
     fn run(&mut self, now: f64, host: bool, together: bool) {
         if !together || !able(&RADIO_NEEDS) {
             if self.on || self.heard.is_some_and(|h| now - h.0 > RADIO_SILENCE_MS) {
-                *self = Radio { heard_time: self.heard_time, songs: self.songs, ..Radio::default() };
+                *self = Radio { heard_time: self.heard_time, heard_times: std::mem::take(&mut self.heard_times), songs: self.songs, ..Radio::default() };
             }
             return;
         }
@@ -484,6 +499,7 @@ struct Rooms {
     heard: Option<(f64, Option<Inside>)>,
     stepped_at: f64,
     pinned: Option<(i32, f64)>,
+    unwanted: Vec<i32>,
     forced: Option<(Entity, i32, u32)>,
     owed: Option<Entity>,
     doing: &'static str,
@@ -531,8 +547,10 @@ impl Rooms {
         match step(said.is_some(), there, ready, body.map(interior_of), self.forced.is_some()) {
             Step::Load(id) if self.pinned.is_none_or(|p| p.0 != id) => {
                 self.unpin();
-                game::call("PIN_INTERIOR_IN_MEMORY", &[id as u64]);
-                self.pinned = Some((id, now));
+                if game::owns_things() {
+                    game::call("PIN_INTERIOR_IN_MEMORY", &[id as u64]);
+                    self.pinned = Some((id, now));
+                }
             }
             Step::PutIn(id) => {
                 let tries = self.forced.filter(|f| f.1 == id).map_or(0, |f| f.2);
@@ -561,6 +579,7 @@ impl Rooms {
     }
 
     fn settle(&mut self) {
+        self.let_go();
         let Some(b) = self.owed else { return };
         let (gone, scene) = if game::alive(b) { (false, game::scene_has(b)) } else { (true, false) };
         if let Some(clear) = let_out(gone, scene) {
@@ -572,15 +591,25 @@ impl Rooms {
     }
 
     fn unpin(&mut self) {
-        if let Some((id, _)) = self.pinned.take().filter(|p| valid(p.0)) {
-            game::call("UNPIN_INTERIOR", &[id as u64]);
+        if let Some((id, _)) = self.pinned.take() {
+            self.unwanted.retain(|u| *u != id);
+            self.unwanted.push(id);
+        }
+        self.let_go();
+    }
+
+    fn let_go(&mut self) {
+        if !self.unwanted.is_empty() && game::owns_things() {
+            for id in self.unwanted.drain(..).filter(|id| valid(*id)) {
+                game::call("UNPIN_INTERIOR", &[id as u64]);
+            }
         }
     }
 
     fn stop(&mut self) {
         self.take_out();
         self.unpin();
-        *self = Rooms { owed: self.owed, ..Rooms::default() };
+        *self = Rooms { owed: self.owed, unwanted: std::mem::take(&mut self.unwanted), ..Rooms::default() };
     }
 }
 
@@ -644,8 +673,26 @@ impl Ambience {
     }
 
     pub fn run(&mut self, now: f64, host: bool, me: Entity, together: bool, body: Option<Entity>, friend: Option<[f32; 3]>) {
-        self.radio.run(now, host, together);
+        self.run_radio(now, host, together);
+        self.run_room(now, me, body, friend);
+    }
+    pub fn run_radio(&mut self, now: f64, leads: bool, together: bool) {
+        self.radio.run(now, leads, together);
+    }
+    pub fn run_room(&mut self, now: f64, me: Entity, body: Option<Entity>, friend: Option<[f32; 3]>) {
         self.rooms.run(now, me, body, friend);
+    }
+    pub fn hear_radio(&mut self, now: f64, from: crate::link::Id, leads: bool, packet: &[u8]) -> bool {
+        match packet {
+            [TAG, RADIO, ..] => self.radio.hear_from(now, from, leads, packet),
+            [TAG, 3, ..] if leads => self.radio.same.hear(now, packet),
+            [TAG, 3, ..] => {}
+            _ => return false,
+        }
+        true
+    }
+    pub fn done(&self) -> bool {
+        self.rooms.owed.is_none() && self.rooms.unwanted.is_empty() && self.rooms.pinned.is_none()
     }
 
     pub fn settle(&mut self) {
@@ -690,6 +737,14 @@ mod tests {
     fn messages_survive_the_trip_and_bad_ones_are_refused() {
         let t = Tuned { time: 9, stamp: by(3, true), station: Station { index: 7, name: 0xF7AA_5DA0 }, song: Some(Song { label: 5, at: 61.5 }) };
         assert_eq!(Tuned::decode(&t.encode()), Some(t));
+        let mut r = Radio::default();
+        let said = |time, n, index| Tuned { time, stamp: by(n, false), station: st(index), song: Some(Song { label: 5, at: 30.0 }) }.encode();
+        r.hear_from(0.0, 2, true, &said(900_000, 4, 7));
+        r.hear_from(10.0, 5, false, &said(100, 5, 9));
+        assert_eq!(r.dial.agreed.map(|a| (a.0.n, a.1.index)), Some((5, 9)), "the newest choice, though that game runs for less long");
+        assert_eq!(r.heard.map(|h| h.1.time), Some(900_000));
+        r.hear_from(20.0, 5, false, &said(50, 6, 3));
+        assert_eq!(r.dial.agreed.map(|a| a.1.index), Some(9), "a late one of the same player");
         let quiet = Tuned { song: None, ..t };
         assert_eq!(Tuned::decode(&quiet.encode()), Some(quiet));
         let song = |at| Some(Song { label: 5, at });

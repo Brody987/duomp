@@ -12,7 +12,6 @@ It's still a test version so expect bugs and the odd freeze. **Copy your story s
 | **[Duomp Launcher (auto download)](https://github.com/Brody987/duomp/releases/latest/download/DuompLauncher.exe)** | Easiest. One exe that finds your port, installs Duomp, keeps it updated and has a Play button |
 | [Duomp.zip](https://github.com/Brody987/duomp/releases/latest/download/Duomp.zip) | Install by hand once, then it updates itself when the game starts |
 | [Duomp-manual.zip (no auto download)](https://github.com/Brody987/duomp/releases/latest/download/Duomp-manual.zip) | Install by hand, and it never downloads anything. You get every new version yourself |
-| **[Duomp 0.4.7 test build](https://github.com/Brody987/duomp/releases/tag/v0.4.7-test)** | The newest one, for testing. Install by hand. I haven't tried it with real friends yet, so expect bugs. Everyone in your game needs it |
 
 [All versions and patch notes](https://github.com/Brody987/duomp/releases)
 
@@ -23,7 +22,7 @@ Anyone can download it and play. If you want something changed, open an issue or
 ## What you both need
 
 - Your own copy of the game (Xbox build 1.0.2.1) already running on a PC port. I use VODKA 0.8.1, the others are below
-- The same version of this mod. 0.3.6 to 0.4.5 can still join 0.4.6, but update if you can: most of the fixes need both of you on it
+- The same version of this mod. 0.3.6 to 0.4.7 can still join 0.4.8, but update if you can: most of the fixes need everyone on it
 
 ## Playing on different ports
 
@@ -86,6 +85,8 @@ backed up first, and **Put my own saves back** in F6 brings them back.
 - Police: you both get the higher number of stars. Don't want them? The host turns on **No police or attackers** in F6
 - Races for up to 6
 - Friends' boats follow along properly, and boats parked at the docks are left alone
+- New in 0.4.8, and only tried with pretend players so far: with 3 to 6 of you everything is shared between everyone, not just the host and the first friend. Everybody sees everybody in their seat, in cars with 4, 6 or more seats. If the driver leaves the game the car stays for whoever is still in it, and in the air somebody else gets the controls. Everyone in the car has the same waypoint
+- Also new in 0.4.8: gates and doors a mission script keeps shut open for both, car paint and tuning (if it's on) changes while your friend sits in the car too, and if somebody can't be shown the chat tells you why
 - New in 0.4.6, not tried much yet: shop doors, garage doors and gates one of you opens are open for both, getting in as a passenger takes one press, a pause doesn't leave the passenger behind in a second car or helicopter, and people your friend kills are dead for both
 - New in 0.4.5, not tried much yet: the host's settings in F6 count for everyone. You get your own back when you leave
 - New in 0.4.4, not tried much yet: the map, the menu and dying don't disconnect you from each other, boats and aircraft you've used stay visible when they're empty, police helicopters and boats are shared, and knocking each other over shows for both
@@ -93,7 +94,7 @@ backed up first, and **Put my own saves back** in F6 brings them back.
 - New in 0.4.0, not tried much yet: helicopters and planes follow the pilot, trailers come along behind a friend's lorry, and motorbikes and bicycles stay upright. Trains and street helicopters are separate in each game
 - Since 0.3.7: street people wear the same clothes for both of you, and police cars and taxis look like police cars and taxis for both of you
 
-The host and the first friend who joins share the most. Anyone after that walks around with you, chats, races and has the same weather, but doesn't share cars, people or police yet, and is just a name tag when they're in a car.
+Someone on 0.4.6 or older still works like before when there are more than two of you: only the host and the first friend share everything, the others are a name tag when they're in a car.
 
 **In there but off, because I haven't tried them enough**
 
@@ -114,7 +115,8 @@ You can turn these on in `mods\duomp\online.ini` while the game is closed. Chang
 - Cash machines pulled out of walls only change for whoever did it
 - Planes with one seat only fit one of you
 - Missions, money, traffic lights, voice lines and hair aren't shared
-- Cars can have a different colour or different parts for your friend, unless the host turns on **Same car paint and tuning**. A car only changes while it's standing still with nobody in it
+- Cars can have a different colour or different parts for your friend, unless the host turns on **Same car paint and tuning**
+- Bridges that open aren't shared
 - If your friend is more than 120 m away you only see them move, no guns or actions
 - Reloads, guns on your friend's back and taking cover are in, but I haven't confirmed them with a real friend
 

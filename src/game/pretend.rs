@@ -66,6 +66,8 @@ pub struct Thing {
     pub group: u64,
     pub through: Option<Entity>,
     pub unseen: bool,
+    pub hollow: bool,
+    pub held: bool,
     pub born: Option<f64>,
 }
 
@@ -132,7 +134,7 @@ impl World {
             odd("with someone in it");
         }
         let near = |p: [f32; 3]| (0..3).map(|i| (p[i] - to(args)[i]).powi(2)).sum::<f32>() < 1.9 * 1.9;
-        if name == "SET_ENTITY_COORDS_NO_OFFSET" && self.all.iter().any(|(o, t)| *o != e && t.car && near(t.pos)) {
+        if name == "SET_ENTITY_COORDS_NO_OFFSET" && !t.hollow && self.all.iter().any(|(o, t)| *o != e && t.car && !t.hollow && near(t.pos)) {
             odd("into another car");
         }
     }
@@ -170,6 +172,7 @@ pub fn alone() -> std::sync::MutexGuard<'static, ()> {
     static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let one = ALONE.lock().unwrap_or_else(|e| e.into_inner());
     crate::cars::places::forget();
+    crate::arms::forget_claims();
     one
 }
 
@@ -321,6 +324,9 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
         }
         let of = Entity { lo: args.first().copied().unwrap_or(0), hi: args.get(1).copied().unwrap_or(0) };
         w.check(name, of, args);
+        if name == "SET_PED_INTO_VEHICLE" && w.all.values().any(|t| t.seats.contains(&of) && !t.held && t.vel.iter().any(|v| v.abs() > 1.0)) {
+            *w.odd.entry("out of one car into another at speed".into()).or_default() += 1;
+        }
         let sits = match name {
             "IS_PED_IN_ANY_VEHICLE" | "GET_VEHICLE_PED_IS_USING" => w.all.iter().find(|(_, t)| t.seats.contains(&of)).map(|(e, _)| *e),
             "TASK_LEAVE_VEHICLE" => {
@@ -376,7 +382,7 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
             "_0xA8495F4E84092CC4" => { t.blades = unf(args[2]); [0; 2] }
             "SET_ENTITY_NO_COLLISION_ENTITY" => { t.through = (args[4] == 0).then_some(Entity { lo: args[2], hi: args[3] }); [0; 2] }
             "SET_ENTITY_VELOCITY" => {
-                t.vel = if t.anchored || t.asleep { [0.0; 3] } else { given(args) };
+                t.vel = if t.anchored || t.asleep || t.held { [0.0; 3] } else { given(args) };
                 t.anchored |= matches!(t.model, BOAT | JETSKI | ROWING) && t.vel == [0.0; 3];
                 [0; 2]
             }
@@ -398,6 +404,8 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
             "WAS_PED_KNOCKED_OUT" => [(t.out > ms).into(), 0],
             "_0x54B629567F80CD9A" => { t.limp = ms + 2000.0; [1, 0] }
             "TASK_KNOCKED_OUT" => { t.out = ms + args[2] as f64; [0; 2] }
+            "SET_ENTITY_COLLISION" => { t.hollow = args[2] == 0; [0; 2] }
+            "FREEZE_ENTITY_POSITION" => { t.held = args[2] != 0; if t.held { t.vel = [0.0; 3] } [0; 2] }
             "SET_ENTITY_VISIBLE" => { t.unseen = args[2] == 0; [0; 2] }
             "GET_ENTITY_HEALTH" => [t.hp.into(), 0],
             "GET_ENTITY_MAX_HEALTH" => [t.most.into(), 0],

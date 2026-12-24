@@ -82,6 +82,7 @@ pub struct Facts {
     pub extras: bool,
     pub outfits: bool,
     pub paint: bool,
+    pub paint_off: bool,
     pub exact: bool,
     pub no_police: bool,
     pub hosts: bool,
@@ -178,7 +179,7 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
         _ => "off",
     };
     v.push((Act::Pvp, format!("PvP: {pvp}{whose}")));
-    v.push((Act::Paint, format!("Same car paint and tuning: {}{whose}", on(s.paint))));
+    v.push((Act::Paint, format!("Same car paint and tuning: {}{whose}", if s.paint_off { "on, but can't work on this PC" } else { on(s.paint) })));
     if s.hosting && s.has_code {
         v.push((Act::NewCode, if s.asked == Some(Act::NewCode) { "New join code: Enter again to change it".into() } else { "New join code (the old one stops working)".into() }));
     }
@@ -382,7 +383,7 @@ mod tests {
         m.key(F6, &list);
         assert_eq!(m.key(ENTER, &list), Some(Act::Create));
         m.key(UP, &list);
-        assert_eq!(m.key(ENTER, &list), Some(if cfg!(feature = "dev") { Act::Debug } else { Act::Pvp }));
+        assert_eq!(m.key(ENTER, &list), Some(if cfg!(feature = "dev") { Act::Debug } else { Act::Paint }));
         assert_eq!(m.key(ENTER, &list[..2]), Some(Act::Join));
         m.key(F6, &list);
         assert!(!m.open);

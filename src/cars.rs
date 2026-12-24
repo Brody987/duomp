@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::game::{self, Created, Creating, DRIVER, Entity};
 use crate::motion::{Push, chase, distance, faces_otherwise, spin};
+use crate::link::Id;
 use crate::paint::Copied;
 use crate::presets::Heard;
 use crate::state::{Car, MOST_CARS, Ride, Traffic};
@@ -12,7 +13,13 @@ pub mod places;
 pub use places::{lately, moved};
 pub mod air;
 mod theirs;
+mod repaint;
 pub mod aboard;
+pub mod sides;
+mod shared;
+#[allow(unused_imports)]
+pub use shared::{Seated, one_car};
+pub use sides::{Listener, Sides};
 pub use theirs::{after, set_off};
 mod ground;
 pub use ground::{Aboard, Tow, has_windows};
@@ -57,6 +64,7 @@ const MOST_SCRIPT_CARS: u32 = 100;
 /// hundred, and then the friend's car never came (FasterMP keeps the same twenty free: direct_car.rs,
 /// GPL-3.0-or-later).
 const FOR_TRAFFIC: u32 = 80;
+const FOR_POLICE: u32 = 90;
 
 static COMING: AtomicU32 = AtomicU32::new(0);
 struct Coming;
@@ -210,13 +218,8 @@ pub struct Wheels {
 impl Wheels {
     fn settled(&mut self, now: f64, e: Entity, pos: [f32; 3], rot: [f32; 3]) -> bool {
         match self.fresh {
-            Some(at) if now < at => return false,
             Some(_) => {
-                if !ready(e) { return false }
-                self.fresh = None;
-                if let Some(p) = self.with.take() {
-                    crate::presets::came(e, self.model, p);
-                }
+                if !self.rested(now, e) { return false }
                 let from = game::position(e);
                 if game::player().is_some_and(|p| !nearby(game::position(p), from, pos)) && may_put(e, from, pos, STANDING) {
                     game::place(e, pos);
@@ -224,6 +227,16 @@ impl Wheels {
                 }
             }
             None => {}
+        }
+        true
+    }
+
+    fn rested(&mut self, now: f64, e: Entity) -> bool {
+        if self.fresh.is_some_and(|at| now < at || !ready(e)) {
+            return false;
+        }
+        if self.fresh.take().is_some() && let Some(p) = self.with.take() {
+            crate::presets::came(e, self.model, p);
         }
         true
     }
@@ -619,6 +632,9 @@ fn ahead_of(me: Entity, mine: Option<(Entity, i32)>) -> [f32; 3] {
 
 #[derive(Default)]
 pub struct FriendCar {
+    pub used_here: Vec<Entity>,
+    pub others_have: Vec<Entity>,
+    passed: Option<Entity>,
     pub whole: bool,
     wreck: Option<f64>,
     again: (u8, Option<f64>),
@@ -631,6 +647,11 @@ pub struct FriendCar {
     ridden: Option<(f64, bool)>,
     blocked: Option<f64>,
     along: Along,
+    repaint: repaint::Repaint,
+    riders: Vec<(Id, Entity, f64)>,
+    waits: Option<f64>,
+    at_wheel: bool,
+    borrowed: Option<Id>,
 }
 
 #[derive(Default)]
@@ -655,12 +676,15 @@ impl FriendCar {
     }
 
     pub fn knows(&self, e: Entity) -> bool {
-        self.entity() == Some(e) || self.left.contains(&e)
+        self.entity() == Some(e) || self.left.contains(&e) || self.repaint.has(e)
     }
 
-    pub fn copy(&self, now: f64) -> Option<Copied> {
-        let ridden = self.ridden.filter(|r| now - r.0 < 500.0);
-        self.entity().filter(|_| self.ours).map(|car| Copied { key: crate::paint::MINE, car, stands: ridden.is_none_or(|r| r.1), used: ridden.is_some() })
+    pub fn copies(&self, now: f64) -> Vec<Copied> {
+        let ridden = self.ridden.filter(|r| now - r.0 < 500.0 && !self.repaint.veiled());
+        let copy = |car, stands, used| Copied { key: crate::paint::MINE, car, stands, used: used || self.ridden_by_others(now, car) };
+        let shown = self.entity().filter(|e| self.borrowed.is_none() && self.repaint.taken != Some(*e)).filter(|e| self.ours || ridden.is_none() && game::alive(*e) && !game::in_story(*e));
+        shown.map(|e| copy(e, ridden.is_none_or(|r| r.1), ridden.is_some())).into_iter()
+            .chain(self.repaint.spare().map(|e| copy(e, true, false))).collect()
     }
 
     pub fn held(&self) -> u16 {
@@ -668,7 +692,7 @@ impl FriendCar {
     }
 
     pub fn made(&self, e: Entity) -> bool {
-        self.ours && self.entity() == Some(e) || self.left.contains(&e)
+        self.ours && self.entity() == Some(e) || self.left.contains(&e) || self.repaint.has(e)
     }
 
     pub fn claim(&mut self, fleet: &mut Fleet, bin: &mut Bin) {
@@ -682,10 +706,16 @@ impl FriendCar {
     }
 
     pub fn theirs(&self, riding: bool) -> impl Iterator<Item = Entity> + '_ {
-        self.entity().filter(|_| self.ours || riding).into_iter().chain(self.left.iter().copied())
+        self.entity().filter(|_| self.ours || riding).into_iter().chain(self.left.iter().copied()).chain(self.repaint.all())
     }
 
-    pub fn hand_back(&mut self, fleet: &mut Fleet) {
+    pub fn hand_back(&mut self, now: f64, fleet: &mut Fleet) {
+        if self.repaint.veiled() {
+            return;
+        }
+        if self.entity().is_some_and(|e| self.ridden_by_others(now, e)) {
+            return;
+        }
         if let Some(e) = self.entity().filter(|_| self.id != 0 && self.ours)
             && fleet.give(self.id, e)
         {
@@ -694,13 +724,26 @@ impl FriendCar {
         if self.id == 0 && self.ours && !self.wheels.busy() && self.entity().is_some_and(|e| fleet.give_alike(e)) {
             self.wheels = Wheels::default();
         }
-        self.left.retain(|e| !fleet.give_alike(*e));
+        let left = std::mem::take(&mut self.left);
+        self.left = left.into_iter().filter(|e| self.ridden_by_others(now, *e) || !fleet.give_alike(*e)).collect();
     }
 
     pub fn adopt(&mut self, e: Entity, model: u64, ours: bool) {
         if self.entity() != Some(e) {
             self.leave();
             (self.wheels, self.ours) = (Wheels { entity: Some(e), model, ..Wheels::default() }, ours);
+        }
+    }
+
+    pub fn was_really(&mut self, now: f64, real: Entity) {
+        let mine = |e: Entity| game::player().and_then(game::ride).is_some_and(|m| m.0 == e);
+        let same = |e: &Entity| *e != real && self.ours && self.ridden.is_some_and(|r| now - r.0 < 500.0) && !mine(*e) && !in_use(*e)
+            && game::alive(*e) && game::alive(real) && game::model(*e) == game::model(real) && distance(game::position(*e), game::position(real)) < 10.0;
+        if let Some(e) = self.entity().filter(same).filter(|e| !self.ridden_by_others(now, *e)) {
+            self.leave();
+            self.left_here(e);
+            self.repaint.throw(Some(e));
+            game::note("seats: they sat in another player's car all along, the copy goes");
         }
     }
 
@@ -725,7 +768,9 @@ impl FriendCar {
             (self.wheels, self.ours) = (Wheels { entity: Some(e), model: r.model, ..Wheels::default() }, ours);
         }
         if self.wheels.model != r.model {
+            let whose = self.borrowed;
             self.leave();
+            self.borrowed = whose;
             self.wheels.model = r.model;
         }
         if self.entity().is_none() {
@@ -748,17 +793,24 @@ impl FriendCar {
                 }
                 self.blocked = None;
                 self.wheels.preset = self.presets.of_friend(r.model);
-                self.id = r.id;
+                self.number(r.id);
                 self.wheels.make(now, r.model, r.pos, r.rot[2]);
                 self.entity()?;
                 self.ours = true;
             }
         }
-        self.id = r.id;
+        self.number(r.id);
+        self.at_wheel = i32::from(r.seat) == DRIVER;
         let stands = distance(r.vel, [0.0; 3]) < 0.5;
         self.ridden = Some((now, stands));
         let e = self.entity()?;
-        if !self.wheels.settled(now, e, r.pos, r.rot) || crate::paint::busy(e) || stands && crate::paint::unfitted(e) {
+        if self.at_wheel {
+            self.repaint.taken = None;
+        }
+        if self.behind_the_veil(now, e, r, stands) {
+            return None;
+        }
+        if crate::paint::busy(e) || !self.wheels.settled(now, e, r.pos, r.rot) || stands && crate::paint::unfitted(e) {
             return None;
         }
         if air::no_use(e) || self.wrecked_here(now, e) {
@@ -833,6 +885,7 @@ impl FriendCar {
 
     pub fn alone(&mut self) {
         self.along = Along::default();
+        self.as_it_is();
     }
 
     pub fn along(&self, e: Entity) -> bool {
@@ -853,12 +906,19 @@ impl FriendCar {
     }
 
     fn leave(&mut self) {
-        (self.id, self.since, self.along) = (0, None, Along::default());
+        (self.id, self.since, self.along, self.borrowed) = (0, None, Along::default(), None);
+        let unseen = self.repaint.stop();
         let was = std::mem::take(&mut self.wheels).give_up();
-        self.left.extend(was.filter(|_| self.ours));
+        if unseen { self.repaint.throw(was) } else { self.left.extend(was.filter(|_| self.ours)) }
     }
 
-    fn left_here(&mut self, e: Entity) -> bool {
+    pub fn has_left(&mut self, e: Entity) {
+        if !self.left.contains(&e) {
+            self.left.push(e);
+        }
+    }
+
+    pub fn left_here(&mut self, e: Entity) -> bool {
         let before = self.left.len();
         self.left.retain(|l| *l != e);
         self.left.len() < before
@@ -870,13 +930,23 @@ impl FriendCar {
         }
     }
 
+    fn number(&mut self, id: u16) {
+        if sides::owner_of(id).is_none() {
+            self.id = id;
+        }
+    }
+
     pub fn tidy(&mut self, now: f64, me: Entity, mine: Option<(Entity, i32)>, gone: bool, bin: &mut Bin) {
         self.give_up(now, gone);
+        self.look_behind_the_veil(now, mine);
+        self.repaint.empty(bin);
         let here = game::position(me);
+        self.riders.retain(|r| now - r.2 < shared::RIDES_MS);
+        let riders = &self.riders;
         let mut extra = self.left.len().saturating_sub(3);
         self.left.retain(|e| {
-            let keep = mine.is_some_and(|m| m.0 == *e) || in_use(*e)
-                || !gone && extra == 0 && game::alive(*e) && distance(game::position(*e), here) < TOGETHER;
+            let keep = mine.is_some_and(|m| m.0 == *e) || in_use(*e) || gone && self.others_have.contains(e) && game::alive(*e) || riders.iter().any(|r| r.1 == *e)
+                || (!gone && extra == 0 || gone && self.used_here.contains(e)) && game::alive(*e) && distance(game::position(*e), here) < TOGETHER;
             if !keep {
                 extra = extra.saturating_sub(1);
                 bin.add(*e, true);
@@ -890,7 +960,9 @@ impl FriendCar {
 pub struct Sender {
     ids: HashMap<Entity, Known>,
     next: u16,
-    turn: usize,
+    pub me: Id,
+    turn: [usize; sides::PLAYERS],
+    hearers: sides::Hearers,
     pub sent: usize,
     pub moving: usize,
     pub police_only: bool,
@@ -898,7 +970,6 @@ pub struct Sender {
     pub used: Vec<Entity>,
     pub only_used: bool,
     faces: theirs::Faces,
-    looked_at: f64,
     unread: bool,
 }
 
@@ -907,7 +978,7 @@ struct Known {
     pos: [f32; 3],
     vel: [f32; 3],
     at: f64,
-    sent: bool,
+    sent: u8,
     empty: theirs::Empty,
     preset: crate::presets::Known,
 }
@@ -923,19 +994,28 @@ impl Sender {
     }
 
     pub fn shown(&self) -> impl Iterator<Item = (u16, Entity)> + '_ {
-        self.ids.iter().filter(|(_, k)| k.sent).map(|(e, k)| (k.id, *e))
+        self.ids.iter().filter(|(_, k)| k.sent != 0).map(|(e, k)| (k.id, *e))
     }
 
     pub fn id_of(&self, e: Entity) -> u16 {
         self.ids.get(&e).map_or(0, |k| k.id)
     }
 
-    pub fn look(&mut self, now: f64, me: [f32; 3], friend: [f32; 3], mine_only: bool, not: &[Entity], people: &[Entity]) -> Vec<Traffic> {
-        if now - std::mem::replace(&mut self.looked_at, now) > 2000.0 {
+    pub fn look(&mut self, now: f64, me: [f32; 3], friends: &[Listener], not: &[Entity], people: &[Entity]) -> Vec<(Id, Vec<Traffic>)> {
+        let me_id = self.me;
+        self.ids.retain(|_, k| sides::is_from(k.id, me_id));
+        let group: Vec<[f32; 3]> = friends.iter().filter(|f| f.beside).map(|f| f.at).chain([me]).collect();
+        let nearest = |all: &[[f32; 3]], p: [f32; 3]| all.iter().map(|q| distance(p, *q)).fold(f32::INFINITY, f32::min);
+        let friends: Vec<Listener> = friends.iter().copied().filter(|f| usize::from(f.id) < sides::PLAYERS && (f.beside || nearest(&group, f.at) < SHARE_FAR)).collect();
+        if friends.is_empty() {
+            return Vec::new();
+        }
+        let apart: Vec<[f32; 3]> = friends.iter().filter(|f| !f.beside).map(|f| f.at).collect();
+        if self.hearers.news(now, &friends) {
             self.ids.values_mut().for_each(|k| k.preset.say_again());
         }
         self.unread = true;
-        let (mut moving, mut standing) = (Vec::new(), Vec::new());
+        let mut all: Vec<(Entity, u16, [f32; 3], f32, f32, bool, bool)> = Vec::new();
         for e in game::vehicles() {
             let pos = places::position(e);
             let used = self.used.contains(&e);
@@ -946,20 +1026,21 @@ impl Sender {
             if if used { game::train_model(game::model(e)) } else { stays_put(e) && !patrols } {
                 continue;
             }
-            let (to_me, to_friend) = (distance(pos, me), distance(pos, friend));
-            let shown = self.ids.get(&e).is_some_and(|k| k.sent);
-            let far = if mine_only && !used { to_me } else { to_me.min(to_friend) };
+            let shown = self.ids.get(&e).is_some_and(|k| k.sent != 0);
+            let far = nearest(&group, pos);
             let reach = if used || patrols { AROUND_USED } else { AROUND };
-            if far > if shown { reach + 30.0 } else { reach } || game::hangs_on_a_vehicle(e)
-                || mine_only && !used && !patrols && !on_my_side(to_me, to_friend, shown)
+            let near = |f: f32| f <= if shown { reach + 30.0 } else { reach };
+            if !near(if used { far.min(nearest(&apart, pos)) } else { far }) || game::hangs_on_a_vehicle(e)
+                || !used && !patrols && !on_my_side(far, nearest(&apart, pos), shown)
             {
                 continue;
             }
-            let next = &mut self.next;
-            let k = self.ids.entry(e).or_insert_with(|| {
-                *next = next.wrapping_add(1).max(1);
-                Known { id: *next, pos, vel: [0.0; 3], at: now, sent: false, empty: Default::default(), preset: Default::default() }
-            });
+            if !self.ids.contains_key(&e) {
+                let ids = &self.ids;
+                let id = sides::next_number(self.me, &mut self.next, |n| ids.values().any(|k| k.id == n));
+                self.ids.insert(e, Known { id, pos, vel: [0.0; 3], at: now, sent: 0, empty: Default::default(), preset: Default::default() });
+            }
+            let k = self.ids.get_mut(&e).expect("just put there");
             let dt = ((now - k.at) / 1000.0) as f32;
             if dt > 0.01 {
                 k.vel = std::array::from_fn(|i| (pos[i] - k.pos[i]) / dt);
@@ -968,28 +1049,49 @@ impl Sender {
             let cop = || patrols || police_car(now, e, pos);
             let wanted = || if self.police_only { cop() } else { !self.skip_police || !cop() };
             if !not.contains(&e) && wanted() {
-                let goes = patrols || distance(k.vel, [0.0; 3]) > 0.5;
                 if used {
                     k.empty.not_ours();
                 }
-                (if goes { &mut moving } else { &mut standing }).push((if used { 0.0 } else { rank(to_friend, k.sent) }, k.id, e));
+                all.push((e, k.id, pos, distance(pos, me), reach, used, patrols || distance(k.vel, [0.0; 3]) > 0.5));
             } else {
                 k.empty.not_ours();
+                k.sent = 0;
             }
-            k.sent = false;
         }
         self.ids.retain(|_, k| now - k.at < 5000.0);
-        let near = share(&mut moving, &mut standing, &mut self.turn);
-        for (_, _, e) in moving.iter().chain(&standing) {
-            self.ids.get_mut(e).expect("just seen").sent = true;
+        self.ids.values_mut().filter(|k| k.at != now).for_each(|k| k.sent = 0);
+        let mut lists: Vec<(Id, Vec<Entity>)> = Vec::new();
+        let mut sent: HashMap<Entity, u8> = HashMap::new();
+        for f in &friends {
+            let bit = sides::Hearers::mask(f.id);
+            let (mut moving, mut standing) = (Vec::new(), Vec::new());
+            for (e, id, pos, to_me, reach, used, goes) in &all {
+                let (to_them, shown) = (distance(*pos, f.at), self.ids[e].sent & bit != 0);
+                if f.beside && to_me.min(to_them) > if shown { reach + 30.0 } else { *reach } {
+                    continue;
+                }
+                (if *goes { &mut moving } else { &mut standing }).push((if *used { 0.0 } else { rank(to_them, shown) }, *id, *e));
+            }
+            let near = share(&mut moving, &mut standing, &mut self.turn[usize::from(f.id)]);
+            moving.iter().chain(&standing).for_each(|c| *sent.entry(c.2).or_default() |= bit);
+            lists.push((f.id, near));
         }
-        (self.sent, self.moving) = (moving.len() + standing.len(), moving.len());
-        let cars = near.into_iter().map(|e| {
+        for (e, ..) in &all {
+            self.ids.get_mut(e).expect("just seen").sent = sent.get(e).copied().unwrap_or(0);
+        }
+        (self.sent, self.moving) = (sent.len(), all.iter().filter(|c| c.6 && sent.contains_key(&c.0)).count());
+        let mut cars: HashMap<Entity, Car> = HashMap::new();
+        let mut car = |e: Entity| cars.entry(e).or_insert_with(|| {
             let k = self.ids.get_mut(&e).expect("just seen");
             let driver = theirs::driver(now, k.id, e, &mut k.empty, &mut self.faces, people, distance(k.pos, me), k.vel);
             Car { id: k.id, model: game::model(e), driver, pos: k.pos, rot: game::rotation(e), vel: k.vel }
-        });
-        packets(cars.collect(), now)
+        }).clone();
+        lists.into_iter().map(|(id, near)| (id, packets(near.into_iter().map(&mut car).collect(), now))).collect()
+    }
+
+    #[cfg(test)]
+    fn tell_one(&mut self, now: f64, me: [f32; 3], friend: [f32; 3], beside: bool, not: &[Entity], people: &[Entity]) -> Vec<Traffic> {
+        self.look(now, me, &[Listener { id: 1, at: friend, beside }], not, people).pop().map(|t| t.1).unwrap_or_default()
     }
 
     pub fn presets_in_turn(&mut self, now: f64, whose: u8) -> Option<Vec<u8>> {
@@ -1001,8 +1103,8 @@ impl Sender {
     }
 
     pub fn presets(&mut self, now: f64, whose: u8) -> Option<Vec<u8>> {
-        crate::presets::read(now, self.ids.iter_mut().filter(|(_, k)| k.sent).map(|(e, k)| (*e, &mut k.preset)));
-        crate::presets::tell(now, whose, self.ids.values_mut().filter(|k| k.sent).map(|k| (k.id, &mut k.preset)))
+        crate::presets::read(now, self.ids.iter_mut().filter(|(_, k)| k.sent != 0).map(|(e, k)| (*e, &mut k.preset)));
+        crate::presets::tell(now, whose, self.ids.values_mut().filter(|k| k.sent != 0).map(|k| (k.id, &mut k.preset)))
     }
 }
 
@@ -1081,6 +1183,7 @@ fn share<E: Copy>(moving: &mut Vec<(f32, u16, E)>, standing: &mut Vec<(f32, u16,
 
 struct Shown {
     car: Car,
+    from: Id,
     stamp: u32,
     correction: [f32; 3],
     heard: f64,
@@ -1258,8 +1361,9 @@ fn fate(far: f32, driven: bool, story: bool, host_has: bool, known: bool, cover:
 }
 
 impl Own {
-    pub fn run(&mut self, now: f64, active: bool, here: [f32; 3], me: Option<[f32; 3]>, fleet: &Fleet, ours: impl Fn(Entity) -> bool) {
-        if !active || !fleet.active(now) {
+    pub fn run(&mut self, now: f64, sides: &Sides, fleet: &Fleet, ours: impl Fn(Entity) -> bool) {
+        let zones = sides.zones(|id| fleet.active_from(id, now));
+        if zones.is_empty() {
             self.left.clear();
             self.wheel.clear();
             self.since = None;
@@ -1282,7 +1386,7 @@ impl Own {
             self.wheel.retain(|e, _| left.contains(e));
             self.pairs.retain(|(a, b)| left.contains(a) && left.contains(b));
         }
-        let cover = fleet.cover(here);
+        let covers: Vec<f32> = zones.iter().map(|z| fleet.cover(z.0, z.1)).collect();
         for _ in 0..share_of(self.round, now - std::mem::replace(&mut self.looked_at, now)) {
             let Some(e) = self.left.pop() else { return };
             if ours(e) || in_use(e) {
@@ -1290,7 +1394,7 @@ impl Own {
                 continue;
             }
             let pos = places::position(e);
-            let far = distance(pos, here);
+            let (far, cover) = zones.iter().zip(&covers).map(|(z, c)| (distance(pos, z.1), *c)).min_by(|a, b| a.0.total_cmp(&b.0)).expect("one at least");
             if far > OWN_AROUND {
                 continue;
             }
@@ -1298,7 +1402,7 @@ impl Own {
                 self.bring_back_gently(now, e);
                 continue;
             }
-            if me.is_some_and(|m| on_my_side(distance(pos, m), far, true)) {
+            if sides.is_mine(pos, true) {
                 self.bring_back_gently(now, e);
                 continue;
             }
@@ -1311,10 +1415,7 @@ impl Own {
                 let speed = if self.away.contains(&e) { f32::INFINITY } else { game::speed(e) };
                 self.wheel.entry(e).or_default().driven(now, speed);
             }
-            let may_too = |t: Entity| !ours(t) && !in_use(t) && !game::in_story(t) && !me.is_some_and(|m| {
-                let p = game::position(t);
-                on_my_side(distance(p, m), distance(p, here), true)
-            });
+            let may_too = |t: Entity| !ours(t) && !in_use(t) && !game::in_story(t) && !sides.is_mine(game::position(t), true);
             match fate(far, driven, game::in_story(e), !driven && fleet.stands_for(e, pos), known, cover) {
                 Fate::Goes if HIDE.load(Relaxed) == 0 => {}
                 Fate::Goes if !self.away.contains(&e) => {
@@ -1368,7 +1469,7 @@ impl Own {
             }
             over += usize::from(!put_away && copies.iter().any(|c| distance(*c, pos) < 2.5));
         }
-        format!("own near: driven {driven} extra {extra} same {same} story {story} hidden {put} overlapping {over}, removed {}, cover {:.0}, vehicles {all}, copies {}", self.removed, fleet.cover(here), copies.len())
+        format!("own near: driven {driven} extra {extra} same {same} story {story} hidden {put} overlapping {over}, removed {}, cover {:.0}, vehicles {all}, copies {}", self.removed, fleet.cover(crate::link::HOST_ID, here), copies.len())
     }
 
     pub fn hide(&mut self, now: f64, e: Entity) {
@@ -1505,61 +1606,75 @@ fn twin(cars: Vec<(Entity, u64, [f32; 3])>, model: u64, at: [f32; 3]) -> Option<
     near.min_by(|a, b| distance(a.2, at).total_cmp(&distance(b.2, at))).map(|c| c.0)
 }
 
+#[derive(Clone, Copy, Default)]
+struct Source {
+    time: u32,
+    received: u8,
+    heard: f64,
+}
+
 #[derive(Default)]
 pub struct Fleet {
     cars: HashMap<u16, Shown>,
-    time: u32,
-    received: u8,
+    sources: [Source; sides::PLAYERS],
     recovered: u32,
     ignored: u32,
-    heard: f64,
     next_at: f64,
     apart_at: f64,
     pace: Pace,
     kept_free: u32,
+    pub police: bool,
+    pub leaves: u32,
     letting: Every,
     pub presets: Heard,
     pub gone: Vec<Entity>,
     pub not: HashSet<Entity>,
     pub pulled: Vec<Entity>,
     pub quiet: bool,
+    pub silent: u8,
 }
 
 impl Fleet {
     pub fn slept(&mut self, ms: f64) {
-        self.heard += ms;
+        self.sources.iter_mut().for_each(|s| s.heard += ms);
         self.cars.values_mut().for_each(|s| s.heard += ms);
     }
 
-    pub fn also(&mut self, t: Traffic, now: f64) {
-        self.keep(t, now);
+    pub fn also(&mut self, from: Id, t: Traffic, now: f64) {
+        self.keep(from, t, now);
     }
 
+    #[cfg(test)]
     pub fn hear(&mut self, t: Traffic, now: f64) {
-        let restart = self.received == 0 || self.time.saturating_sub(t.time) >= 5000;
+        self.hear_from(crate::link::HOST_ID, t, now);
+    }
+
+    pub fn hear_from(&mut self, from: Id, t: Traffic, now: f64) {
+        let Some(s) = self.sources.get_mut(usize::from(from)) else { return };
+        let restart = s.received == 0 || s.time.saturating_sub(t.time) >= 5000;
         if restart {
-            for s in self.cars.values_mut() { s.heard = f64::MIN; }
-            self.received = 1;
-        } else if t.time > self.time {
-            self.received = if t.time - self.time == 1 { 3 } else { 1 };
-        } else if self.time - t.time == 1 && self.received == 1 && now - self.heard <= 250.0 {
-            self.received = 3;
+            self.cars.values_mut().filter(|c| c.from == from).for_each(|c| c.heard = f64::MIN);
+            s.received = 1;
+        } else if t.time > s.time {
+            s.received = if t.time - s.time == 1 { 3 } else { 1 };
+        } else if s.time - t.time == 1 && s.received == 1 && now - s.heard <= 250.0 {
+            s.received = 3;
             self.recovered = self.recovered.saturating_add(1);
         } else {
             self.ignored = self.ignored.saturating_add(1);
             return;
         }
-        if restart || t.time > self.time {
-            (self.time, self.heard) = (t.time, now);
+        if restart || t.time > s.time {
+            (s.time, s.heard) = (t.time, now);
         }
-        self.keep(t, now);
+        self.keep(from, t, now);
     }
 
-    fn keep(&mut self, t: Traffic, now: f64) {
+    fn keep(&mut self, from: Id, t: Traffic, now: f64) {
         for car in t.cars {
             let room = self.cars.len() < MOST_KNOWN;
             match self.cars.get_mut(&car.id) {
-                Some(s) if s.car.model == car.model && (s.heard == f64::MIN || t.time > s.stamp) => {
+                Some(s) if s.from == from && s.car.model == car.model && (s.heard == f64::MIN || t.time > s.stamp) => {
                     let prior = s.due(now);
                     let error = distance(prior, car.pos);
                     s.correction = if now - s.heard <= 500.0 && (0.03..4.0).contains(&error)
@@ -1573,7 +1688,7 @@ impl Fleet {
                 Some(_) => {}
                 None if !room => {}
                 None => {
-                    let shown = Shown { car, correction: [0.0; 3], stamp: t.time, heard: now, since: now, wheels: Wheels::default(), driver: None, making: None, making_for: Wait::default(), driver_retry: 0.0, seen: false, sit_at: None, sat: 0, twin: None, beside: None, rests: None };
+                    let shown = Shown { car, from, correction: [0.0; 3], stamp: t.time, heard: now, since: now, wheels: Wheels::default(), driver: None, making: None, making_for: Wait::default(), driver_retry: 0.0, seen: false, sit_at: None, sat: 0, twin: None, beside: None, rests: None };
                     self.cars.insert(shown.car.id, shown);
                 }
             }
@@ -1581,9 +1696,16 @@ impl Fleet {
     }
 
     pub fn stop(&mut self) {
-        (self.time, self.heard, self.received) = (0, f64::MIN, 0);
+        self.sources = [Source { heard: f64::MIN, ..Source::default() }; sides::PLAYERS];
         self.pace = Pace::default();
         self.cars.values_mut().for_each(|s| s.heard = f64::MIN);
+    }
+
+    pub fn stop_from(&mut self, from: Id) {
+        if let Some(s) = self.sources.get_mut(usize::from(from)).filter(|s| s.received != 0) {
+            *s = Source { heard: f64::MIN, ..Source::default() };
+            self.cars.values_mut().filter(|c| c.from == from).for_each(|c| c.heard = f64::MIN);
+        }
     }
 
     fn stands_for(&self, e: Entity, pos: [f32; 3]) -> bool {
@@ -1592,13 +1714,18 @@ impl Fleet {
         same.is_some_and(|s| !faces_otherwise(game::rotation(e), s.car.rot) && crate::presets::alike(e, model, self.presets.of(s.car.id, model)))
     }
 
-    fn cover(&self, here: [f32; 3]) -> f32 {
-        let standing = self.cars.values().filter(|s| distance(s.car.vel, [0.0; 3]) < 0.5).map(|s| distance(s.car.pos, here));
-        covered(standing.collect(), self.cars.len())
+    fn cover(&self, from: Id, here: [f32; 3]) -> f32 {
+        let all = || self.cars.values().filter(|s| s.from == from);
+        let standing = all().filter(|s| distance(s.car.vel, [0.0; 3]) < 0.5).map(|s| distance(s.car.pos, here));
+        covered(standing.collect(), all().count())
     }
 
-    pub fn active(&self, now: f64) -> bool {
-        self.received != 0 && now - self.heard < FORGET_MS
+    #[cfg(test)]
+    fn active(&self, now: f64) -> bool {
+        (0..sides::PLAYERS as Id).any(|id| self.active_from(id, now))
+    }
+    pub fn active_from(&self, from: Id, now: f64) -> bool {
+        self.sources.get(usize::from(from)).is_some_and(|s| s.received != 0 && now - s.heard < FORGET_MS)
     }
 
     pub fn id_of(&self, e: Entity) -> u16 {
@@ -1637,6 +1764,32 @@ impl Fleet {
         let e = self.cars.get(&id).filter(|s| s.making.is_none())?.wheels.entity?;
         self.cars.remove(&id)?.driver.into_iter().for_each(|d| bin.add(d, false));
         Some(e)
+    }
+
+    pub fn has_number(&self, id: u16) -> bool {
+        self.cars.get(&id).is_some_and(|s| s.wheels.entity.is_some())
+    }
+
+    pub fn model_of(&self, id: u16) -> Option<u64> {
+        self.cars.get(&id).map(|s| s.car.model)
+    }
+
+    pub fn trade(&mut self, now: f64, other: &mut Fleet) {
+        const FRESH_MS: f64 = 200.0;
+        const OVER_MS: f64 = 500.0;
+        const REACH: f32 = 30.0;
+        for s in self.cars.values_mut().filter(|s| s.wheels.entity.is_none() && !s.wheels.busy() && s.making.is_none() && s.driver.is_none() && now - s.heard < FRESH_MS) {
+            let off = |o: &Shown| {
+                let by = ((now - o.heard) / 1000.0) as f32;
+                distance(std::array::from_fn(|i| o.car.pos[i] + o.car.vel[i] * by), s.car.pos)
+            };
+            let old = other.cars.iter().filter(|(_, o)| o.from == s.from && o.car.model == s.car.model && o.making.is_none() && o.wheels.entity.is_some_and(game::alive))
+                .map(|(id, o)| (off(o), *id)).filter(|o| o.0 < REACH).min_by(|a, b| a.0.total_cmp(&b.0))
+                .filter(|o| other.cars.get(&o.1).is_some_and(|c| now - c.heard > OVER_MS && !c.wheels.entity.is_some_and(in_use)));
+            if let Some(o) = old.and_then(|o| other.cars.remove(&o.1)) {
+                (s.wheels, s.driver, s.seen, s.sit_at, s.twin) = (o.wheels, o.driver, o.seen, o.sit_at, None);
+            }
+        }
     }
 
     fn give(&mut self, id: u16, e: Entity) -> bool {
@@ -1696,7 +1849,7 @@ impl Fleet {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn run(&mut self, now: f64, me: Entity, ahead: [f32; 3], mine: Option<Entity>, held: u16, wait: bool, most: u32, away: &HashSet<Entity>, bin: &mut Bin, apart: bool) {
+    pub fn run(&mut self, now: f64, me: Entity, ahead: [f32; 3], mine: Option<Entity>, held: &[u16], wait: bool, most: u32, away: &HashSet<Entity>, bin: &mut Bin, sides: Option<&Sides>) {
         let here = game::position(me);
         watch(me);
         let letting = &mut self.letting;
@@ -1708,7 +1861,9 @@ impl Fleet {
                 (s.heard, s.car.pos, s.car.rot, s.car.vel) = (now, game::position(e), game::rotation(e), [0.0; 3]);
             }
             let moving = distance(s.car.vel, [0.0; 3]) > 0.5;
-            let forget = if self.quiet && !moving { QUIET_MS } else if apart && moving { LET_GO_MS } else { FORGET_MS };
+            let quiet = self.quiet && s.from == crate::link::HOST_ID || self.silent & sides::Hearers::mask(s.from) != 0;
+            let apart = sides.is_some_and(|z| z.is_mine(s.car.pos, true));
+            let forget = if quiet && !moving { QUIET_MS } else if apart && moving { LET_GO_MS } else { FORGET_MS };
             if now - s.heard < forget || riding || s.wheels.entity.is_some_and(in_use) || s.wheels.busy() || s.making.is_some() {
                 return true;
             }
@@ -1743,7 +1898,7 @@ impl Fleet {
             self.next_at = now + 100.0;
         }
         if !paced && !wait && !self.busy() && now >= self.next_at {
-            let wanting: Vec<&Shown> = self.cars.values().filter(|s| s.car.id != held && !s.making() && s.wants(now) && (s.wheels.entity.is_some() || made() < most)
+            let wanting: Vec<&Shown> = self.cars.values().filter(|s| !held.contains(&s.car.id) && !s.making() && s.wants(now) && (s.wheels.entity.is_some() || made() < most)
                 && now - s.heard < FORGET_MS && (s.wheels.entity.is_some() || distance(s.car.pos, ahead) < MAKE_FAR && !in_the_way(here, ahead, s.due(now)) && self.presets.ready(s.car.id, s.car.model, s.since, now))).collect();
             let used = std::cell::LazyCell::new(|| {
                 places::look();
@@ -1857,10 +2012,14 @@ impl Wheels {
 }
 
 impl Fleet {
+    pub fn of_police() -> Fleet {
+        Fleet { police: true, ..Fleet::default() }
+    }
+
     fn room(&self, bin: &Bin) -> bool {
         let there = crate::world::script_cars().unwrap_or_else(|| (self.count().0 + bin.cars()) as u32);
         let overdue = late().iter().filter(|l| l.2).count() as u32;
-        fits(there, COMING.load(Relaxed) + overdue, FOR_TRAFFIC)
+        fits(there, COMING.load(Relaxed) + overdue, if self.police { FOR_POLICE } else { FOR_TRAFFIC - self.leaves.min(20) })
     }
 
     fn keep_apart(&mut self) {
@@ -2016,6 +2175,8 @@ mod costs;
 mod drive;
 #[cfg(test)]
 mod flights;
+#[cfg(test)]
+mod many;
 
 #[cfg(test)]
 mod tests {
@@ -2385,7 +2546,7 @@ mod tests {
         for id in [1u16, 2] {
             let e = pretend::add(Thing { car: true, pos: [f32::from(id), 0.0, 0.0], ..Default::default() });
             f.hear(Traffic { time: 1, cars: vec![Car { id, model: 5, ..Car::default() }] }, 0.0);
-            f.received = 0;
+            f.sources[0].received = 0;
             f.cars.get_mut(&id).unwrap().wheels = Wheels { entity: Some(e), model: 5, ..Wheels::default() };
         }
         f.keep_apart();

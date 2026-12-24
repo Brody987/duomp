@@ -15,6 +15,7 @@ pub fn told(car: Entity, seat: i32) -> i32 {
 
 #[derive(Default)]
 pub struct Deck {
+    boat: Option<Entity>,
     held: Option<Entity>,
     on: f64,
 }
@@ -26,8 +27,10 @@ impl Deck {
         self.held.is_some()
     }
 
-    pub fn look(&mut self, now: f64, me: Entity, boat: Option<Entity>) {
-        let boat = boat.filter(|_| !game::dead(me));
+    pub fn look(&mut self, now: f64, me: Entity, boats: &[Entity]) {
+        let on = boats.iter().copied().find(|b| game::stands_on(me, *b));
+        self.boat = on.or(self.boat.filter(|b| boats.contains(b)));
+        let boat = self.boat.filter(|_| !game::dead(me));
         if boat.is_some_and(|b| game::stands_on(me, b)) {
             self.on = now;
         }

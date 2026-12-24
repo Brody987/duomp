@@ -16,7 +16,7 @@ use crate::game::{self, Entity, call, exists, f, xy};
 use crate::motion::{distance, wrap};
 use crate::{arms, people, safely, world};
 
-pub const KIND: u8 = 4;
+pub(crate) const KIND: u8 = 4;
 const MOST: usize = 4;
 const LONG: usize = 22;
 const HEAD: usize = 4;
@@ -290,7 +290,7 @@ impl Shown {
         if owns {
             let r = call(FIND, &[xy(spot), f(spot[2]), f(2.0), self.is.model, 0, 0, 0]);
             let e = Entity { lo: r[0], hi: r[1] }.some();
-            self.e = e.filter(|e| game::alive(*e) && game::model(*e) == self.is.model && game::belongs_here(*e) && !game::hangs(*e));
+            self.e = e.filter(|e| game::alive(*e) && game::model(*e) == self.is.model && game::belongs_here(*e) && !game::hangs(*e) && arms::claim(*e));
             if let Some(e) = self.e {
                 call("SET_ENTITY_COLLISION", &[e.lo, e.hi, 0, 0, 0]);
                 return true;
@@ -430,6 +430,13 @@ impl Things {
         }
         let owns = game::owns_things();
         self.shown.retain_mut(|s| s.round(now, body, owns));
+    }
+
+    pub fn say_again(&mut self) {
+        self.mine.next = f64::MIN;
+    }
+    pub fn done(&self) -> bool {
+        self.shown.is_empty()
     }
 
     pub fn stop(&mut self) {

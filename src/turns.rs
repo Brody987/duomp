@@ -15,6 +15,8 @@ pub enum Job {
 }
 const JOBS: usize = Job::Own as usize + 1;
 
+const WHOSE: usize = 8;
+
 const MOST_MS: f64 = 40.0;
 
 #[derive(Default)]
@@ -22,7 +24,8 @@ struct Turns {
     frame: u64,
     now: f64,
     taken: bool,
-    waits: [Option<(f64, u64)>; JOBS],
+    whose: usize,
+    waits: [[Option<(f64, u64)>; JOBS]; WHOSE],
 }
 
 impl Turns {
@@ -36,18 +39,22 @@ impl Turns {
         }
         let frame = self.frame;
         let waits = |w: &Option<(f64, u64)>| w.filter(|w| w.1 + 1 >= frame).map(|w| w.0);
-        let since = waits(&self.waits[job as usize]).unwrap_or(self.now);
-        self.waits[job as usize] = Some((since, frame));
-        let behind = self.waits.iter().filter_map(waits).any(|s| s < since);
+        let since = waits(&self.waits[self.whose][job as usize]).unwrap_or(self.now);
+        self.waits[self.whose][job as usize] = Some((since, frame));
+        let behind = self.waits.iter().flatten().filter_map(waits).any(|s| s < since);
         let go = self.now - since >= MOST_MS || !self.taken && !behind;
         if go {
-            (self.taken, self.waits[job as usize]) = (true, None);
+            (self.taken, self.waits[self.whose][job as usize]) = (true, None);
         }
         go
     }
 }
 
 thread_local!(static TURNS: RefCell<Turns> = RefCell::new(Turns::default()));
+
+pub fn whose(id: u8) {
+    TURNS.with_borrow_mut(|t| t.whose = usize::from(id) % WHOSE);
+}
 
 pub fn begin(now: f64, taken: bool) {
     TURNS.with(|t| t.borrow_mut().begin(now, taken));

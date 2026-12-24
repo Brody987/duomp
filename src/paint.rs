@@ -42,22 +42,29 @@ const FIRST_MS: [f64; 2] = [REST_MS, 2000.0];
 const FRIENDS_FIRST_MS: [f64; 2] = [300.0, 1000.0];
 const LOOK_MS: f64 = 100.0;
 const SETTLE_MS: f64 = 200.0;
+const STEADY_MS: f64 = 2000.0;
 
-static HELD_BACK: Mutex<Vec<(Entity, [Option<Instant>; 2])>> = Mutex::new(Vec::new());
+static HELD_BACK: Mutex<Vec<(Entity, [Option<Duration>; 2])>> = Mutex::new(Vec::new());
+fn clock() -> Duration {
+    static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(ms) = game::pretend::time().map(|t| t.1) { return Duration::from_secs_f64(ms / 1000.0) }
+    BEGAN.get_or_init(Instant::now).elapsed()
+}
 const FIRST: usize = 0;
 pub(crate) const LANDING: usize = 1;
 
 pub(crate) fn hold_back(car: Entity, why: usize, ms: f64) {
     let mut all = HELD_BACK.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    all.retain(|h| h.0 != car && h.1.iter().flatten().any(|t| *t > now));
+    let now = clock();
+    all.retain(|h| h.0 != car && (cfg!(test) || h.1.iter().flatten().any(|t| *t > now)));
     let mut until = [None; 2];
     until[why] = Some(now + Duration::from_millis(ms.max(0.0) as u64));
     all.push((car, until));
 }
 fn held_back(car: Entity, why: usize) -> bool {
     let all = HELD_BACK.lock().unwrap_or_else(|e| e.into_inner());
-    all.iter().find(|h| h.0 == car).and_then(|h| h.1[why]).is_some_and(|t| t > Instant::now())
+    all.iter().find(|h| h.0 == car).and_then(|h| h.1[why]).is_some_and(|t| t > clock())
 }
 fn let_go(car: Entity) {
     HELD_BACK.lock().unwrap_or_else(|e| e.into_inner()).retain(|h| h.0 != car);
@@ -146,15 +153,24 @@ fn read_held(b: &[u8]) -> Option<HashMap<u16, u32>> {
         .then(|| all.iter().map(|p| (u16::from_le_bytes([p[0], p[1]]), u32::from_le_bytes([p[2], p[3], p[4], p[5]]))).collect())
 }
 
-type Doubt = &'static str;
+pub(crate) type Doubt = &'static str;
 
-trait Shop {
+#[cfg(test)]
+pub(crate) fn held_one(key: u16, model: u64, items: Vec<u32>) -> [Vec<u8>; 2] {
+    let look = Look { model, items };
+    [look.encode(key), held(&BTreeMap::from([(key, Theirs { look, used: 0.0, since: 0.0 })]))]
+}
+
+pub(crate) trait Shop {
     fn fitted(&self, car: Entity) -> Result<Option<Vec<(u32, u32)>>, Doubt>;
     fn slot(&self, item: u32) -> u32;
     fn change(&self, car: Entity, item: u32, remove: bool) -> Result<bool, Doubt>;
     fn calm(&self, car: Entity) -> bool;
     fn alone(&self, car: Entity) -> bool;
     fn model(&self, car: Entity) -> Option<u64>;
+    fn line(&self, _: Entity) -> String {
+        String::new()
+    }
 }
 
 #[cfg(target_env = "msvc")]
@@ -173,18 +189,35 @@ struct Real {
 
 impl Real {
     #[cfg(target_env = "msvc")]
-    fn open() -> Option<Real> {
-        let (base, 0x0B06_D000) = crate::boot::game()? else { return None };
+    fn open() -> Result<Real, Doubt> {
+        let Some((base, 0x0B06_D000)) = crate::boot::game() else { return Err("this is not the game version it was made for") };
         // SAFETY: boot checked the build and that it is mapped; this compares the bytes of what is used.
-        if unsafe { paint_check(base as usize) } != 1 || !game::exists(SLOT_OF) {
-            return None;
+        if unsafe { paint_check(base as usize) } != 1 {
+            return Err("the game's code for car parts was changed, by another mod or this VODKA version");
         }
-        Some(Real { base: base as usize, commands: game::commands(FIT, REMOVE)? })
+        if !game::exists(SLOT_OF) {
+            return Err("the script hook doesn't know the function that names a part's place");
+        }
+        let commands = game::commands(FIT, REMOVE).ok_or("the script hook doesn't hand over the functions that fit parts")?;
+        Ok(Real { base: base as usize, commands })
     }
     #[cfg(not(target_env = "msvc"))]
-    fn open() -> Option<Real> {
-        None
+    fn open() -> Result<Real, Doubt> {
+        Err("not built for this")
     }
+}
+
+pub fn why_off() -> Option<&'static str> {
+    static ASKED: std::sync::OnceLock<Option<Doubt>> = std::sync::OnceLock::new();
+    FAILED.lock().unwrap_or_else(|e| e.into_inner()).or_else(|| *ASKED.get_or_init(|| Real::open().err()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Likeness {
+    pub sum: u32,
+    pub off: Option<usize>,
+    pub done: bool,
+    pub steady: bool,
 }
 
 impl Shop for Real {
@@ -227,8 +260,13 @@ impl Shop for Real {
             return false;
         }
         let seats = game::call("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[car.lo, car.hi])[0] as i32;
-        stands(game::unf(game::call("GET_ENTITY_SPEED", &[car.lo, car.hi])[0])) && (0..=32).contains(&seats)
-            && (game::DRIVER..seats).all(|s| game::in_seat(car, s).is_none())
+        stands(game::unf(game::call("GET_ENTITY_SPEED", &[car.lo, car.hi])[0])) && (-1..=32).contains(&seats)
+            && (game::DRIVER..seats.max(1)).all(|s| game::in_seat(car, s).is_none())
+    }
+    fn line(&self, car: Entity) -> String {
+        let seats = game::call("GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS", &[car.lo, car.hi])[0] as i32;
+        format!("in use {}, hangs {}, still {}, speed {:.2}, seats {seats}, inside {}", crate::cars::in_use(car), game::hangs_on_a_vehicle(car), game::still(car),
+            game::speed(car), game::everyone_in(car).len())
     }
     fn alone(&self, car: Entity) -> bool {
         if !["GET_VEHICLE_PED_IS_ENTERING", "GET_SEAT_PED_IS_TRYING_TO_ENTER"].into_iter().all(game::exists) {
@@ -248,12 +286,12 @@ struct Ours {
     seen: Option<(Look, f64)>,
     look: Option<Look>,
     read_at: f64,
-    sent_at: f64,
 }
 
 struct Theirs {
     look: Look,
     used: f64,
+    since: f64,
 }
 
 struct Fit {
@@ -267,11 +305,12 @@ struct Fit {
     given: Vec<(u32, bool)>,
     landing: Option<f64>,
     had: Option<Vec<(u32, u32)>>,
+    off: Option<usize>,
 }
 
 impl Fit {
     fn new(sum: u32, due: f64) -> Fit {
-        Fit { sum, due, rounds: 0, orders: VecDeque::new(), matched: false, gave_up: false, waits: 0, given: Vec::new(), landing: None, had: None }
+        Fit { sum, due, rounds: 0, orders: VecDeque::new(), matched: false, gave_up: false, waits: 0, given: Vec::new(), landing: None, had: None, off: None }
     }
 
     fn stop(&mut self, now: f64, first: bool) {
@@ -292,6 +331,7 @@ impl Fit {
 pub struct Paint {
     shop: Option<Real>,
     ours: BTreeMap<u16, Ours>,
+    sent: HashMap<u16, (u32, f64)>,
     held: Option<(HashMap<u16, u32>, f64)>,
     theirs: BTreeMap<u16, Theirs>,
     fits: HashMap<Entity, Fit>,
@@ -320,7 +360,8 @@ impl Paint {
         match p {
             [TAG, LOOK, rest @ ..] => {
                 let Some((key, look)) = Look::decode(rest) else { return };
-                self.theirs.insert(key, Theirs { look, used: now });
+                let since = self.theirs.get(&key).filter(|t| t.look == look).map_or(now, |t| t.since);
+                self.theirs.insert(key, Theirs { look, used: now, since });
                 if self.theirs.len() > MOST_LOOKS
                     && let Some(old) = self.theirs.iter().min_by(|a, b| a.1.used.total_cmp(&b.1.used)).map(|t| *t.0)
                 {
@@ -337,14 +378,27 @@ impl Paint {
     }
 
     pub fn run(&mut self, now: f64, cars: &[(u16, Entity)], copies: &[Copied], log: &Log) -> Vec<Vec<u8>> {
+        self.with_shop(log, |p, s| p.step(now, s, cars, copies, log))
+    }
+    pub fn look_at_ours(&mut self, now: f64, cars: &[(u16, Entity)], log: &Log) {
+        self.with_shop(log, |p, s| p.read(now, s, cars).map(|()| Vec::new()));
+    }
+    pub fn fit_theirs(&mut self, now: f64, copies: &[Copied], own: &Paint, mine: bool, log: &Log) -> Vec<Vec<u8>> {
+        self.with_shop(log, |p, s| {
+            p.fit(now, s, copies, log)?;
+            Ok(p.outgoing_of(now, &own.ours, mine))
+        })
+    }
+
+    fn with_shop(&mut self, log: &Log, work: impl FnOnce(&mut Paint, &dyn Shop) -> Result<Vec<Vec<u8>>, Doubt>) -> Vec<Vec<u8>> {
         if FAILED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             return Vec::new();
         }
         let shop = match self.shop.take() {
             Some(s) => Ok(s),
-            None => Real::open().ok_or("this is not the game version it was made for"),
+            None => Real::open(),
         };
-        match shop.and_then(|s| self.step(now, &s, cars, copies, log).map(|p| (s, p))) {
+        match shop.and_then(|s| work(self, &s).map(|p| (s, p))) {
             Ok((s, packets)) => {
                 self.shop = Some(s);
                 packets
@@ -357,13 +411,13 @@ impl Paint {
         }
     }
 
-    fn step(&mut self, now: f64, shop: &impl Shop, cars: &[(u16, Entity)], copies: &[Copied], log: &Log) -> Result<Vec<Vec<u8>>, Doubt> {
+    pub(crate) fn step(&mut self, now: f64, shop: &(impl Shop + ?Sized), cars: &[(u16, Entity)], copies: &[Copied], log: &Log) -> Result<Vec<Vec<u8>>, Doubt> {
         self.read(now, shop, cars)?;
         self.fit(now, shop, copies, log)?;
         Ok(self.outgoing(now))
     }
 
-    fn read(&mut self, now: f64, shop: &impl Shop, cars: &[(u16, Entity)]) -> Result<(), Doubt> {
+    fn read(&mut self, now: f64, shop: &(impl Shop + ?Sized), cars: &[(u16, Entity)]) -> Result<(), Doubt> {
         if now < self.read_at || !crate::turns::may(crate::turns::Job::Paint) {
             return Ok(());
         }
@@ -371,7 +425,7 @@ impl Paint {
         let keys: HashSet<u16> = cars.iter().map(|c| c.0).collect();
         self.ours.retain(|k, _| *k == MINE || keys.contains(k));
         for (key, car) in cars {
-            let o = self.ours.entry(*key).or_insert(Ours { car: *car, seen: None, look: None, read_at: 0.0, sent_at: f64::MIN });
+            let o = self.ours.entry(*key).or_insert(Ours { car: *car, seen: None, look: None, read_at: 0.0 });
             if o.car != *car {
                 (o.car, o.seen, o.look, o.read_at) = (*car, None, None, 0.0);
             }
@@ -394,7 +448,7 @@ impl Paint {
             match &o.seen {
                 Some((was, since)) if *was == look => {
                     if now - since >= sure && o.look.as_ref() != Some(&look) {
-                        (o.look, o.sent_at) = (Some(look), f64::MIN);
+                        o.look = Some(look);
                     }
                 }
                 _ => o.seen = Some((look, now)),
@@ -404,6 +458,12 @@ impl Paint {
     }
 
     fn outgoing(&mut self, now: f64) -> Vec<Vec<u8>> {
+        let ours = std::mem::take(&mut self.ours);
+        let out = self.outgoing_of(now, &ours, true);
+        self.ours = ours;
+        out
+    }
+    fn outgoing_of(&mut self, now: f64, ours: &BTreeMap<u16, Ours>, mine: bool) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         if now >= self.say_at {
             self.say_at = now + 1000.0;
@@ -411,18 +471,23 @@ impl Paint {
         }
         let Some((has, _)) = self.held.as_ref().filter(|h| now - h.1 < 5000.0) else { return out };
         if now >= self.send_at {
-            let next = self.ours.iter_mut().filter(|(_, o)| now - o.sent_at > 2000.0)
-                .filter(|(k, o)| o.look.as_ref().is_some_and(|l| has.get(k) != Some(&l.sum())))
-                .min_by(|a, b| a.1.sent_at.total_cmp(&b.1.sent_at));
-            if let Some((key, o)) = next {
-                (o.sent_at, self.send_at) = (now, now + 30.0);
-                out.extend(o.look.as_ref().map(|l| l.encode(*key)));
+            self.sent.retain(|k, _| ours.contains_key(k));
+            let next = ours.iter().filter(|o| mine || *o.0 != MINE).filter_map(|(k, o)| {
+                let l = o.look.as_ref()?;
+                let sum = l.sum();
+                let at = self.sent.get(k).filter(|s| s.0 == sum).map_or(f64::MIN, |s| s.1);
+                (now - at > 2000.0 && has.get(k) != Some(&sum)).then_some((at, *k, sum, l))
+            }).min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, key, sum, l)) = next {
+                self.send_at = now + 30.0;
+                self.sent.insert(key, (sum, now));
+                out.push(l.encode(key));
             }
         }
         out
     }
 
-    fn fit(&mut self, now: f64, shop: &impl Shop, copies: &[Copied], log: &Log) -> Result<(), Doubt> {
+    fn fit(&mut self, now: f64, shop: &(impl Shop + ?Sized), copies: &[Copied], log: &Log) -> Result<(), Doubt> {
         let here: HashSet<Entity> = copies.iter().map(|c| c.car).collect();
         self.born.retain(|e, _| here.contains(e));
         self.fits.retain(|e, _| here.contains(e));
@@ -464,7 +529,8 @@ impl Paint {
                     hold_back(*car, LANDING, SETTLE_MS);
                 }
                 if landed || now >= until {
-                    f.matched = !have.is_empty() && missing(&have).is_empty();
+                    f.off = (!have.is_empty()).then(|| missing(&have).len());
+                    f.matched = f.off == Some(0);
                     if f.matched && *key == MINE {
                         log(&format!("car colours: the friend's car is like theirs, {} parts", t.look.items.len()));
                     }
@@ -483,6 +549,13 @@ impl Paint {
             let first = now < born + begin_by;
             let late = c.used && !first && f.given.is_empty();
             if !c.stands || late || !shop.calm(*car) {
+                if *key == MINE && !c.used {
+                    crate::arms::told("car colours: the friend's isn't to be changed now", &shop.line(*car));
+                }
+                if *key == MINE && !first && f.given.is_empty() && let Some(have) = shop.fitted(*car)?.filter(|h| !h.is_empty()) {
+                    f.off = Some(missing(&have).len());
+                    f.matched = f.off == Some(0);
+                }
                 f.stop(now, first);
                 continue;
             }
@@ -497,6 +570,7 @@ impl Paint {
                     continue;
                 }
                 f.orders = missing(&have);
+                f.off = Some(f.orders.len());
                 if f.orders.is_empty() {
                     if !f.matched && *key == MINE {
                         log(&format!("car colours: the friend's car is like theirs, {} parts", t.look.items.len()));
@@ -522,6 +596,9 @@ impl Paint {
                 continue;
             }
             if !shop.alone(*car) {
+                if *key == MINE {
+                    crate::arms::told("car colours: someone is on the way into the friend's", &shop.line(*car));
+                }
                 f.stop(now, first);
                 continue;
             }
@@ -535,14 +612,28 @@ impl Paint {
                 }
             }
             if f.orders.is_empty() {
+                if *key == MINE {
+                    let some: Vec<String> = f.given.iter().take(12).map(|(i, off)| format!("{}{i:08X} in {:08X}", if *off { "-" } else { "+" }, slots.get(i).copied().unwrap_or(0))).collect();
+                    crate::arms::told("car colours: a round for the friend's", &format!("{} of 5, {} given: {}", f.rounds, f.given.len(), some.join(", ")));
+                }
                 (f.landing, f.due) = (Some(now + ROUND_MS), now + LOOK_MS);
             }
         }
         Ok(())
     }
 
+    pub fn told_of(&self) -> Option<u64> {
+        self.theirs.get(&MINE).map(|t| t.look.model)
+    }
+
+    pub fn likeness(&self, now: f64, car: Entity) -> Option<Likeness> {
+        let (t, f) = (self.theirs.get(&MINE)?, self.fits.get(&car)?);
+        let sum = t.look.sum();
+        (f.sum == sum).then_some(Likeness { sum, off: f.off, done: f.matched || f.gave_up, steady: now - t.since >= STEADY_MS })
+    }
+
     pub fn line(&self) -> String {
-        let on = match *FAILED.lock().unwrap_or_else(|e| e.into_inner()) {
+        let on = match why_off() {
             Some(why) => return format!("car colours: off, {why}"),
             None if self.shop.is_some() => "on",
             None => "not running",
@@ -652,6 +743,45 @@ mod tests {
             assert!(g.scans.get() - scans <= 1, "everybody is asked once a frame at most");
             assert!(g.scans.get() == scans || g.calls.get() > before || !g.near.borrow().is_empty(), "and only for a part that is changed");
         }
+    }
+
+    #[test]
+    fn each_of_several_friends_gets_the_looks_they_lack_and_the_cars_are_read_once() {
+        let g = Garage::default();
+        let mut cars = Vec::new();
+        for n in 0..20u64 {
+            g.car(n, n as u32 % 9);
+            cars.push((n as u16, e(n)));
+        }
+        for f in 1..=3u64 {
+            (0..20).for_each(|n| g.car(f * 1000 + n, 20));
+        }
+        let (mut own, mut here) = (Paint::default(), [0; 3].map(|_| Paint::default()));
+        let mut there = [0; 3].map(|_| Paint::default());
+        let mut sent = [0; 3];
+        for t in (0..40_000).step_by(16) {
+            let now = f64::from(t);
+            own.read(now, &g, &cars).unwrap();
+            for f in 0..3 {
+                if f == 2 && t < 20_000 {
+                    continue;
+                }
+                let copies: Vec<Copied> = (0..20).map(|n| parked(n as u16, (f as u64 + 1) * 1000 + n)).collect();
+                here[f].fit(now, &g, &[], &quiet()).unwrap();
+                for p in here[f].outgoing_of(now, &own.ours, f != 1) {
+                    sent[f] += 1;
+                    there[f].hear(now, &p);
+                }
+                for p in there[f].step(now, &g, &[], &copies, &quiet()).unwrap() {
+                    here[f].hear(now, &p);
+                }
+            }
+        }
+        for f in 1..=3u64 {
+            let wrong: Vec<u64> = (0..20).filter(|n| !g.same(*n, f * 1000 + n)).collect();
+            assert_eq!(wrong, if f == 2 { vec![u64::from(MINE)] } else { vec![] }, "friend {f}");
+        }
+        assert!(sent.iter().all(|n| *n < 100), "{sent:?}");
     }
 
     #[test]
