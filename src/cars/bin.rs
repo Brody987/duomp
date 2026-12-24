@@ -63,6 +63,7 @@ struct Past {
     busy: Option<f64>,
     scene: Option<f64>,
     up: Option<f64>,
+    out: Option<f64>,
     hidden: bool,
     asked: Option<f64>,
     told: bool,
@@ -106,6 +107,7 @@ struct InCar {
     goes: bool,
     held: Option<(f64, u32)>,
     speed: f32,
+    up: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -113,6 +115,7 @@ enum Do {
     Wait(f64),
     NextRound,
     GetUp,
+    GetOut,
     Hide { limp: bool },
     Halt,
     Delete,
@@ -204,6 +207,13 @@ fn someone(t: f64, p: &mut Past, f: &Facts) -> Option<Do> {
     match c.held {
         Some((ms, frames)) if c.goes => (frames < HALT_FRAMES || !stands && ms < HALT_MS).then_some(Do::Wait(LOOK_MS)),
         None if c.goes && !f.boarding => Some(Do::Halt),
+        _ if !c.goes && c.up && !f.dead => {
+            if p.out.is_some_and(|o| t - o < 1000.0) {
+                return Some(Do::Wait(LOOK_MS));
+            }
+            p.out = Some(t);
+            Some(Do::GetOut)
+        }
         _ => (!stands).then_some(Do::Wait(LOOK_MS)),
     }
 }
@@ -339,7 +349,8 @@ fn facts(t: f64, x: &Trash, crowded: bool, halts: &Halts, all: &[(Entity, bool)]
         f.near = game::player().is_some_and(|p| distance(game::position(p), game::position(e)) < 100.0);
     }
     if let Some(car) = game::vehicle_of(e) {
-        let c = InCar { goes: goes_whole(car, all), held: halts.held(t, car), speed: game::speed(car) };
+        let goes = goes_whole(car, all);
+        let c = InCar { goes, held: halts.held(t, car), speed: game::speed(car), up: !goes && super::aboard::airborne(car) };
         f.boarding = c.goes && c.held.is_none() && halts.turn.due(t) && someone_boards(car);
         f.ride = Some(c);
     }
@@ -480,6 +491,7 @@ impl Bin {
                 Do::Wait(ms) => x.next = t + ms,
                 Do::NextRound => x.next = if own_round && f.whose != Whose::Here { t + 100.0 } else { t },
                 Do::GetUp => game::leave_scene(e),
+                Do::GetOut => game::get_out_now(e),
                 Do::Hide { limp: true } => game::visible(e, false),
                 Do::Hide { limp: false } => {
                     game::note("someone made here doesn't get out of a scene: out of sight until they do");
@@ -510,7 +522,7 @@ impl Bin {
                 }
                 Do::Forget => _ = self.list.remove(i),
             }
-            done += usize::from(matches!(step, Do::GetUp | Do::Hide { .. } | Do::Delete | Do::GiveBack));
+            done += usize::from(matches!(step, Do::GetUp | Do::GetOut | Do::Hide { .. } | Do::Delete | Do::GiveBack));
         }
     }
 }
@@ -532,7 +544,8 @@ mod tests {
         let mut rides = vec![None];
         for goes in [false, true] {
             for held in [None, Some((40.0, HALT_FRAMES - 1)), Some((40.0, HALT_FRAMES)), Some((HALT_MS, 1)), Some((HALT_MS, 60))] {
-                rides.extend([0.0, 8.0, f32::NAN].map(|speed| Some(InCar { goes, held, speed })));
+                rides.extend([0.0, 8.0, f32::NAN].map(|speed| Some(InCar { goes, held, speed, up: false })));
+                rides.push(Some(InCar { goes, held, speed: 30.0, up: true }));
             }
         }
         let mut all = Vec::new();
@@ -557,7 +570,7 @@ mod tests {
                 for busy in [None, AGO(CALM_MS - 1.0), AGO(CALM_MS)] {
                     for (scene, up) in [(None, None), (AGO(100.0), AGO(100.0)), (AGO(SCENE_MOST_MS + 1.0), None), (AGO(SCENE_MOST_MS + 1.0), AGO(CALM_MS))] {
                         for hidden in [false, true] {
-                            all.push(Past { since, ours: since, busy, scene, up, hidden, asked, told: false });
+                            all.push(Past { since, ours: since, busy, scene, up, out: None, hidden, asked, told: false });
                         }
                     }
                 }
@@ -594,6 +607,7 @@ mod tests {
                         assert_eq!(p.asked, Some(T), "{}", why());
                     }
                     Do::GetUp => assert!(scene && past.up.is_none() && f.near && !f.down && !f.carried && p.up == Some(T), "{}", why()),
+                    Do::GetOut => assert!(!f.carried && !f.dead && f.ride.is_some_and(|c| !c.goes && c.up) && p.out == Some(T), "{}", why()),
                     Do::Hide { limp } => assert!(body && !f.carried && limp == f.down && !past.hidden && p.hidden, "{}", why()),
                     Do::Halt => assert!(!body && !f.boarding && f.ride.is_some_and(|c| c.goes && c.held.is_none()), "{}", why()),
                     Do::GiveBack => {
@@ -627,7 +641,7 @@ mod tests {
                     Do::Forget => assert!(f.whose == Whose::Nobodys && !watched, "{}", why()),
                     Do::Wait(_) => assert!(watched || f.seats == Seats::Known || !long || past.busy.is_some_and(|b| T - b < CALM_MS), "{}", why()),
                     Do::NextRound => assert!(f.whose != Whose::Here || !f.still, "{}", why()),
-                    Do::GetUp | Do::Hide { .. } | Do::Halt => panic!("{}", why()),
+                    Do::GetUp | Do::GetOut | Do::Hide { .. } | Do::Halt => panic!("{}", why()),
                 }
             }
         }
@@ -702,12 +716,12 @@ mod tests {
 
     #[test]
     fn nobody_is_taken_out_of_a_car_that_rolls() {
-        let held = |ms, frames, speed| Facts { ride: Some(InCar { goes: true, held: Some((ms, frames)), speed }), ..FREE };
+        let held = |ms, frames, speed| Facts { ride: Some(InCar { goes: true, held: Some((ms, frames)), speed, up: false }), ..FREE };
         let free = |f: Facts| decide(0.0, false, &mut Past::default(), &f) == Do::Delete;
         assert!(!free(held(40.0, HALT_FRAMES - 1, 0.0)) && free(held(40.0, HALT_FRAMES, 0.0)));
         assert!(!free(held(HALT_MS - 1.0, 60, 8.0)) && free(held(HALT_MS, 60, 8.0)), "a second at most");
         assert!(!free(held(HALT_MS, 1, 0.0)), "one long frame isn't a few");
-        let stays = |goes, speed| move |_: f64, _: &Past| Facts { ride: Some(InCar { goes, held: None, speed }), ..FREE };
+        let stays = |goes, speed| move |_: f64, _: &Past| Facts { ride: Some(InCar { goes, held: None, speed, up: false }), ..FREE };
         for speed in [0.0, 30.0, f32::NAN] {
             assert_eq!(life(false, 1.0, 0.0, stays(true, speed)), [(0.0, Do::Halt)]);
         }

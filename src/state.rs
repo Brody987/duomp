@@ -11,9 +11,14 @@ pub mod kind {
     pub const SECRET: u8 = 31;
     pub const RACE: u8 = 43;
     pub const RULES: u8 = 44;
+    pub const TO: u8 = 60;
+    pub const HELLO: [u8; 3] = [DOORS, 0xF1, 1];
 
     pub fn relayed(p: &[u8]) -> bool {
         matches!(p.first(), Some(&(PLAYER | CHAT | MOVES | DOORS)))
+    }
+    pub fn told_apart(p: &[u8]) -> bool {
+        matches!(p.first(), Some(&(PLAYER | MOVES)))
     }
     pub fn for_everyone(p: &[u8]) -> bool {
         relayed(p) || p.starts_with(&WEATHER) || matches!(p.first(), Some(&(RACE | RULES)))

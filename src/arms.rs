@@ -238,6 +238,7 @@ const LIES_MS: f64 = 60_000.0;
 
 #[derive(Default)]
 pub struct Arms {
+    pub who: crate::link::Id,
     looked_at: f64,
     hand: Teller<Hand>,
     kit: Teller<Kit>,
@@ -320,7 +321,7 @@ impl Arms {
         self.show_throws(now, extras);
         let on_foot = e.filter(|e| !game::in_vehicle(*e));
         let gun = on_foot.and_then(moves::gun).and_then(crate::world::gun_of);
-        let on = crate::patch::friend(on_foot.and_then(crate::world::place_of), gun);
+        let on = crate::patch::friend(self.who, on_foot.and_then(crate::world::place_of), gun);
         if on_foot.is_some() != std::mem::replace(&mut self.on_foot, on_foot.is_some()) {
             self.draw_at = Some(now + 500.0);
         }
@@ -441,8 +442,14 @@ impl Arms {
     pub fn stop(&mut self) {
         let mut thrown = std::mem::take(&mut self.thrown);
         thrown.iter_mut().for_each(|t| t.over = true);
-        crate::patch::friend(None, None);
-        *self = Arms { thrown, ..Arms::default() };
+        crate::patch::friend(self.who, None, None);
+        *self = Arms { thrown, who: self.who, ..Arms::default() };
+    }
+    pub fn say_again(&mut self) {
+        (self.hand.left, self.kit.left) = (3, 3);
+    }
+    pub fn done(&self) -> bool {
+        self.thrown.is_empty()
     }
 
     pub fn line(&self) -> String {
@@ -471,7 +478,7 @@ impl Theirs {
         };
         if owns {
             let r = call("GET_CLOSEST_OBJECT_OF_TYPE", &[xy(spot), f(spot[2]), f(2.0), self.is.model, 0, 0, 0]);
-            let e = Entity { lo: r[0], hi: r[1] }.some().filter(|e| game::alive(*e) && game::model(*e) == self.is.model && game::belongs_here(*e));
+            let e = Entity { lo: r[0], hi: r[1] }.some().filter(|e| game::alive(*e) && game::model(*e) == self.is.model && game::belongs_here(*e) && claim(*e));
             if let Some(e) = e {
                 call("SET_ENTITY_COLLISION", &[e.lo, e.hi, 0, 0, 0]);
                 call("SET_ENTITY_INVINCIBLE", &[e.lo, e.hi, 1]);
@@ -607,11 +614,31 @@ fn has(e: Entity, w: u32) -> bool {
     exists("HAS_PED_GOT_WEAPON") && yes(call("HAS_PED_GOT_WEAPON", &[e.lo, e.hi, w.into(), 0, 0]))
 }
 
+static CLAIMED: Mutex<Vec<(Option<Entity>, Entity)>> = Mutex::new(Vec::new());
+pub fn claim(e: Entity) -> bool {
+    let mut all = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+    let one = (game::player(), e);
+    if all.len() > 40 {
+        all.retain(|c| c.0 == one.0 && game::alive(c.1));
+    }
+    let free = !all.contains(&one);
+    if free {
+        all.push(one);
+    }
+    free
+}
+
+#[cfg(test)]
+pub fn forget_claims() {
+    CLAIMED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 static WAITING: Mutex<Vec<(Entity, u32)>> = Mutex::new(Vec::new());
+static GAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 pub fn give(e: Entity, weapon: u32) {
     let mut all = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    if all.len() < 8 && !all.contains(&(e, weapon)) {
+    if all.len() < 40 && !all.contains(&(e, weapon)) {
         all.push((e, weapon));
     }
 }
@@ -625,6 +652,11 @@ fn give_waiting() {
     let mut all = WAITING.lock().unwrap_or_else(|e| e.into_inner());
     all.retain(|g| game::alive(g.0) && !game::scene_has(g.0));
     if all.is_empty() || !exists(GIVE) || !game::owns_things() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = game::FRAME.load(Relaxed);
+    if !cfg!(test) && GAVE.swap(frame, Relaxed) == frame {
         return;
     }
     let (e, w) = all.remove(0);
@@ -670,6 +702,13 @@ pub fn told(what: &'static str, how: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thing_made_for_one_player_is_never_taken_for_anothers() {
+        let _game = game::pretend::start();
+        let [a, b] = [0, 1].map(|_| game::pretend::add(game::pretend::Thing::default()));
+        assert!(claim(a) && !claim(a) && claim(b) && !claim(b));
+    }
 
     #[test]
     fn the_hand_survives_the_trip_and_bad_ones_are_refused() {

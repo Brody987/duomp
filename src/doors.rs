@@ -14,10 +14,12 @@
 //! players who come near later. How far it stands open is only good for a minute after that player last saw
 //! it: it may have shut by itself since. That its lock is off stays known for longer.
 //!
-//! A lock comes off for the others only when a player took it off: a door that offers to be picked or forced,
-//! whose lock went with this game's player at it. One that is merely open in someone's story, that a script
-//! holds, or that is kept shut without a lock stays as each game has it. One torn off its hinges can't be
-//! torn off elsewhere: there it swings open.
+//! A lock comes off for the others when a player took it off: a door that offers to be picked or forced, whose lock
+//! went with this game's player at it. One that merely stands open in someone's story stays as each game has it.
+//! But one that moves with a player at it moves for everyone, also where a script or the story keeps it as it is, as
+//! nearly all gates and garage doors are kept (told by a tester, 2026-12-23): what the scripts have set stays, and is
+//! overruled by the game's highest layer, which nothing else uses, until nobody is there or a mission begins.
+//! One torn off its hinges can't be torn off elsewhere: there it swings open.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -67,6 +69,8 @@ const GIVE_UP_MS: f64 = 20_000.0;
 const SEEN_MS: f64 = 60_000.0;
 const KEPT_MS: f64 = 1_800_000.0;
 const QUIET_MS: f64 = 3000.0;
+const LEFT: f32 = 25.0;
+const SHUT_FIRST_MS: f64 = 1500.0;
 const BUSY_MS: f64 = 500.0;
 const LOST_MS: f64 = 1500.0;
 
@@ -144,7 +148,8 @@ trait Here {
     fn look(&mut self, id: u64) -> Option<Look>;
     fn swing(&mut self, id: u64, to: f32);
     fn unlock(&mut self, id: u64) -> Unlock;
-    fn give_back(&mut self, id: u64, mark: &Mark) -> bool;
+    fn overrule(&mut self, id: u64) -> Unlock;
+    fn give_back(&mut self, owed: &Owed, at_once: bool) -> bool;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,6 +339,8 @@ struct Owed {
     id: u64,
     at: [f32; 3],
     mark: Mark,
+    over: bool,
+    was: f32,
 }
 
 #[derive(Default)]
@@ -345,6 +352,7 @@ struct Share {
     out: Vec<Told>,
     sent_at: f64,
     back_at: f64,
+    ends: Option<f64>,
     counts: [u32; 4],
 }
 
@@ -426,12 +434,12 @@ impl Share {
             k.following = k.following.filter(|f| f.heard > began);
         }
         self.out.clear();
-        self.unlocked.clear();
+        self.unlocked.retain(|u| u.over);
     }
 
     fn load(&mut self) {
         self.stop();
-        self.unlocked.clear();
+        self.unlocked.retain(|u| u.over);
     }
 
     fn mission(&mut self, first: bool) {
@@ -439,6 +447,28 @@ impl Share {
             self.known.clear();
         }
         self.idle();
+    }
+
+    fn hand_over(&mut self, now: f64, here: &mut impl Here) {
+        if !self.unlocked.iter().any(|u| u.over) {
+            self.ends = None;
+            return;
+        }
+        let since = *self.ends.get_or_insert(now);
+        if now - self.back_at < LOOK_MS {
+            return;
+        }
+        self.back_at = now;
+        self.unlocked.retain(|u| {
+            if !u.over {
+                return true;
+            }
+            if now - since < SHUT_FIRST_MS && here.look(u.id).is_some_and(|l| (l.open - u.was).abs() > MOVED && !l.locked && !l.broken) {
+                here.swing(u.id, u.was);
+                return true;
+            }
+            !here.give_back(u, true)
+        });
     }
 
     fn idle(&mut self) {
@@ -484,18 +514,16 @@ impl Share {
                 continue;
             };
             if k.was.is_none() {
-                k.base = if p.at_it(k) { 0.0 } else { l.open };
+                k.base = if p.at_it(k) && !l.held { 0.0 } else { l.open };
                 if k.following.is_none() && k.shared.is_some() {
                     k.as_shared(now);
                 }
             }
-            if l.held {
-                (k.telling, k.following, k.unsaid, k.opened, k.base) = (None, None, None, false, l.open);
-            } else if k.following.is_some() {
+            if k.following.is_some() {
                 follow(k, now, p, l, here, &mut self.unlocked, &mut self.counts);
             } else if l.locked && k.was.is_some_and(|w| !w.locked) && k.unlocks < UNLOCKS && self.unlocked.iter().any(|u| u.id == k.id) {
                 k.as_shared(now);
-            } else if let Some(t) = watch(k, now, p, l) {
+            } else if let Some(t) = watch(k, now, p, l, self.unlocked.iter().any(|u| u.over && u.id == k.id)) {
                 self.counts[0] += u32::from(t.n == 1);
                 say.push(t);
             }
@@ -523,10 +551,19 @@ impl Share {
             return;
         }
         self.back_at = now;
-        let Some(i) = self.unlocked.iter().position(|u| distance(u.at, p.me) > FAR) else { return };
+        let gone = |u: &Owed| {
+            let far = |d: f32| distance(u.at, p.me) > d && !p.others.iter().any(|o| distance(o.at, u.at) <= d);
+            let used = || self.known.iter().any(|k| k.id == u.id && (k.following.is_some() || k.stands(now).is_some_and(|o| (o - u.was).abs() > MOVED)));
+            if u.over { far(LEFT) && !used() } else { distance(u.at, p.me) > FAR }
+        };
+        let Some(i) = self.unlocked.iter().position(gone) else { return };
         let u = self.unlocked.remove(i);
-        if !here.give_back(u.id, &u.mark) {
+        if u.over && here.look(u.id).is_some_and(|l| (l.open - u.was).abs() > MOVED && !l.busy && !l.locked && !l.broken) {
+            here.swing(u.id, u.was);
+        }
+        if !here.give_back(&u, false) {
             self.unlocked.push(u);
+            self.back_at = now - 900.0;
         }
     }
 }
@@ -549,7 +586,7 @@ fn again(k: &mut Known, now: f64, p: &Players) -> Option<Told> {
     Some(k.tell(now, open, true))
 }
 
-fn watch(k: &mut Known, now: f64, p: &Players, l: Look) -> Option<Told> {
+fn watch(k: &mut Known, now: f64, p: &Players, l: Look, over: bool) -> Option<Told> {
     k.opened |= k.was.is_some_and(|w| w.locked && !w.held && !w.story && (w.can_force || l.broken)) && !l.locked && !l.story && p.at_it(k);
     if let Some(mut t) = k.telling {
         let (moves, open) = ((l.open - t.said).abs() > 0.01, l.open.abs() > MOVED);
@@ -577,7 +614,7 @@ fn watch(k: &mut Known, now: f64, p: &Players, l: Look) -> Option<Told> {
         k.unsaid = None;
         return None;
     }
-    if !p.at_it(k) || taken && k.tugs >= TUGS {
+    if !p.at_it(k) || taken && (k.tugs >= TUGS || over && !l.busy) {
         (k.base, k.opened, k.unsaid) = (l.open, false, None);
         return None;
     }
@@ -602,12 +639,19 @@ fn follow(k: &mut Known, now: f64, p: &Players, l: Look, here: &mut impl Here, u
     }
     k.following = Some(f);
     if l.locked {
-        let may = f.forced && !l.story && k.unlocks < UNLOCKS && (unlocked.len() < MOST_UNLOCKED || unlocked.iter().any(|u| u.id == k.id));
-        match if may { here.unlock(k.id) } else { Unlock::No } {
+        let owed = unlocked.iter().any(|u| u.id == k.id);
+        k.unlocks = if owed { k.unlocks } else { 0 };
+        let may = k.unlocks < UNLOCKS && (owed || unlocked.len() < MOST_UNLOCKED);
+        let (mut over, mut how) = (false, if may && f.forced && !l.story { here.unlock(k.id) } else { Unlock::No });
+        if may && matches!(how, Unlock::No) && !f.only && (l.open - f.to).abs() > MOVED {
+            (over, how) = (true, here.overrule(k.id));
+        }
+        match how {
             Unlock::Done(mark) => {
                 (k.unlocks, counts[1]) = (k.unlocks + 1, counts[1] + 1);
+                let was = unlocked.iter().find(|u| u.id == k.id && u.over).map_or(l.open, |u| u.was);
                 unlocked.retain(|u| u.id != k.id);
-                unlocked.push(Owed { id: k.id, at: k.at, mark });
+                unlocked.push(Owed { id: k.id, at: k.at, mark, over, was });
             }
             Unlock::Later => {}
             Unlock::No if f.rests.is_some() => k.settle(now, l.open, p.id),
@@ -656,6 +700,7 @@ const IN_USE: u32 = 0x10_0000;
 const STUCK: u32 = 0x20_0000;
 const LAYERS: std::ops::RangeInclusive<usize> = 7..=12;
 const OURS: usize = 7;
+const OVER: usize = 12;
 
 const SWING: usize = 0x1DD_F9A0;
 const FLAGS: usize = 0x17C_A700;
@@ -756,11 +801,14 @@ impl Record {
         (word(&self.0, at) & flag != 0).then(|| word(&self.0, at + 4) & flag != 0)
     }
     fn held(&self) -> bool {
-        self.flags() & (LOCKED | STUCK | BROKEN) == STUCK
-            || LAYERS.into_iter().any(|n| self.layer(n, LOCKED) == Some(true) || self.layer(n, STUCK) == Some(true))
+        let wants = |flag| LAYERS.into_iter().rev().find_map(|n| self.layer(n, flag)) == Some(true);
+        self.flags() & (LOCKED | STUCK | BROKEN) == STUCK || wants(LOCKED) || wants(STUCK)
     }
     fn story(&self) -> bool {
-        LAYERS.into_iter().filter(|n| *n != OURS).any(|n| word(&self.0, 0x40 + n * 8) != 0)
+        LAYERS.into_iter().filter(|n| ![OURS, OVER].contains(n)).any(|n| word(&self.0, 0x40 + n * 8) != 0)
+    }
+    fn overruled(&self) -> u32 {
+        [LOCKED, STUCK].into_iter().filter(|f| self.layer(OVER, *f) == Some(false)).fold(0, |a, f| a | f)
     }
     fn kept(&self) -> bool {
         self.0.get(0x22).is_some_and(|k| *k != 0)
@@ -776,6 +824,10 @@ impl Record {
         self.look().filter(|l| l.open.abs() <= SHUT && !l.busy && self.mark() == *mark)?;
         let ours = [LOCKED, STUCK].into_iter().filter(|f| self.layer(OURS, *f) == Some(false)).fold(0, |a, f| a | f);
         Some(Act::Flags([0, 0, ours]))
+    }
+    fn hand_back(&self, was: f32, at_once: bool) -> Option<Act> {
+        self.look().filter(|l| at_once || (l.open - was).abs() <= MOVED && !l.busy)?;
+        Some(Act::Over([0, 0, self.overruled()])).filter(|_| self.overruled() != 0)
     }
     fn mark(&self) -> Mark {
         std::array::from_fn(|i| word(&self.0, if i < 12 { 0x40 + OURS * 8 + i * 4 } else { 0xD8 }))
@@ -865,6 +917,7 @@ impl List {
 enum Act {
     Swing(f32),
     Flags([u32; 3]),
+    Over([u32; 3]),
 }
 
 /// The one place where a function of the game is called. `None` if it broke.
@@ -880,6 +933,7 @@ unsafe fn does(to: usize, door: usize, act: &Act) -> Option<u64> {
         match act {
             Act::Swing(ratio) => call("swinging a door", to, [door as u64, crate::game::f(*ratio), 0, 2]),
             Act::Flags(masks) => call("the flags of a door", to, [door as u64, masks.as_ptr() as u64, OURS as u64]),
+            Act::Over(masks) => call("the flags of a door", to, [door as u64, masks.as_ptr() as u64, OVER as u64]),
         }
     }
 }
@@ -936,18 +990,38 @@ impl Here for Real {
         Unlock::Done(after.mark())
     }
 
-    fn give_back(&mut self, id: u64, mark: &Mark) -> bool {
-        let indoors = !game::exists("GET_INTERIOR_FROM_ENTITY") || !game::exists("IS_VALID_INTERIOR") || crate::ambience::interior_of(self.me) != 0;
-        if indoors || world::physics_at_work() || !game::owns_things() {
+    fn overrule(&mut self, id: u64) -> Unlock {
+        let Some(r) = self.list.usable(id) else { return Unlock::Later };
+        if r.look().is_none_or(|l| l.broken) {
+            return Unlock::No;
+        }
+        if world::physics_at_work() || !game::owns_things() {
+            return Unlock::Later;
+        }
+        if with(id, |r| r.look().filter(|l| !l.broken && !l.busy).map(|_| Act::Over([LOCKED | STUCK, 0, 0]))).is_none() {
+            return Unlock::Later;
+        }
+        let Some(after) = self.list.usable(id) else { return Unlock::Later };
+        told("doors: moves for another, whatever the scripts here want", &format!("{id:016X} flags {:08X}, now {:08X}, layers {:X?}", r.flags(), after.flags(), after.mark()));
+        if after.flags() & (LOCKED | STUCK) != 0 { Unlock::No } else { Unlock::Done(after.mark()) }
+    }
+
+    fn give_back(&mut self, owed: &Owed, at_once: bool) -> bool {
+        let (id, mark) = (owed.id, &owed.mark);
+        let indoors = || !game::exists("GET_INTERIOR_FROM_ENTITY") || !game::exists("IS_VALID_INTERIOR") || crate::ambience::interior_of(self.me) != 0;
+        if !at_once && indoors() || world::physics_at_work() || !game::owns_things() {
             return false;
         }
-        if self.list.find(id).is_none_or(|r| r.mark() != *mark) {
+        if self.list.find(id).is_none_or(|r| if owed.over { r.overruled() == 0 } else { r.mark() != *mark }) {
             told("doors: no lock to give back", &format!("{id:016X}"));
             return true;
         }
-        let given = with(id, |r| r.give_back(mark)).is_some();
+        let given = with(id, |r| if owed.over { r.hand_back(owed.was, at_once) } else { r.give_back(mark) }).is_some();
+        if !given {
+            told("doors: its lock waits", &format!("{id:016X} here {} {:?}", self.list.usable(id).is_some(), self.list.find(id).and_then(|r| r.look())));
+        }
         if given {
-            told("doors: the lock given back", &format!("{id:016X}"));
+            told("doors: the lock given back", &format!("{id:016X}, overruled {}, at once {at_once}", owed.over));
         }
         given
     }
@@ -988,7 +1062,7 @@ pub fn list_for_test(me: [f32; 3], far: f32) {
     let mut all: Vec<(f32, String)> = room.loaded(0, room.most).into_iter().filter(|r| long(&r.0, 0) == list.base + DOOR_IS && r.id() != 0).filter_map(|r| {
         let at = list.place(&r)?;
         let d = distance(at, me);
-        (d <= far).then(|| (d, format!("{:016X} kind {} open {:.2} kept {} held {} flags {:08X} {d:.1} m at {at:.1?}: {:?}", r.id(), word(&r.0, 0x20) as u16, half(word(&r.0, 0xE4) as u16), r.kept(), r.held(), r.flags(), r.look())))
+        (d <= far).then(|| (d, format!("{:016X} kind {} open {:.2} kept {} held {} flags {:08X} layers {:X?} {d:.1} m at {at:.1?}: {:?}", r.id(), word(&r.0, 0x20) as u16, half(word(&r.0, 0xE4) as u16), r.kept(), r.held(), r.flags(), r.mark(), r.look())))
     }).collect();
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
     crate::game::note(&format!("doors: {} within {far} m", all.len()));
@@ -997,7 +1071,8 @@ pub fn list_for_test(me: [f32; 3], far: f32) {
 
 #[cfg(feature = "dev")]
 pub fn swing_for_test(id: u64, to: f32) {
-    crate::game::note(&format!("swing: {id:016X} to {to}: {:?}", with(id, |_| Some(Act::Swing(to)))));
+    let over = with(id, |r| r.look().filter(|l| l.locked).map(|_| Act::Over([LOCKED | STUCK, 0, 0])));
+    crate::game::note(&format!("swing: {id:016X} to {to}: {:?}, overruled {over:?}, layers {:X?}", with(id, |_| Some(Act::Swing(to))), List::open().and_then(|l| l.find(id)).map(|r| r.mark())));
 }
 
 #[derive(Default)]
@@ -1124,8 +1199,10 @@ impl Doors {
         }
         if self.busy.is_some() {
             self.share.mission(false);
+            self.share.hand_over(now, &mut Real { list, me });
             return None;
         }
+        self.share.ends = None;
         if connected {
             self.finder.run(now, &list, || Room::open(list.base), here);
         }
@@ -1139,6 +1216,13 @@ impl Doors {
         }
         self.sent = self.sent.wrapping_add(1);
         Some(encode(&say))
+    }
+
+    pub fn why_off(&self) -> Option<&'static str> {
+        if BROKE.load(Relaxed) { Some("the game refused one") } else { base().is_none().then_some("this VODKA version or another mod changed the game's code for them") }
+    }
+    pub fn in_mission(&self) -> bool {
+        self.busy.is_some()
     }
 
     pub fn status(&self) -> String {
@@ -1182,6 +1266,7 @@ mod tests {
         held: bool,
         story: bool,
         lifted: bool,
+        over: bool,
         weak: bool,
         hand: bool,
         wall: bool,
@@ -1197,7 +1282,7 @@ mod tests {
 
     impl Door {
         fn locked(&self) -> bool {
-            self.lock && !self.lifted
+            (self.lock && !self.lifted || self.held) && !self.over
         }
         fn step(&mut self, ms: f32) {
             if self.spring && !self.hand {
@@ -1227,11 +1312,11 @@ mod tests {
                 return None;
             }
             let d = self.of(id);
-            (!d.gone).then(|| Look { open: d.open, locked: d.locked(), busy: d.hand, broken: false, held: d.held, can_force: d.weak, story: d.story })
+            (!d.gone).then(|| Look { open: d.open, locked: d.locked(), busy: d.hand, broken: false, held: d.held && !d.over, can_force: d.weak, story: d.story })
         }
         fn swing(&mut self, id: u64, to: f32) {
             let d = self.of(id);
-            assert!(!d.gone && !d.locked() && !d.held, "an order to a door that must be left alone");
+            assert!(!d.gone && !d.locked() && (!d.held || d.over), "an order to a door that must be left alone");
             assert!((-1.0..=1.0).contains(&to));
             (d.goal, d.orders) = (Some(to), d.orders + 1);
             (d.lowest, d.highest) = (d.lowest.min(to), d.highest.max(to));
@@ -1249,12 +1334,21 @@ mod tests {
             d.lifted = true;
             Unlock::Done([1; 13])
         }
-        fn give_back(&mut self, id: u64, mark: &Mark) -> bool {
+        fn overrule(&mut self, id: u64) -> Unlock {
             let d = self.of(id);
-            if d.inside || d.open.abs() > SHUT {
+            d.over = true;
+            Unlock::Done([2; 13])
+        }
+        fn give_back(&mut self, owed: &Owed, at_once: bool) -> bool {
+            let d = self.of(owed.id);
+            if !at_once && (d.inside || (d.open - owed.was).abs() > MOVED) {
                 return false;
             }
-            assert_eq!(*mark, [1; 13]);
+            if owed.over {
+                d.over = false;
+                return true;
+            }
+            assert_eq!(owed.mark, [1; 13]);
             d.lifted &= d.touched;
             true
         }
@@ -1269,6 +1363,10 @@ mod tests {
         out: bool,
         packets: u32,
         said: u32,
+    }
+
+    fn new_side() -> Side {
+        Side { share: Share::default(), doors: Fake::default(), me: off(-6.0), out: false, wide: false, slid: 0.0, packets: 0, said: 0 }
     }
 
     struct Games {
@@ -1517,19 +1615,23 @@ mod tests {
         s.doors.0[0].touched = true;
         s.share.run(now + 2000.0, &p, &[], &mut s.doors);
         assert!(!s.doors.0[0].locked() && s.share.unlocked.is_empty());
-        s.share.unlocked.push(Owed { id: ID, at: AT, mark: [1; 13] });
+        s.share.unlocked.push(Owed { id: ID, at: AT, mark: [1; 13], over: false, was: 0.0 });
         s.share.rest(now);
         assert!(s.share.unlocked.is_empty(), "another world");
     }
 
     #[test]
-    fn a_door_merely_open_in_someones_story_stays_locked_in_the_others() {
+    fn a_door_merely_open_in_someones_story_stays_locked_in_the_others_until_it_is_used() {
         let mut t = locked_everywhere(2);
-        (t.door(0).lock, t.door(0).weak) = (false, false);
+        (t.door(0).lock, t.door(0).weak, t.door(0).open) = (false, false, 0.9);
+        t.sides[0].me = off(30.0);
         t.sides[0].share.rest(t.now);
-        t.run(1000.0, |_, _| {});
-        t.run(3000.0, |at, s| push(&mut s[0], 0.9, at));
+        t.run(3000.0, |_, _| {});
         assert!(t.door(1).locked() && t.door(1).orders == 0);
+        t.sides[0].me = off(1.0);
+        t.run(1000.0, |at, s| s[0].doors.0[0].open = 0.9 * (1.0 - at as f32 / 300.0).max(0.0));
+        t.run(3000.0, |at, s| push(&mut s[0], 0.9, at));
+        assert!(t.all_at(0.9) && !t.door(1).locked() && t.door(1).lock && !t.door(1).lifted, "overruled, not unlocked: {:?}", t.open());
         for (weak, story) in [(false, false), (true, true)] {
             let mut t = locked_everywhere(2);
             (t.door(0).weak, t.door(0).story) = (weak, story);
@@ -1553,16 +1655,70 @@ mod tests {
     }
 
     #[test]
-    fn a_door_the_story_holds_is_left_alone() {
-        let mut t = locked_everywhere(2);
-        t.door(1).held = true;
-        t.door(0).lock = false;
-        t.run(3000.0, |at, s| push(&mut s[0], 0.9, at));
-        assert!(t.door(1).locked() && t.door(1).orders == 0);
-        let mut t = Games::new(2, 0, 50.0);
-        t.door(0).held = true;
-        t.run(3000.0, |at, s| push(&mut s[0], 0.9, at));
-        assert_eq!(t.sides[0].said, 0);
+    fn a_door_a_script_holds_in_every_game_still_moves_for_all_and_is_the_scripts_again_later() {
+        for wide in [false, true] {
+            let mut t = Games::new(3, 10, 60.0);
+            t.sides.iter_mut().for_each(|s| (s.wide, s.doors.0[0].held) = (wide, true));
+            t.run(1000.0, |_, _| {});
+            assert!(t.sides.iter().all(|s| s.said == 0));
+            t.run(3000.0, |at, s| push(&mut s[0], 0.9, at));
+            assert!(t.all_at(0.9) && t.sides[1..].iter().all(|s| s.said == 0 && s.doors.0[0].over), "{:?}", t.open());
+            t.run(3000.0, |at, s| s[0].doors.0[0].open = 0.9 * (1.0 - at as f32 / 400.0).max(0.0));
+            assert!(t.all_at(0.0), "{:?}", t.open());
+            assert!(!t.door(0).over, "nobody overrules one's own");
+            t.run(3000.0, |at, s| push(&mut s[0], 0.9, at));
+            let now = t.now;
+            let s = &mut t.sides[1];
+            let mut one = |ms: f64, me: f32, other: f32| {
+                let others = [Player { id: 0, at: off(other), driving: false }];
+                for i in 0..200 {
+                    s.doors.0[0].step(16.0);
+                    s.share.run(now + ms + f64::from(i) * 16.0, &Players { id: 1, me: off(me), driving: false, others: &others, connected: true }, &[], &mut s.doors);
+                }
+                (s.doors.0[0].over, s.doors.0[0].open)
+            };
+            assert!(one(5000.0, 35.0, 500.0).0, "everyone knows it to be open");
+            assert!(one(70_000.0, 35.0, 5.0).0 && one(75_000.0, 5.0, 500.0).0, "someone is near");
+            let (over, open) = one(80_000.0, 35.0, 500.0);
+            assert!(!over && open.abs() < 0.05, "{over} {open}");
+            assert!(s.share.unlocked.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_script_that_pulls_its_door_shut_again_is_not_told_as_this_players_doing() {
+        let mut t = Games::new(2, 0, 60.0);
+        t.sides.iter_mut().for_each(|s| s.doors.0[0].held = true);
+        t.sides[1].me = off(1.5);
+        t.run(1000.0, |_, _| {});
+        t.run(600.0, |at, s| push(&mut s[0], 0.9, at));
+        t.run(12_000.0, |_, s| s[1].doors.0[0].goal = Some(0.0));
+        assert_eq!(t.sides[1].said, 0);
+        assert!((t.door(0).open - 0.9).abs() < 0.01, "and it stays open where it was opened");
+    }
+
+    #[test]
+    fn a_mission_has_its_doors_back_at_once() {
+        let mut t = Games::new(2, 0, 60.0);
+        t.sides.iter_mut().for_each(|s| s.doors.0[0].held = true);
+        t.run(1000.0, |_, _| {});
+        t.run(2000.0, |at, s| push(&mut s[0], 0.9, at));
+        for wall in [false, true] {
+            let mut s = Side { share: Share { known: Vec::new(), unlocked: t.sides[1].share.unlocked.clone(), ..Share::default() }, doors: Fake(t.sides[1].doors.0.clone()), ..new_side() };
+            s.doors.0[0].wall = wall;
+            assert!(s.doors.0[0].over && s.doors.0[0].open > 0.8);
+            s.share.mission(true);
+            for i in 0..120 {
+                s.doors.0[0].step(16.0);
+                s.share.hand_over(100_000.0 + f64::from(i) * 16.0, &mut s.doors);
+            }
+            assert!(!s.doors.0[0].over && s.share.unlocked.is_empty() && s.share.ends.is_none_or(|e| e > 0.0));
+            assert_eq!(s.doors.0[0].open < 0.05, !wall, "shut first, unless something is in the way");
+        }
+        let s = &mut t.sides[1].share;
+        s.rest(1e9);
+        s.load();
+        assert_eq!(s.unlocked.len(), 1);
     }
 
     #[test]
@@ -1714,6 +1870,13 @@ mod tests {
         put(&mut r, 0xE4, 0);
         put(&mut r, 0x80, 0x100);
         assert!(r.give_back(&mark).is_none() && !r.may_unlock(), "the story had a word since");
+        put(&mut r, 0x34, CAN_FORCE | STUCK);
+        (put(&mut r, 0x80, STUCK), put(&mut r, 0x84, STUCK));
+        assert!(r.held() && r.story() && r.overruled() == 0 && r.hand_back(0.0, true).is_none());
+        (put(&mut r, 0x34, CAN_FORCE), put(&mut r, 0x40 + OVER * 8, LOCKED | STUCK));
+        assert!(!r.held() && r.look().is_some_and(|l| !l.locked) && r.overruled() == LOCKED | STUCK);
+        put(&mut r, 0xE4, 0x3800);
+        assert!(r.hand_back(0.0, false).is_none() && r.hand_back(0.5, false).is_some() && matches!(r.hand_back(0.0, true), Some(Act::Over([0, 0, 0x20_0001]))));
         assert!(with(ID, |_| panic!("no door here")).is_none());
     }
 
@@ -1867,7 +2030,7 @@ mod tests {
         t.sides[1].share.mission(false);
         let k = &t.sides[1].share.known[0];
         assert!(k.following.is_none() && k.telling.is_none() && k.differs(now));
-        assert!(t.door(1).orders == orders && t.door(1).locked());
+        assert!(t.door(1).orders == orders);
         t.sides[0].out = true;
         t.sides[1].me = off(-6.0);
         let all = [Player { id: 0, at: off(5.0), driving: false }];

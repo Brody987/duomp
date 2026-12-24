@@ -985,12 +985,12 @@ pub fn full_speed(on: bool) {
     crate::game::normal_speed();
 }
 
-pub fn friend(body: Option<usize>, gun: Option<usize>) -> bool {
-    let data = DATA.load(Relaxed);
-    if data == 0 {
+pub fn friend(who: crate::link::Id, body: Option<usize>, gun: Option<usize>) -> bool {
+    let (data, slot) = (DATA.load(Relaxed), usize::from(who));
+    if data == 0 || slot >= SLOTS {
         return false;
     }
-    write_slot(data, 0, body, gun);
+    write_slot(data, slot, body, gun);
     is_in(SHOW_GUNS) && is_in(HAS_ROUNDS)
 }
 
@@ -1002,6 +1002,10 @@ pub fn others(bodies: &[usize]) {
     for slot in 1..SLOTS {
         write_slot(data, slot, bodies.get(slot - 1).copied(), None);
     }
+}
+pub fn no_friends() {
+    others(&[]);
+    friend(0, None, None);
 }
 
 fn write_slot(data: usize, slot: usize, body: Option<usize>, gun: Option<usize>) {

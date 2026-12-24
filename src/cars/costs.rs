@@ -60,10 +60,10 @@ fn fleet(d: &mut Dice, moving: usize, standing: usize) -> Fleet {
         let pos = [way.cos() * far, way.sin() * far, 0.0];
         let id = i as u16 + 1;
         f.hear(Traffic { time: 1, cars: vec![Car { id, model: 5, pos, vel: v, ..Car::default() }] }, 0.0);
-        f.received = 0;
+        f.sources[0].received = 0;
         f.cars.get_mut(&id).unwrap().wheels = Wheels { entity: Some(pretend::add(car(pos, v))), model: 5, ..Wheels::default() };
     }
-    f.received = 1;
+    f.sources[0].received = 1;
     f
 }
 
@@ -72,12 +72,12 @@ fn hear_again(f: &mut Fleet, now: f64) {
         let t = state(s.wheels.entity.unwrap());
         (s.heard, s.car.pos) = (now, t.pos);
     }
-    f.heard = now;
+    f.sources[0].heard = now;
 }
 
 fn run(f: &mut Fleet, now: f64) {
     let (me, none) = (game::player().unwrap(), HashSet::new());
-    f.run(now, me, [0.0; 3], None, 0, true, u32::MAX, &none, &mut Bin::default(), false);
+    f.run(now, me, [0.0; 3], None, &[], true, u32::MAX, &none, &mut Bin::default(), None);
 }
 
 fn copies_cost() -> [(f32, u32); 2] {
@@ -110,7 +110,7 @@ fn swap_cost() -> (f32, u32, u32) {
         let now = pretend::time().unwrap().1;
         hear_again(&mut f, now);
         let copies: Vec<Entity> = f.copies().map(|c| c.1).collect();
-        o.run(now, true, [0.0; 3], None, &f, |e| copies.contains(&e));
+        o.run(now, &Sides::for_test(true, [0.0; 3]), &f, |e| copies.contains(&e));
     });
     (mean, most, o.away.len() as u32)
 }
@@ -215,7 +215,7 @@ fn a_copy_that_stands_is_let_be_but_moves_at_once_when_the_other_ones_does() {
         let now = pretend::time().unwrap().1;
         let s = f.cars.get_mut(&1).unwrap();
         (s.heard, s.car) = (now, to.unwrap_or(s.car.clone()));
-        f.heard = now;
+        f.sources[0].heard = now;
         pretend::asked();
         run(f, now);
         (pretend::often("GET_ENTITY_COORDS"), pretend::often("DOES_ENTITY_EXIST"), pretend::often("SET_ENTITY_VELOCITY"))

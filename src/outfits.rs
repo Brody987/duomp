@@ -368,11 +368,35 @@ impl Sync {
         extras: bool,
         log: &Log,
     ) -> Option<Vec<u8>> {
+        self.when_due(now, log, |s| s.step(now, me, target, testing, extras, log))
+    }
+
+    pub fn tell(&mut self, now: f64, me: Entity, log: &Log) -> Option<Vec<u8>> {
+        if now < self.next_read {
+            return None;
+        }
+        self.when_due(now, log, |s| {
+            s.open(log)?;
+            s.read_own(now, me, false, log)
+        })
+    }
+
+    pub fn dress(&mut self, now: f64, me: Entity, target: Option<Entity>, extras: bool, log: &Log) {
+        if self.remote.is_none() || target.is_none() && self.fit.target.is_none() {
+            return;
+        }
+        self.when_due(now, log, |s| {
+            s.open(log)?;
+            s.fit_on(now, me, target, extras, log).map(|()| None)
+        });
+    }
+
+    fn when_due(&mut self, now: f64, log: &Log, step: impl FnOnce(&mut Self) -> Result<Option<Vec<u8>>, &'static str>) -> Option<Vec<u8>> {
         if FAILED.load(Relaxed) || now < self.next_fit || !crate::turns::may(crate::turns::Job::Outfit) {
             return None;
         }
         self.next_fit = now + 250.0;
-        match self.step(now, me, target, testing, extras, log) {
+        match step(self) {
             Ok(packet) => packet,
             Err(reason) => {
                 FAILED.store(!cfg!(test), Relaxed);
@@ -392,6 +416,13 @@ impl Sync {
         extras: bool,
         log: &Log,
     ) -> Result<Option<Vec<u8>>, &'static str> {
+        self.open(log)?;
+        let packet = self.read_own(now, me, testing, log)?;
+        self.fit_on(now, me, target, extras, log)?;
+        Ok(packet)
+    }
+
+    fn open(&mut self, log: &Log) -> Result<(), &'static str> {
         if self.engine.is_none() {
             self.engine = Engine::open();
             self.engine
@@ -399,6 +430,10 @@ impl Sync {
                 .ok_or("requires Xbox 1.0.2.1, MSVC and both clothing commands")?;
             log("outfits: build and clothing commands checked");
         }
+        Ok(())
+    }
+
+    fn read_own(&mut self, now: f64, me: Entity, testing: bool, log: &Log) -> Result<Option<Vec<u8>>, &'static str> {
         let mut packet = None;
         if now >= self.next_read && game::alive(me) {
             self.next_read = now + 1000.0;
@@ -417,6 +452,10 @@ impl Sync {
                 }
             }
         }
+        Ok(packet)
+    }
+
+    fn fit_on(&mut self, now: f64, me: Entity, target: Option<Entity>, extras: bool, log: &Log) -> Result<(), &'static str> {
         if self.fit.target != target {
             self.fit = Fit {
                 target,
@@ -425,10 +464,10 @@ impl Sync {
             };
         }
         let Some(e) = target.filter(|&e| e != me) else {
-            return Ok(packet);
+            return Ok(());
         };
         let Some((_, at, want)) = &self.remote else {
-            return Ok(packet);
+            return Ok(());
         };
         let fit = &mut self.fit;
         if now - at > 5000.0
@@ -438,15 +477,15 @@ impl Sync {
             || game::in_vehicle(e)
             || game::model(e) != want.model
         {
-            return Ok(packet);
+            return Ok(());
         }
         if !game::still(e) {
             self.next_fit = now;
-            return Ok(packet);
+            return Ok(());
         }
         let engine = self.engine.as_ref().unwrap();
         let Some(have) = engine.read(e)? else {
-            return Ok(packet);
+            return Ok(());
         };
         let Some(change) = difference(want, &have, &fit.skip) else {
             if !fit.matched {
@@ -465,7 +504,7 @@ impl Sync {
             fit.attempts.clear();
             fit.pending = None;
             fit.after = now + 1500.0;
-            return Ok(packet);
+            return Ok(());
         };
         fit.matched = false;
         let (start, last) = match fit.pending {
@@ -476,11 +515,11 @@ impl Sync {
             log(&format!("outfits: {change:?} not confirmed, skipping"));
             fit.skip.push(change);
             fit.pending = None;
-            return Ok(packet);
+            return Ok(());
         }
         let request = now - last >= 1000.0;
         if game::player() != Some(me) || !game::alive(e) || game::model(e) != want.model {
-            return Ok(packet);
+            return Ok(());
         }
         let result = game::watched("outfit change", || engine.apply(e, change, request, extras), |r| *r > 0);
         match result.unwrap_or(-1) {
@@ -509,7 +548,7 @@ impl Sync {
             }
             _ => return Err("item loader or clothing command faulted"),
         }
-        Ok(packet)
+        Ok(())
     }
 }
 

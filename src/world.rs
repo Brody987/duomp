@@ -309,6 +309,9 @@ fn left_in(p: &Pool) -> Option<u32> {
 pub fn script_room() -> bool {
     left_in(&SCRIPT_THINGS).is_none_or(|n| n >= 48)
 }
+pub fn script_places() -> Option<u32> {
+    left_in(&SCRIPT_THINGS)
+}
 pub fn movements_left() -> Option<u32> {
     left_in(&MOVEMENTS)
 }

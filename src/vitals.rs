@@ -323,6 +323,16 @@ impl Stand {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Me {
+    dead: bool,
+    health: u16,
+    max: u16,
+}
+fn read_me(me: Entity) -> Me {
+    game::once("vitals", me, || Me { dead: game::dead(me), health: game::health(me), max: max_health(me) })
+}
+
 pub struct Vitals {
     talk: Exchange,
     mine: Life,
@@ -354,7 +364,8 @@ impl Vitals {
     pub fn outgoing(&mut self, now: f64, me: Option<Entity>, pvp: bool) -> Option<Vec<u8>> {
         self.mine.pvp = pvp;
         if let Some(me) = me {
-            self.see_me(game::dead(me), game::health(me), max_health(me));
+            let is = read_me(me);
+            self.see_me(is.dead, is.health, is.max);
         }
         if self.testing {
             self.talk.theirs = self.mine;
@@ -404,10 +415,10 @@ impl Vitals {
 
     pub fn run(&mut self, now: f64, me: Entity, character: Option<Entity>, friend: Option<&State>, shown: bool) {
         self.take_damage(now, me);
-        if self.pvp_on() && attacking(me) {
+        if self.pvp_on() && game::once("attacking", me, || attacking(me)) {
             self.attacked_at = now;
         }
-        if self.pvp_on() && let Some((car, _)) = game::ride(me).filter(|r| r.1 == game::DRIVER) {
+        if self.pvp_on() && let Some((car, _)) = game::once("ride", me, || game::ride(me)).filter(|r| r.1 == game::DRIVER) {
             self.drove = Some((car, now));
         }
         let Some(e) = character.filter(|e| game::alive(*e)) else {
@@ -487,6 +498,7 @@ impl Vitals {
         let health = game::health(me);
         if health > 0 && !game::dead(me) && !game::blind() {
             set_health(me, health.saturating_sub(damage));
+            game::once_more(me);
             self.hurt += u32::from(damage);
         }
     }
@@ -676,6 +688,36 @@ mod tests {
         let p = b.packet(UP);
         a.hear(0.0, &p, UP);
         (a, b)
+    }
+
+    #[test]
+    fn two_who_hit_this_player_in_one_frame_both_count() {
+        use crate::game::pretend::{self, Thing};
+        let _game = pretend::start();
+        game::ONCE_ON.set(true);
+        let me = pretend::add(Thing { hp: 130, most: 130, ..Thing::default() });
+        let mut all: Vec<Vitals> = (0..5).map(|_| Vitals::default()).collect();
+        for v in &mut all {
+            v.outgoing(10.0, Some(me), true);
+        }
+        assert!(all.iter().all(|v| v.mine.health == 130));
+        for (v, damage) in all.iter_mut().zip([30, 45, 0, 0, 5]) {
+            v.owed = (20.0, damage);
+        }
+        all.iter_mut().for_each(|v| v.run(20.0, me, None, None, false));
+        assert_eq!(game::health(me), 50);
+        for v in &mut all {
+            v.outgoing(20.0, Some(me), true);
+        }
+        assert!(all.iter().all(|v| v.mine.health == 50 && v.owed.1 == 0), "and each tells its own friend so");
+        let life: Vec<u16> = all.iter().map(|v| v.mine.life).collect();
+        for (hp, dead) in [(0, true), (130, false)] {
+            pretend::with(|w| { let t = w.all.get_mut(&me).unwrap(); (t.hp, t.dead) = (hp, dead) });
+            game::once_more(me);
+            all.iter_mut().for_each(|v| drop(v.outgoing(30.0, Some(me), true)));
+        }
+        assert!(all.iter().zip(life).all(|(v, l)| v.mine.life == l + 1));
+        game::ONCE_ON.set(false);
     }
 
     #[test]

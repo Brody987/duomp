@@ -125,10 +125,10 @@ impl Owned {
         self.lately.iter().any(|l| l.1.iter().any(|h| *h > SLIGHT))
     }
 
-    fn health(&mut self, now: f64, h: [f32; 3]) -> Vec<Order> {
+    fn health(&mut self, now: f64, h: [f32; 3], raised: bool) -> Vec<Order> {
         let was = self.is.health;
         let first = self.raw.is_none();
-        if !first && (h[0] - was[0] > 0.05 || h[1] - was[1] > 0.2) {
+        if !first && !raised && (h[0] - was[0] > 0.05 || h[1] - was[1] > 0.2) {
             self.repair();
             self.is.health = h;
             return Vec::new();
@@ -605,7 +605,13 @@ pub trait World {
     fn obey(&mut self, e: Entity, order: Order);
     fn drive(&mut self, e: Entity, pos: Place, rot: Place, vel: Place);
     fn kick(&mut self, e: Entity, vel: Place, spin: Place);
-    fn loose(&mut self, all: Vec<Entity>);
+    fn loose(&mut self, whose: u32, all: Vec<Entity>);
+    fn frame(&mut self) -> Option<u32> {
+        None
+    }
+    fn raised(&mut self, _: Entity) -> bool {
+        false
+    }
     fn note(&mut self, text: &str);
 }
 
@@ -682,8 +688,13 @@ const GIVES_MS: f64 = 300.0;
 impl Damage {
     pub fn stop(&mut self) {
         self.forget();
+        self.let_go();
         self.near.clear();
         self.out.clear();
+    }
+
+    pub fn let_go(&mut self) {
+        LOOSE.lock().unwrap_or_else(|e| e.into_inner()).retain(|l| l.0 != self.me);
     }
 
     fn forget(&mut self) {
@@ -767,7 +778,7 @@ impl Damage {
     }
 
     pub fn run(&mut self, w: &mut impl World, v: &View) -> Vec<Vec<u8>> {
-        self.frame = self.frame.wrapping_add(1);
+        self.frame = w.frame().unwrap_or_else(|| self.frame.wrapping_add(1));
         let mut say = Vec::new();
         self.look_after_own(w, v);
         self.take_hits(w, v);
@@ -801,7 +812,7 @@ impl Damage {
         } else {
             (w.health(e), None)
         };
-        for order in o.health(now, h) {
+        for order in o.health(now, h, w.raised(e)) {
             w.obey(e, order);
         }
         if let Some(p) = parts {
@@ -832,11 +843,12 @@ impl Damage {
         }
         if v.hosting && !v.traffic.is_empty() {
             let n = v.traffic.len();
+            let frame = self.frame as usize;
             for i in 0..2.min(n) {
-                self.turn = (self.turn + 1) % n;
+                let whole = i == 0 && frame.is_multiple_of(2);
+                self.turn = if whole { frame / 2 } else { frame.wrapping_mul(2) + i } % n;
                 let (id, e) = v.traffic[self.turn];
                 if w.alive(e) {
-                    let whole = i == 0 && self.frame.is_multiple_of(2);
                     self.inspect(w, now, id, e, whole);
                 }
             }
@@ -1007,7 +1019,7 @@ impl Damage {
                 }
             }
         }
-        w.loose(loose);
+        w.loose(self.me, loose);
         if self.frame % 2 == 1 {
             let next = self.near.iter_mut().filter(|n| n.blow.is_none()).min_by(|a, b| {
                 let rank = |n: &Near| n.looked + if now - n.touched < 700.0 { 0.0 } else { 400.0 };
@@ -1133,14 +1145,11 @@ fn shorten(v: Place, most: f32) -> Place {
     if l > most { v.map(|x| x * most / l) } else { v }
 }
 
-static LOOSE: Mutex<Vec<Entity>> = Mutex::new(Vec::new());
+static LOOSE: Mutex<Vec<(u32, Entity)>> = Mutex::new(Vec::new());
+static RAISED: Mutex<Vec<(Entity, Instant)>> = Mutex::new(Vec::new());
 
 pub fn loose(e: Entity) -> bool {
-    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).contains(&e)
-}
-
-pub fn let_go() {
-    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    LOOSE.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|l| l.1 == e)
 }
 
 pub struct Game {
@@ -1205,6 +1214,36 @@ fn order(name: &'static str, e: Entity, rest: &[u64]) {
     }
 }
 
+fn health_now(e: Entity) -> [f32; 3] {
+    let mut all = FULL.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() > 1000 {
+        all.retain(|k, _| game::alive(Entity { lo: k.0, hi: k.1 }));
+    }
+    let was = all.get(&(e.lo, e.hi)).copied();
+    let read: [f32; 3] = std::array::from_fn(|i| {
+        let (get, set) = HEALTH[i];
+        if game::exists(get) && game::exists(set) { unf(game::call(get, &[e.lo, e.hi])[0]) } else { f32::NAN }
+    });
+    let mut whole: [f32; 3] = std::array::from_fn(|i| full(was.map(|w| w[i]), read[i]));
+    if was.is_none() && read[TANK] < 0.01 || was.is_some_and(|w| w[TANK] == 0.0) {
+        whole[TANK] = 0.0;
+    }
+    all.insert((e.lo, e.hi), whole);
+    std::array::from_fn(|i| if whole[i] == 0.0 { 1.0 } else { left(read[i], whole[i]) })
+}
+fn parts_now(e: Entity) -> Parts {
+    let bits = |name, rest: &[u64], broken: bool| {
+        (0..PIECES).filter(|i| ask(name, e, &[&[u64::from(*i)], rest].concat()) == Some(broken)).fold(0, |b, i| b | 1 << i)
+    };
+    Parts {
+        health: game::once("a car's health", e, || health_now(e)),
+        doors: bits("_IS_VEHICLE_DOOR_BROKEN", &[], true),
+        tyres: bits("IS_VEHICLE_TYRE_BURST", &[0], true),
+        glass: if game::alive(e) && crate::cars::has_windows(e) && ask("IS_ENTITY_A_VEHICLE", e, &[]) == Some(true) { bits("IS_VEHICLE_WINDOW_INTACT", &[], false) } else { 0 },
+        fire: ask("IS_ENTITY_ON_FIRE", e, &[]) == Some(true),
+    }
+}
+
 impl World for Game {
     fn alive(&mut self, e: Entity) -> bool {
         game::alive(e)
@@ -1222,33 +1261,10 @@ impl World for Game {
         game::model(e)
     }
     fn health(&mut self, e: Entity) -> [f32; 3] {
-        let mut all = FULL.lock().unwrap_or_else(|e| e.into_inner());
-        if all.len() > 1000 {
-            all.retain(|k, _| game::alive(Entity { lo: k.0, hi: k.1 }));
-        }
-        let was = all.get(&(e.lo, e.hi)).copied();
-        let read: [f32; 3] = std::array::from_fn(|i| {
-            let (get, set) = HEALTH[i];
-            if game::exists(get) && game::exists(set) { unf(game::call(get, &[e.lo, e.hi])[0]) } else { f32::NAN }
-        });
-        let mut whole: [f32; 3] = std::array::from_fn(|i| full(was.map(|w| w[i]), read[i]));
-        if was.is_none() && read[TANK] < 0.01 || was.is_some_and(|w| w[TANK] == 0.0) {
-            whole[TANK] = 0.0;
-        }
-        all.insert((e.lo, e.hi), whole);
-        std::array::from_fn(|i| if whole[i] == 0.0 { 1.0 } else { left(read[i], whole[i]) })
+        game::once("a car's health", e, || health_now(e))
     }
     fn parts(&mut self, e: Entity) -> Parts {
-        let bits = |name, rest: &[u64], broken: bool| {
-            (0..PIECES).filter(|i| ask(name, e, &[&[u64::from(*i)], rest].concat()) == Some(broken)).fold(0, |b, i| b | 1 << i)
-        };
-        Parts {
-            health: self.health(e),
-            doors: bits("_IS_VEHICLE_DOOR_BROKEN", &[], true),
-            tyres: bits("IS_VEHICLE_TYRE_BURST", &[0], true),
-            glass: if game::alive(e) && crate::cars::has_windows(e) && ask("IS_ENTITY_A_VEHICLE", e, &[]) == Some(true) { bits("IS_VEHICLE_WINDOW_INTACT", &[], false) } else { 0 },
-            fire: ask("IS_ENTITY_ON_FIRE", e, &[]) == Some(true),
-        }
+        game::once("a car's parts", e, || parts_now(e))
     }
     fn touching(&mut self, a: Entity, b: Entity) -> bool {
         ask("IS_ENTITY_TOUCHING_ENTITY", a, &[b.lo, b.hi]) == Some(true)
@@ -1270,6 +1286,13 @@ impl World for Game {
         game::in_story(e)
     }
     fn obey(&mut self, e: Entity, o: Order) {
+        let before = matches!(o, Order::Health(..)).then(|| self.health(e));
+        game::once_more(e);
+        if let (Order::Health(i, v), Some(b)) = (&o, before)
+            && *v > b[*i] + 0.01
+        {
+            RAISED.lock().unwrap_or_else(|e| e.into_inner()).push((e, Instant::now()));
+        }
         match o {
             Order::Door(_) | Order::Tyre(_) | Order::Window(_) if crate::cars::air::flies(e) => {}
             Order::Health(i, v) => {
@@ -1301,8 +1324,18 @@ impl World for Game {
         game::push(e, vel);
         game::spin(e, spin);
     }
-    fn loose(&mut self, all: Vec<Entity>) {
-        *LOOSE.lock().unwrap_or_else(|e| e.into_inner()) = all;
+    fn loose(&mut self, whose: u32, all: Vec<Entity>) {
+        let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        loose.retain(|l| l.0 != whose);
+        loose.extend(all.into_iter().map(|e| (whose, e)));
+    }
+    fn frame(&mut self) -> Option<u32> {
+        Some(game::FRAME.load(std::sync::atomic::Ordering::Relaxed))
+    }
+    fn raised(&mut self, e: Entity) -> bool {
+        let mut all = RAISED.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|r| r.1.elapsed().as_millis() < 500);
+        all.iter().any(|r| r.0 == e)
     }
     fn note(&mut self, text: &str) {
         game::note(text);
@@ -1319,6 +1352,31 @@ mod tests {
         assert!([1, 2].into_iter().all(|from| d.know(from)) && !d.know(1), "a late packet of an old game");
         (d.stop(), d.parted());
         assert!(d.know(1));
+    }
+
+    #[test]
+    fn each_players_part_says_only_of_its_own_cars_that_they_are_loose() {
+        let (mut g, e) = (Game { fires: false }, |n: u64| Entity { lo: 0xDA0_0000 + n, hi: 9 });
+        g.loose(0xF001, vec![e(1), e(2)]);
+        g.loose(0xF002, vec![e(3)]);
+        assert!([1, 2, 3].iter().all(|n| loose(e(*n))));
+        g.loose(0xF002, Vec::new());
+        assert!(loose(e(1)) && !loose(e(3)));
+        let mut d = Damage { me: 0xF001, ..Damage::default() };
+        d.let_go();
+        assert!(!loose(e(1)));
+    }
+
+    #[test]
+    fn what_one_players_part_puts_back_is_no_repair_to_the_others() {
+        let mut o = Owned::new(car(1));
+        o.health(0.0, [1.0; 3], false);
+        o.pieces(0.0, Parts::default());
+        o.health(100.0, [0.5, 1.0, 1.0], false);
+        o.health(200.0, [0.75, 1.0, 1.0], true);
+        assert_eq!((o.repairs, o.is.health[0]), (0, 0.75));
+        o.health(5000.0, [1.0; 3], false);
+        assert_eq!(o.repairs, 1, "but a workshop's is");
     }
 
     const FRAME: f64 = 16.0;
@@ -1405,7 +1463,7 @@ mod tests {
             self.cars.get_mut(&e).unwrap().vel = vel;
             self.kicks += 1;
         }
-        fn loose(&mut self, all: Vec<Entity>) { self.loose = all; }
+        fn loose(&mut self, _: u32, all: Vec<Entity>) { self.loose = all; }
         fn note(&mut self, text: &str) { println!("{text}"); }
     }
 
@@ -1586,11 +1644,11 @@ mod tests {
     fn windows_the_game_cannot_see_are_not_broken() {
         let mut o = Owned::new(car(1));
         let p = |glass| Parts { glass, ..Parts::default() };
-        o.health(0.0, [1.0; 3]);
+        o.health(0.0, [1.0; 3], false);
         o.pieces(0.0, p(ALL));
         assert!(!o.worth(), "a motorbike");
         let mut o = Owned::new(car(1));
-        o.health(0.0, [1.0; 3]);
+        o.health(0.0, [1.0; 3], false);
         o.pieces(0.0, p(0b11_0000));
         assert!(!o.worth(), "it never had these two");
         o.pieces(1.0, p(ALL));
@@ -1606,18 +1664,18 @@ mod tests {
     fn one_crash_seen_by_both_games_counts_once_in_either_order() {
         let loss = Loss { health: [0.3, 0.0, 0.0], ..Loss::default() };
         let mut o = Owned::new(car(1));
-        o.health(0.0, [1.0; 3]);
+        o.health(0.0, [1.0; 3], false);
         o.pieces(0.0, Parts::default());
-        assert!(o.health(100.0, [0.8, 1.0, 1.0]).is_empty());
+        assert!(o.health(100.0, [0.8, 1.0, 1.0], false).is_empty());
         assert!(matches!(o.report(400.0, loss)[..], [Order::Health(0, h)] if (h - 0.7).abs() < 0.001));
         let mut o = Owned::new(car(1));
-        o.health(0.0, [1.0; 3]);
+        o.health(0.0, [1.0; 3], false);
         o.pieces(0.0, Parts::default());
         assert!(matches!(o.report(100.0, loss)[..], [Order::Health(0, h)] if (h - 0.7).abs() < 0.001));
-        assert!(matches!(o.health(300.0, [0.45, 1.0, 1.0])[..], [Order::Health(0, h)] if (h - 0.7).abs() < 0.001));
-        assert!(o.health(350.0, [0.7, 1.0, 1.0]).is_empty());
+        assert!(matches!(o.health(300.0, [0.45, 1.0, 1.0], false)[..], [Order::Health(0, h)] if (h - 0.7).abs() < 0.001));
+        assert!(o.health(350.0, [0.7, 1.0, 1.0], false).is_empty());
         assert_eq!(o.repairs, 0, "putting back is no repair");
-        assert!(o.health(5000.0, [0.5, 1.0, 1.0]).is_empty());
+        assert!(o.health(5000.0, [0.5, 1.0, 1.0], false).is_empty());
         assert!(matches!(o.report(9000.0, loss)[..], [Order::Health(0, h)] if (h - 0.2).abs() < 0.001));
         assert!(matches!(o.report(20_000.0, Loss { health: [1.0, 0.0, 0.0], ..loss })[..], [Order::Health(0, h)] if h == 0.0));
     }

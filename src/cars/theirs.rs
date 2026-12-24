@@ -238,12 +238,13 @@ fn is_out(out: &mut Option<f64>, theirs: bool, now: f64) -> bool {
     now - *out.get_or_insert(now) >= OUT_MS
 }
 
-pub fn after(now: f64, friend: Option<(Entity, i32)>, mine: Option<(Entity, i32)>) {
+pub fn after(now: f64, seats: &[(Entity, i32)], mine: Option<(Entity, i32)>) {
     let mut all = SHIELDED.lock().unwrap_or_else(|e| e.into_inner());
     all.retain(|s| game::alive(s.e));
     let mut one = None;
     for (i, s) in all.iter_mut().enumerate() {
-        let theirs = still_theirs(friend.filter(|f| f.0 == s.e).map(|f| f.1), mine == Some((s.e, DRIVER)));
+        let i_drive = mine == Some((s.e, DRIVER));
+        let theirs = seats.iter().any(|f| f.0 == s.e && still_theirs(Some(f.1), i_drive));
         if is_out(&mut s.out, theirs, now) && one.is_none() && s.look.may(now, 500.0) && game::still(s.e)
             && !super::air::aloft(s.e)
             && !about_to_blow(game::exists("IS_ENTITY_ON_FIRE") && game::yes(game::call("IS_ENTITY_ON_FIRE", &[s.e.lo, s.e.hi])), Game { fires: false }.health(s.e))

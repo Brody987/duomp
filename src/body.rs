@@ -1,6 +1,7 @@
 use crate::cars::{STANDS, aboard::airborne};
 use crate::exact::{Exact, Snap};
-use crate::game::{self, Created, Creating, Entity};
+use crate::game::{self, Created, Creating, Entity, Need, Refused};
+use crate::link::Id;
 use crate::moves::{Control, Moves, Player};
 use crate::motion::{CATCH_UP, LOST, Move, Route, decide_ahead, distance, stride, wrap};
 use crate::state::{self, State};
@@ -14,11 +15,19 @@ fn worth_making(range: f32, exact: bool, seat: bool) -> bool {
     range < if seat { NEAR } else { reach(exact, true) }
 }
 const UNSURE_MS: f64 = 3000.0;
+const PLAIN_MS: f64 = 15_000.0;
+const ANYONE_MS: f64 = 30_000.0;
+const UNSEEN_MS: f64 = 8000.0;
 const REST_MS: f64 = 300.0;
 
 #[derive(Default)]
 pub struct Body {
+    pub who: Id,
     pub another: bool,
+    missing: Option<f64>,
+    refused: Option<Refused>,
+    unknown_look: bool,
+    unseen: Option<(f64, &'static str)>,
     pub feedback: crate::exact::Feedback,
     pub entity: Option<Entity>,
     pub doing: &'static str,
@@ -162,23 +171,33 @@ fn on_their_feet(f: &State, m: &Moves, heard: bool) -> bool {
 }
 
 impl Body {
+    pub fn of(who: Id) -> Body {
+        Body { who, another: who > 1, exact: Exact::open(), ..Body::default() }
+    }
     pub fn of_another() -> Body {
         Body { another: true, ..Body::default() }
     }
 
+    pub fn unplaced(&self) {
+        crate::exact::unwant_of(self.entity);
+    }
+
     pub fn start_over(&mut self) -> Body {
+        self.unplaced();
         let mut old = std::mem::take(self);
         old.drop_making();
         self.jumps = old.jumps + u32::from(old.lost);
-        (self.exact, self.look, self.left, self.another) = (old.exact.take(), old.look, old.left, old.another);
+        (self.exact, self.look, self.left, self.another, self.who) = (old.exact.take(), old.look, old.left, old.another, old.who);
+        (self.missing, self.unseen) = (old.missing, old.unseen);
         old
     }
 
     pub fn drive(&mut self, now: f64, me: Entity, friend: Option<&State>, seat: Option<(Entity, i32)>, down: bool, m: &Moves, newest: Option<&State>) {
         if self.entity.is_some_and(|e| !game::alive(e)) {
-            crate::exact::unwant();
-            *self = Body { doing: "lost it, making it again", jumps: self.jumps, snaps: self.snaps, exact: self.exact.take(), look: self.look, left: self.left, another: self.another, ..Body::default() };
+            self.unplaced();
+            *self = Body { doing: "lost it, making it again", jumps: self.jumps, snaps: self.snaps, exact: self.exact.take(), look: self.look, left: self.left, another: self.another, who: self.who, ..Body::default() };
         }
+        self.watch_unseen(now, me, friend, seat);
         if let Some(c) = self.creating.take() {
             match c.poll() {
                 Created::Waiting if self.making_for.over(now) => {
@@ -186,9 +205,13 @@ impl Body {
                     (self.doing, self.retry_at) = ("it never came, trying again", now + 5000.0);
                 }
                 Created::Waiting => self.creating = Some(c),
-                Created::Failed => (self.doing, self.retry_at) = ("the game said no", now + 1000.0),
+                Created::Failed => (self.doing, self.refused, self.retry_at) = ("the game said no", Some(Refused::Failed), now + 1000.0),
                 Created::Done(e) => {
                     game::tame(e, me);
+                    if self.missing.take().is_some_and(|t| now - t > UNSEEN_MS) {
+                        game::note(&format!("body: player {} is here at last, after {} tries", self.who, self.tries));
+                    }
+                    (self.tries, self.refused) = (0, None);
                     (self.entity, self.hidden, self.settled, self.doing) = (Some(e), false, false, "created");
                     self.rest_until = now + REST_MS;
                 }
@@ -201,9 +224,7 @@ impl Body {
         if let Some(e) = self.entity
             && self.moves.scene(now, e, me, friend, m, ready)
         {
-            if self.exact.is_some() {
-                crate::exact::unwant();
-            }
+            self.unplaced();
             (self.walking, self.settled, self.go, self.behind, self.nudged) = (false, false, None, None, None);
             self.doing = self.moves.doing;
             self.lost |= self.moves.scene_stuck();
@@ -247,7 +268,7 @@ impl Body {
                 (self.lost, self.doing) = (true, "new look, making it again");
             }
             Some(_) if left => {
-                crate::exact::unwant();
+                self.unplaced();
                 (self.lost, self.doing) = (true, "left lying, making it again");
             }
             Some(e) => {
@@ -261,6 +282,45 @@ impl Body {
             None if worth_making(range, self.exact.is_some(), seat.is_some()) && now >= self.retry_at => self.create(now, f),
             None => {}
         }
+    }
+
+    fn watch_unseen(&mut self, now: f64, me: Entity, friend: Option<&State>, seat: Option<(Entity, i32)>) {
+        let why = friend.and_then(|f| {
+            let riding = f.flags & state::IN_VEHICLE != 0;
+            let range = distance(f.pos, game::position(me));
+            match () {
+                _ if range >= NEAR => None,
+                _ if self.entity.is_some() && (!self.hidden || riding && seat.is_some()) => None,
+                _ if riding && seat.is_none() => Some("in a car this game doesn't show"),
+                _ if range >= reach(self.exact.is_some(), true) => Some("too far away to be shown"),
+                _ if self.entity.is_some() => Some("out of sight here"),
+                _ => Some(""),
+            }
+        });
+        match (why, &mut self.unseen) {
+            (None, u) => *u = None,
+            (Some(why), Some(u)) => u.1 = why,
+            (Some(why), u) => *u = Some((now, why)),
+        }
+        if !(self.unseen.is_some_and(|u| u.1.is_empty()) || self.creating.is_some()) {
+            self.missing = None;
+        }
+    }
+
+    pub fn why_unseen(&self, now: f64) -> Option<String> {
+        let (_, why) = self.unseen.filter(|u| now - u.0 >= UNSEEN_MS)?;
+        if !why.is_empty() {
+            return Some(why.into());
+        }
+        let tries = format!("tried {} time{}", self.tries, if self.tries == 1 { "" } else { "s" });
+        Some(match self.refused {
+            Some(Refused::Failed) if game::blind() => "the game doesn't answer what has to be known first. Starting it again helps".into(),
+            Some(Refused::Failed) => format!("the game won't make them, {tries}"),
+            Some(Refused::Full) => "the game has no room left for another person. Fewer cars and people from other mods helps".into(),
+            Some(Refused::TooOften) => format!("made too often in a short time, waiting a moment, {tries}"),
+            None if self.unknown_look => format!("their character isn't in this game, someone else is made instead, {tries}"),
+            None => format!("still being made, {tries}"),
+        })
     }
 
     fn left_lying(&mut self, now: f64, e: Entity, f: &State, m: &Moves, heard: bool) -> bool {
@@ -285,7 +345,7 @@ impl Body {
     }
 
     pub fn swinging(&mut self) {
-        crate::exact::unwant();
+        self.unplaced();
         (self.walking, self.settled, self.doing, self.go) = (false, false, "swinging", None);
     }
 
@@ -299,17 +359,34 @@ impl Body {
     }
 
     fn create(&mut self, now: f64, f: &State) {
-        let model = if game::person_model(f.model) { f.model } else {
-            crate::arms::told("friend's look isn't in this game", &format!("{:016X}", f.model));
+        let waits = now - *self.missing.get_or_insert(now);
+        self.unknown_look = !game::person_model(f.model);
+        let model = if !self.unknown_look && waits < ANYONE_MS { f.model } else {
+            crate::arms::told("friend's look isn't in this game", &format!("{:016X}, unknown {}, waited {waits:.0} ms", f.model, self.unknown_look));
             game::JASON
         };
         game::load_model(model);
         self.making_for = Default::default();
         self.tries += 1;
         self.retry_at = now + if self.tries < 100 { 100.0 } else { 2000.0 };
-        let another = self.another;
-        self.creating = game::create_as(model, f.pos, f.heading, || (!another).then(|| crate::looks::friends(model)).flatten());
-        self.doing = "creating";
+        let who = self.who;
+        let look = || (waits < PLAIN_MS).then(|| crate::looks::friends(who, model)).flatten();
+        match game::create_if(model, f.pos, f.heading, look, Need::Player) {
+            Ok(c) => (self.creating, self.doing) = (Some(c), "creating"),
+            Err(why) => {
+                (self.refused, self.doing) = (Some(why), "the game may make nobody now");
+                self.retry_at = now + 500.0;
+            }
+        }
+    }
+
+    pub fn give_up(&mut self) -> Option<Entity> {
+        self.drop_making();
+        let e = self.entity.take();
+        if let Some(e) = e.filter(|e| game::alive(*e)) {
+            self.let_go(e);
+        }
+        e
     }
 
     fn let_go(&mut self, e: Entity) {
@@ -417,7 +494,7 @@ impl Body {
             (self.hidden, self.walking, self.settled, self.behind) = (hide, false, false, None);
         }
         if hide {
-            crate::exact::unwant();
+            self.unplaced();
             self.doing = if near { "hidden: in a vehicle" } else { "hidden: far away" };
             return;
         }
@@ -426,7 +503,7 @@ impl Body {
         // game fails in an order to walk or stand to one who falls (FasterMP, world.rs, can_take_task). One just out of
         // an aircraft is on the way down before that can be seen of its owner.
         if self.fall.on() || now < self.dropping && (game::in_air(e) || game::falling(e)) {
-            if game::down(e) { crate::exact::unwant() } else if let Some(x) = self.exact.as_ref() { x.want(e, f.pos, f.vel, here, &mut self.feedback) }
+            if game::down(e) { self.unplaced() } else if let Some(x) = self.exact.as_ref() { x.want(e, f.pos, f.vel, here, &mut self.feedback) }
             (self.walking, self.settled, self.doing, self.go, self.behind) = (false, false, "falling", None, None);
             return;
         }
@@ -450,7 +527,7 @@ impl Body {
             if !std::mem::replace(&mut self.far, true) {
                 self.moves.rest(e);
             }
-            if game::down(e) { crate::exact::unwant() } else if let Some(x) = self.exact.as_ref() { x.want(e, f.pos, f.vel, here, &mut self.feedback) }
+            if game::down(e) { self.unplaced() } else if let Some(x) = self.exact.as_ref() { x.want(e, f.pos, f.vel, here, &mut self.feedback) }
             (self.walking, self.settled, self.doing, self.go) = (false, false, "far away, only moved", None);
             return;
         }
@@ -545,12 +622,12 @@ impl Body {
             }
         };
         if game::down(e) {
-            crate::exact::unwant();
+            self.unplaced();
             (self.walking, self.settled, self.doing, self.go) = (false, false, "knocked over here", None);
             return;
         }
         if control != Control::Free {
-            if self.moves.hands_off { crate::exact::unwant() } else { place(self, f.pos, f.vel) }
+            if self.moves.hands_off { self.unplaced() } else { place(self, f.pos, f.vel) }
             (self.walking, self.settled, self.doing, self.go) = (false, false, self.moves.doing, None);
             return;
         }
@@ -614,7 +691,7 @@ impl Body {
             if let Some(to) = crate::motion::trim(here, f.pos, dt).filter(|_| !at_once) {
                 place(self, to, [0.0; 3]);
             } else if !at_once {
-                crate::exact::unwant();
+                self.unplaced();
             }
             self.mirror = (now, heading, f32::from(gait));
             (self.walking, self.settled, self.doing) = (true, false, "walking straight, mirrored");
@@ -692,20 +769,87 @@ fn wants_in(me: Entity, car: Entity) -> bool {
 
 fn unseen(e: Entity, on: bool) {
     game::show(e, !on);
-    if game::exists("FREEZE_ENTITY_POSITION") {
-        game::call("FREEZE_ENTITY_POSITION", &[e.lo, e.hi, on.into()]);
-    }
+    game::keep_there(e, on);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Body, Entity, Left, STANDS, Stops, Look, Stuck, on_their_feet, reach, worth_making};
+    use super::{Body, Entity, Refused, Left, STANDS, Stops, Look, Stuck, on_their_feet, reach, worth_making};
     use crate::game::pretend::{self, Thing};
     use crate::moves::{Action, Moves};
     use crate::state::{self, State};
 
     const LUCIA: u64 = 1;
     const JASON: u64 = 2;
+
+    #[test]
+    fn five_players_figures_are_made_and_one_made_again_leaves_the_others_alone() {
+        let _game = pretend::start();
+        let me = pretend::with(|w| w.me);
+        let mut all: Vec<(Body, State)> = (1..=5u8).map(|who| {
+            (Body { who, ..Body::of_another() }, State { model: 2000 + u64::from(who % 2), pos: [f32::from(who) * 3.0, 0.0, 0.0], health: 100, ..State::default() })
+        }).collect();
+        let go = |all: &mut Vec<(Body, State)>, ms: f64| {
+            for _ in 0..(ms / 16.0) as u32 {
+                pretend::step(16.0);
+                crate::game::new_frame();
+                let now = pretend::time().unwrap().1;
+                all.iter_mut().for_each(|(b, f)| b.drive(now, me, Some(f), None, false, &Moves::default(), Some(f)));
+                crate::game::held_calls();
+            }
+        };
+        go(&mut all, 3000.0);
+        let made: Vec<Entity> = all.iter().map(|b| b.0.entity.expect("made")).collect();
+        assert!(all.iter().all(|b| b.0.shown() && b.0.why_unseen(1e9).is_none()));
+        assert!(made.iter().enumerate().all(|(i, e)| !made[..i].contains(e)));
+        let old = all[2].0.start_over();
+        assert_eq!((old.entity, all[2].0.who, all[2].0.entity), (Some(made[2]), 3, None));
+        go(&mut all, 3000.0);
+        for (i, b) in all.iter().enumerate() {
+            assert_eq!(b.0.entity == Some(made[i]), i != 2);
+        }
+        assert_eq!(pretend::with(|w| w.odd.clone()), Default::default());
+    }
+
+    #[test]
+    fn why_a_player_near_by_is_not_seen_is_said_in_words_after_some_seconds() {
+        let _game = pretend::start();
+        let on_foot = State { model: 2000, pos: [5.0, 0.0, 0.0], health: 100, ..State::default() };
+        let why = |b: &Body| b.why_unseen(pretend::time().unwrap().1);
+        let mut b = Body { who: 3, ..Body::default() };
+        let rides = State { flags: state::IN_VEHICLE, ..on_foot.clone() };
+        frames(&mut b, &rides, None, 5000.0);
+        assert_eq!(why(&b), None, "not at once");
+        frames(&mut b, &rides, None, 5000.0);
+        assert!(why(&b).is_some_and(|w| w.contains("in a car")), "{:?}", why(&b));
+        frames(&mut b, &on_foot, None, 6000.0);
+        assert!(why(&b).is_none() && b.shown(), "{}", b.doing);
+        let mut b = Body { who: 3, ..Body::default() };
+        frames(&mut b, &State { pos: [180.0, 0.0, 0.0], ..on_foot.clone() }, None, 9000.0);
+        assert!(why(&b).is_some_and(|w| w.contains("too far")), "{:?}", why(&b));
+        frames(&mut b, &State { pos: [900.0, 0.0, 0.0], ..on_foot.clone() }, None, 9000.0);
+        assert_eq!(why(&b), None);
+        let mut b = Body { who: 3, unseen: Some((0.0, "")), tries: 4, ..Body::default() };
+        for (refused, says) in [(Refused::Full, "no room"), (Refused::TooOften, "too often"), (Refused::Failed, "won't make")] {
+            b.refused = Some(refused);
+            assert!(b.why_unseen(9000.0).is_some_and(|w| w.contains(says)));
+        }
+        (b.refused, b.unknown_look) = (None, true);
+        assert!(b.why_unseen(9000.0).is_some_and(|w| w.contains("isn't in this game") && w.contains("tried 4 times")));
+    }
+
+    #[test]
+    fn one_who_never_comes_is_made_plainly_and_at_last_as_someone_every_game_has() {
+        let _game = pretend::start();
+        let f = State { model: 2000, pos: [5.0, 0.0, 0.0], health: 100, ..State::default() };
+        for (waited, model) in [(0.0, 2000), (super::PLAIN_MS + 1000.0, 2000), (super::ANYONE_MS + 1000.0, crate::game::JASON)] {
+            let now = pretend::time().unwrap().1;
+            let mut b = Body { who: 2, missing: Some(now - waited), unseen: Some((now - waited, "")), ..Body::default() };
+            frames(&mut b, &f, None, 1000.0);
+            assert_eq!(crate::game::model(b.entity.expect("made")), model, "after {waited}");
+            assert!(b.missing.is_none() && b.tries == 0);
+        }
+    }
 
     fn pilot() -> (Body, Entity, Entity, State) {
         let car = pretend::add(Thing { car: true, model: 50, pos: [20.0, 0.0, 100.0], air: true, ..Thing::default() });

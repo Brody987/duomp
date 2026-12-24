@@ -57,6 +57,7 @@ struct Drive {
     early: u32,
     lost: u32,
     nowhere: HashMap<Entity, f64>,
+    fitting: HashMap<Entity, f64>,
 }
 
 impl Drive {
@@ -65,7 +66,7 @@ impl Drive {
         let car = pretend::add(Thing { car: true, model: 90, seats: std::array::from_fn(|i| if i == 0 { me } else { Entity::default() }), ..Thing::default() });
         let now = pretend::time().expect("a game").1;
         Drive { d: Dice(seed), now, me, car, way: 0.0, speed: 60.0, wants: 60.0, street: Vec::new(), next: 0, fleet: Fleet::default(), friend: FriendCar::default(), rides: vec![20, 21, 22], ride_ms: 7000.0, tow: Tow::default(), towed: 0.0, trailer: (0, 0), calm: now, bin: Bin::default(),
-            apart: false, quiet: false, silent: 0.0, in_copy: None, hits: 0, early: 0, lost: 0, nowhere: HashMap::new() }
+            apart: false, quiet: false, silent: 0.0, in_copy: None, hits: 0, early: 0, lost: 0, nowhere: HashMap::new(), fitting: HashMap::new() }
     }
 
     fn here(&self) -> [f32; 3] {
@@ -189,7 +190,7 @@ impl Drive {
             }
         }
         let loose = pretend::with(|w| w.all.iter().filter(|(_, t)| t.car && t.hit > now - 150.0).map(|(e, _)| *e).collect());
-        crate::damage::Game { fires: false }.loose(loose);
+        crate::damage::Game { fires: false }.loose(1, loose);
         pretend::with(|w| w.all.values_mut().filter(|t| t.hit > 0.0 && t.hit <= now).for_each(|t| (t.hit, t.pos[2], t.vel[2]) = (0.0, 0.0, 0.0)));
     }
 
@@ -200,9 +201,17 @@ impl Drive {
         let r = Ride { model, pos: at(here, self.way, if model == pretend::LORRY { 30.0 } else { 14.0 }, 3.5), rot: [0.0, 0.0, self.way], vel, seat: -1, yours: false, id: 0 };
         let seat = if self.now >= self.silent { self.friend.run(self.now, self.me, mine, &r, None, &self.bin) } else { None };
         self.friend.tidy(self.now, self.me, mine, false, &mut self.bin);
+        self.friend.repaint.spare().into_iter().chain(self.friend.entity().filter(|_| self.friend.repaint.veiled())).for_each(|e| _ = self.fitting.entry(e).or_insert(self.now));
+        let (look, now) = ((self.now / 9000.0) as u32, self.now);
+        let known = (look % 3 != 0).then_some(model);
+        let fitting = &self.fitting;
+        self.friend.repaint(now, self.me, mine, Some(&r), None, known, &|e| {
+            let there = fitting.get(&e).is_some_and(|t| now - t > 1000.0 && *t > f64::from(look) * 9000.0);
+            known.map(|_| crate::paint::Likeness { sum: look, off: Some(if there { 0 } else { 5 }), done: there, steady: true })
+        });
         self.fleet.gone.clear();
         self.pull(model, &r, seat.map(|s| s.0), ahead, drives);
-        self.fleet.run(self.now, self.me, ahead, Some(drives), 0, false, u32::MAX, &HashSet::new(), &mut self.bin, self.apart);
+        self.fleet.run(self.now, self.me, ahead, Some(drives), &[], false, u32::MAX, &HashSet::new(), &mut self.bin, self.apart.then(|| Sides::for_test(false, ahead)).as_ref());
         (0..3).for_each(|_| self.bin.empty(self.now));
         place_wanted();
         let now = self.now;
@@ -232,7 +241,7 @@ impl Drive {
             let p: Vec<u8> = [ground::TAG].into_iter().chain(crate::state::Message::Traffic(Traffic { time: self.now as u32, cars: vec![trailer] }).encode()).collect();
             assert!(self.tow.hear(self.now, &p));
         }
-        self.tow.run(self.now, self.me, ahead, Some(drives), lorry, false, u32::MAX, self.apart, &mut self.fleet, &mut self.friend, &HashSet::new(), &mut self.bin);
+        self.tow.run(self.now, self.me, ahead, Some(drives), lorry.as_slice(), false, u32::MAX, self.apart, &mut self.fleet, &mut [(0, &mut self.friend)], &HashSet::new(), &mut self.bin);
     }
 }
 
@@ -301,7 +310,7 @@ fn two_people_drive_about_for_minutes_and_nothing_is_done_that_crashed_the_game(
         for _ in 0..3000 {
             step(16.0);
             g.now += 16.0;
-            g.fleet.run(g.now, g.me, g.here(), None, 0, true, 0, &HashSet::new(), &mut g.bin, false);
+            g.fleet.run(g.now, g.me, g.here(), None, &[], true, 0, &HashSet::new(), &mut g.bin, None);
             g.friend.tidy(g.now, g.me, None, true, &mut g.bin);
             g.bin.empty(g.now);
         }

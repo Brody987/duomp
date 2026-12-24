@@ -18,6 +18,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::game::{self, Entity};
+use crate::link::Id;
 use crate::world;
 
 pub static ON: AtomicBool = AtomicBool::new(true);
@@ -403,27 +404,29 @@ impl Mine {
 }
 
 struct Friend {
+    who: Id,
     model: u32,
     key: u32,
     used: Vec<Instant>,
 }
-static FRIEND: Mutex<Option<Friend>> = Mutex::new(None);
+static FRIENDS: Mutex<Vec<Friend>> = Mutex::new(Vec::new());
 
-pub fn friend_is(k: &Keys) {
+pub fn friend_is(who: Id, k: &Keys) {
     let Some(k) = k.all.first() else { return };
-    let mut f = FRIEND.lock().unwrap_or_else(|e| e.into_inner());
-    if f.as_ref().is_none_or(|f| (f.model, f.key) != (k.model, k.key)) {
-        *f = Some(Friend { model: k.model, key: k.key, used: Vec::new() });
+    let mut all = FRIENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !all.iter().any(|f| (f.who, f.model, f.key) == (who, k.model, k.key)) {
+        all.retain(|f| f.who != who);
+        all.push(Friend { who, model: k.model, key: k.key, used: Vec::new() });
     }
 }
 
-pub fn forget_friend() {
-    *FRIEND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+pub fn forget_friend(who: Id) {
+    FRIENDS.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| f.who != who);
 }
 
-pub fn friends(model: u64) -> Option<[u32; 3]> {
-    let mut f = FRIEND.lock().unwrap_or_else(|e| e.into_inner());
-    let f = f.as_mut().filter(|f| f.model == model as u32)?;
+pub fn friends(who: Id, model: u64) -> Option<[u32; 3]> {
+    let mut all = FRIENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let f = all.iter_mut().find(|f| f.who == who && f.model == model as u32)?;
     f.used.retain(|t| t.elapsed().as_secs() < 60);
     if f.used.len() >= 2 {
         return None;
@@ -657,6 +660,21 @@ mod tests {
         h.hear(&keys(1, &[(3, MAN, 7), (4, MAN, 0)]), 1100.0);
         assert!(h.ready(3, MAN, 1100.0, 1100.0));
         assert!(h.ready(4, MAN, 1100.0, 1100.0) && !h.ready(5, MAN, 1100.0, 1100.0));
+    }
+
+    #[test]
+    fn each_players_look_is_their_own_and_goes_with_them() {
+        let keys = |model: u64, key| Keys { whose: PLAYER, time: 1, all: vec![Key { id: 1, model: model as u32, key }] };
+        friend_is(200, &keys(MAN, 7));
+        friend_is(201, &keys(MAN, 8));
+        let of = |who| FRIENDS.lock().unwrap().iter().filter(|f| f.who == who).map(|f| (f.model, f.key)).collect::<Vec<_>>();
+        assert_eq!((of(200), of(201)), (vec![(MAN as u32, 7)], vec![(MAN as u32, 8)]));
+        friend_is(200, &keys(99, 9));
+        assert_eq!((of(200), of(201)), (vec![(99, 9)], vec![(MAN as u32, 8)]));
+        forget_friend(200);
+        assert_eq!((of(200), of(201)), (vec![], vec![(MAN as u32, 8)]));
+        assert_eq!(friends(200, MAN), None);
+        forget_friend(201);
     }
 
     #[test]

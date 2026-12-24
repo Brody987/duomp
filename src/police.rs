@@ -5,7 +5,7 @@ pub const TAG: u8 = 14;
 const ON_FOOT: u8 = 0;
 const CARS: u8 = 1;
 const AIRCRAFT: u8 = 2;
-const HITS: u8 = 3;
+pub(crate) const HITS: u8 = 3;
 const USED: u8 = 4;
 
 pub enum Police {
@@ -450,5 +450,49 @@ mod tests {
         let h = Hits(vec![crate::people::Hit { id: 5, lost: 30, dead: true }]);
         let Some(Police::Hits(got)) = Police::decode(&Police::Hits(h).encode()) else { panic!() };
         assert_eq!((got.0[0].id, got.0[0].lost, got.0[0].dead), (5, 30, true));
+    }
+
+    #[test]
+    fn six_share_one_count_of_stars_whoever_gets_or_loses_them() {
+        for delay in [1usize, 4] {
+            let mut stars = [0u8; 6];
+            let mut host: [Shared; 5] = Default::default();
+            let mut friends: [Shared; 5] = Default::default();
+            let mut line = std::collections::VecDeque::from(vec![[0u8; 6]; delay]);
+            let (mut orders, mut given): (Vec<(u32, usize, Stars)>, u32) = (Vec::new(), 0);
+            let mut run = |stars: &mut [u8; 6], ms: u32, now: &mut u32| for _ in 0..ms / 50 {
+                *now += 50;
+                for (_, who, o) in orders.extract_if(.., |o| o.0 <= *now) {
+                    stars[who] = match o { Stars::Raise(n) => stars[who].max(n), Stars::Lower(n) => n };
+                }
+                line.push_back(*stars);
+                let heard = line.pop_front().unwrap();
+                if *now % 250 != 0 { continue }
+                for i in 0..5 {
+                    let o = host[i].step(f64::from(*now), true, stars[0], heard[i + 1], 6);
+                    orders.extend(o.map(|o| (*now + 300, 0, o)));
+                    let own = friends[i].step(f64::from(*now), false, stars[i + 1], heard[0], 6);
+                    orders.extend(own.map(|o| (*now + 300, i + 1, o)));
+                    given += u32::from(o.is_some()) + u32::from(own.is_some());
+                }
+            };
+            let mut now = 0;
+            for (who, n) in [(0, 2), (3, 4), (5, 5)] {
+                stars[who] = n;
+                run(&mut stars, 4000, &mut now);
+                assert_eq!(stars, [n; 6], "player {who} got {n}, delay {delay}");
+            }
+            stars[2] = 0;
+            run(&mut stars, 5000, &mut now);
+            assert_eq!(stars, [5; 6]);
+            stars[0] = 0;
+            run(&mut stars, 6000, &mut now);
+            assert_eq!(stars, [0; 6], "the host got away: all do");
+            (stars[1], stars[4]) = (1, 3);
+            run(&mut stars, 6000, &mut now);
+            assert_eq!(stars, [3; 6]);
+            run(&mut stars, 60_000, &mut now);
+            assert!(stars == [3; 6]);
+        }
     }
 }

@@ -670,6 +670,7 @@ impl Loading {
 #[derive(Default)]
 pub struct Player {
     pub real_gun: bool,
+    pub barred: bool,
     pub doing: &'static str,
     entity: Option<Entity>,
     show: Show,
@@ -705,7 +706,7 @@ fn scene_wanted(on: bool, friend: Option<&State>, m: &Moves) -> Option<scenes::W
 
 impl Player {
     pub fn scene(&mut self, now: f64, e: Entity, me: Entity, friend: Option<&State>, m: &Moves, settled: bool) -> bool {
-        let want = scene_wanted(SHARE_SCENES.load(Relaxed), friend, m);
+        let want = scene_wanted(SHARE_SCENES.load(Relaxed) && !self.barred, friend, m);
         (self.for_scene, self.taken) = (want.is_some(), false);
         if want.is_none() && self.scene_of.idle() {
             if SHARE_SCENES.load(Relaxed) && m.action == A::Scenario && !scenes::known(m.scenario) && now - self.why_at > 3000.0 {

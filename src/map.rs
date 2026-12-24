@@ -1,4 +1,5 @@
 use crate::game::{self, hash};
+use crate::link::Id;
 
 pub const TAG: u8 = 9;
 /// The table has no name for "set the waypoint", only the function itself. It takes x, y and z as three
@@ -42,12 +43,13 @@ impl Agreed {
         *self = Agreed { count: self.count + 1, mark };
     }
 
-    fn hear(&mut self, other: Agreed, hosting: bool) -> bool {
-        let newer = other.count > self.count || other.count == self.count && !hosting && apart(other.mark, self.mark);
-        if newer {
+    fn hear(&mut self, other: Agreed, leads: bool) -> bool {
+        let (newer, another) = (other.count > self.count, apart(other.mark, self.mark));
+        if newer || other.count == self.count && !leads && another {
             *self = other;
+            return another;
         }
-        newer
+        false
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -162,21 +164,24 @@ pub struct Map {
     blip_at: f64,
     refused: bool,
     agreed: Option<Agreed>,
-    heard: Option<Agreed>,
+    heard: Option<(Id, Agreed)>,
     sent_at: f64,
     own: Own,
 }
 
 impl Map {
-    pub fn hear(&mut self, p: &[u8]) -> bool {
+    pub fn hear(&mut self, from: Id, p: &[u8], rides: bool) -> bool {
         if p.first() != Some(&TAG) {
             return false;
         }
-        self.heard = Agreed::decode(p).or(self.heard);
+        if rides {
+            let better = |a: &Agreed| self.heard.is_none_or(|(id, h)| id == from || a.count > h.count || a.count == h.count && from < id);
+            self.heard = Agreed::decode(p).filter(better).map(|a| (from, a)).or(self.heard);
+        }
         true
     }
 
-    pub fn waypoint(&mut self, now: f64, together: bool, hosting: bool) -> (Option<Vec<u8>>, bool) {
+    pub fn waypoint(&mut self, now: f64, together: bool, me: Id) -> (Option<Vec<u8>>, bool) {
         if !together || !["IS_WAYPOINT_ACTIVE", "_GET_WAYPOINT_COORDS", "SET_WAYPOINT_OFF", SET_WAYPOINT].iter().all(|n| game::exists(n)) {
             (self.agreed, self.heard) = (None, None);
             return (None, false);
@@ -193,7 +198,7 @@ impl Map {
         if self.own.failed > failed {
             game::note(&format!("waypoint: the game has {here:.0?}, not the friend's {:.0?}: left alone{}", a.mark, if self.own.failed >= GIVE_UP { ", and none set any more" } else { "" }));
         }
-        let news = self.heard.take().is_some_and(|h| a.hear(h, hosting));
+        let news = self.heard.take().is_some_and(|(from, h)| a.hear(h, me < from));
         if news {
             self.own.news();
         }

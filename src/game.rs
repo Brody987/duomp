@@ -145,6 +145,10 @@ static BROKE: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
 static ANY_BROKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn broke(name: &'static str, how: &str) {
+    if let Some(n) = strike(name) {
+        note(&format!("{name} failed, time {n}: {how}. Asked again in a moment"));
+        return;
+    }
     {
         let mut all = BROKE.lock().unwrap_or_else(|e| e.into_inner());
         if all.contains(&name) {
@@ -160,6 +164,27 @@ pub fn broke(name: &'static str, how: &str) {
             all.1.push(off);
         }
     }
+}
+const STRIKES: u32 = 4;
+const STRUCK_MS: u128 = 1500;
+static STRUCK: std::sync::Mutex<Vec<(&str, u32, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+fn strike(name: &'static str) -> Option<u32> {
+    if !(MUST_KNOW.contains(&name) || name == MAKE || crate::world::must_know(name)) {
+        return None;
+    }
+    let n = strikes(&mut STRUCK.lock().unwrap_or_else(|e| e.into_inner()), name, std::time::Instant::now());
+    ANY_BROKE.store(true, std::sync::atomic::Ordering::Relaxed);
+    (n < STRIKES).then_some(n)
+}
+fn strikes(all: &mut Vec<(&'static str, u32, std::time::Instant)>, name: &'static str, now: std::time::Instant) -> u32 {
+    let before = all.iter().position(|s| s.0 == name).map(|i| all.swap_remove(i)).filter(|s| now.saturating_duration_since(s.2).as_secs() < 120);
+    let n = before.map_or(1, |s| s.1 + 1);
+    all.push((name, n, now));
+    n
+}
+fn struck(names: impl Fn(&str) -> bool) -> bool {
+    ANY_BROKE.load(std::sync::atomic::Ordering::Relaxed)
+        && STRUCK.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|s| names(s.0) && s.2.elapsed().as_millis() < STRUCK_MS)
 }
 pub fn is_broken(name: &str) -> bool {
     ANY_BROKE.load(std::sync::atomic::Ordering::Relaxed) && BROKE.lock().unwrap_or_else(|e| e.into_inner()).contains(&name)
@@ -209,7 +234,7 @@ fn any_broken(names: &[&str]) -> bool {
     ANY_BROKE.load(std::sync::atomic::Ordering::Relaxed) && names.iter().any(|n| is_broken(n))
 }
 pub fn blind() -> bool {
-    any_broken(&MUST_KNOW) || crate::world::blind()
+    any_broken(&MUST_KNOW) || crate::world::blind() || struck(|n| n != MAKE)
 }
 const TRIP: [&str; 5] = ["REQUEST_COLLISION_AT_COORD", "SET_FOCUS_POS_AND_VEL", "CLEAR_FOCUS", "GET_GROUND_Z_AND_NORMAL_FOR_3D_COORD", "FREEZE_ENTITY_POSITION"];
 pub fn teleport_off() -> bool {
@@ -457,6 +482,16 @@ fn when_still(of: Entity, name: &'static str, with: &[u64]) {
     }
 }
 
+const HOLD: &str = "FREEZE_ENTITY_POSITION";
+pub fn keep_there(e: Entity, on: bool) {
+    if exists(HOLD) {
+        when_still(e, HOLD, &[e.lo, e.hi, on.into()]);
+    }
+}
+fn patience(h: &Held) -> u128 {
+    if h.name == HOLD && h.with.get(2) == Some(&0) { 30_000 } else { HELD_MS }
+}
+
 fn seated(e: Entity) -> bool {
     entering(e).is_some() || ask("IS_ENTITY_A_PED", e, false) && in_vehicle(e)
 }
@@ -469,7 +504,7 @@ pub fn held_calls() {
     let mut blocked: Vec<Entity> = Vec::new();
     let mut go = Vec::new();
     held.retain(|h| {
-        if h.since.elapsed().as_millis() > HELD_MS || !alive(h.of) {
+        if h.since.elapsed().as_millis() > patience(h) || !alive(h.of) {
             WAITS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
@@ -1054,7 +1089,7 @@ pub fn put_away(car: Entity, on: bool) {
         in_and(car).into_iter().for_each(|e| visible(e, true));
     }
     call("SET_ENTITY_COLLISION", &[car.lo, car.hi, (!on).into(), 0, 0]);
-    tell("FREEZE_ENTITY_POSITION", &[car.lo, car.hi, on.into()]);
+    keep_there(car, on);
 }
 fn in_and(car: Entity) -> Vec<Entity> {
     everyone_in(car).into_iter().chain([car]).collect()
@@ -1062,11 +1097,11 @@ fn in_and(car: Entity) -> Vec<Entity> {
 pub fn set_aside(e: Entity, on: bool) {
     visible(e, !on);
     if on {
-        tell("FREEZE_ENTITY_POSITION", &[e.lo, e.hi, 1]);
+        keep_there(e, true);
         call("SET_ENTITY_COLLISION", &[e.lo, e.hi, 0, 0, 0]);
     } else {
         call("SET_ENTITY_COLLISION", &[e.lo, e.hi, 1, 0, 0]);
-        tell("FREEZE_ENTITY_POSITION", &[e.lo, e.hi, 0]);
+        keep_there(e, false);
     }
 }
 pub fn unseen(car: Entity) {
@@ -1126,6 +1161,34 @@ static DRAWN: std::sync::Mutex<Vec<Drawn>> = std::sync::Mutex::new(Vec::new());
 pub static BUSY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+type Once = std::collections::HashMap<(&'static str, Entity), Box<dyn std::any::Any>>;
+thread_local! {
+    static ONCE: std::cell::RefCell<(u32, Once)> = std::cell::RefCell::new((0, Once::new()));
+    #[cfg(test)]
+    pub static ONCE_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+pub fn once<T: Clone + 'static>(what: &'static str, e: Entity, read: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    if !ONCE_ON.get() {
+        return read();
+    }
+    let frame = FRAME.load(std::sync::atomic::Ordering::Relaxed);
+    let known = ONCE.with_borrow_mut(|o| {
+        if o.0 != frame {
+            (o.0, _) = (frame, o.1.clear());
+        }
+        o.1.get(&(what, e)).and_then(|v| v.downcast_ref::<T>().cloned())
+    });
+    known.unwrap_or_else(|| {
+        let v = read();
+        ONCE.with_borrow_mut(|o| o.1.insert((what, e), Box::new(v.clone())));
+        v
+    })
+}
+pub fn once_more(e: Entity) {
+    ONCE.with_borrow_mut(|o| o.1.retain(|k, _| k.1 != e));
+}
 
 pub fn new_frame() -> bool {
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -1336,6 +1399,24 @@ fn person_cells(model: u64, at: [f32; 3], heading: f32, look: [u32; 3]) -> [u64;
 
 #[track_caller]
 pub fn create_as(model: u64, at: [f32; 3], heading: f32, look: impl FnOnce() -> Option<[u32; 3]>) -> Option<Creating> {
+    create_if(model, at, heading, look, Need::Street).ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Need {
+    Street,
+    Player,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refused {
+    Failed,
+    Full,
+    TooOften,
+}
+
+#[track_caller]
+pub fn create_if(model: u64, at: [f32; 3], heading: f32, look: impl FnOnce() -> Option<[u32; 3]>, need: Need) -> Result<Creating, Refused> {
     // A hundred characters being made at once freezes the game (ReVIved-MP found the list it fills),
     // and the friend saw a hundred of themselves come in before their game froze (0.2.36). However it
     // comes about, no more than this many of one kind in ten seconds, and the log says who asked.
@@ -1343,38 +1424,46 @@ pub fn create_as(model: u64, at: [f32; 3], heading: f32, look: impl FnOnce() -> 
     static LATELY: std::sync::Mutex<Vec<(u64, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
     static TOLD: std::sync::Mutex<Vec<(u64, &'static std::panic::Location<'static>, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
     let caller = std::panic::Location::caller();
-    if !room_to_make(caller) || crate::world::movements_left().is_some_and(|n| n <= 60) {
-        return None;
+    room_to_make(caller, need)?;
+    if crate::world::movements_left().is_some_and(|n| n <= if need == Need::Player { 12 } else { 60 }) {
+        return Err(Refused::Full);
     }
     {
         let mut lately = LATELY.lock().unwrap_or_else(|e| e.into_inner());
         lately.retain(|l| l.1.elapsed().as_secs() < 10);
         let made = lately.iter().filter(|l| l.0 == model).count();
-        if made >= MOST {
+        if made >= if need == Need::Player { MOST * 2 } else { MOST } {
             let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
             told.retain(|t| t.2.elapsed().as_secs() < 10);
             if !told.iter().any(|t| t.0 == model && t.1 == caller) {
                 told.push((model, caller, std::time::Instant::now()));
                 note(&format!("characters: refused another {model:016X} from {}:{}, {made} made in ten seconds", caller.file(), caller.line()));
             }
-            return None;
+            return Err(Refused::TooOften);
         }
         lately.push((model, std::time::Instant::now()));
     }
-    ask_for(0x18247, model, person_cells(model, at, heading, look().unwrap_or_default()))
+    ask_for(0x18247, model, person_cells(model, at, heading, look().unwrap_or_default())).ok_or(Refused::Failed)
 }
 
 /// The game keeps a hundred half-made characters and a hundred half-made vehicles at most, and freezes
 /// past that (ReVIved-MP, a106). As ReVIved-MP does: nothing new while either list holds 60.
 const MOST_UNFINISHED: u32 = 60;
 #[track_caller]
-fn room_to_make(caller: &'static std::panic::Location<'static>) -> bool {
+fn room_to_make(caller: &'static std::panic::Location<'static>, need: Need) -> Result<(), Refused> {
     static TOLD: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    if blind() || is_broken(MAKE) || !crate::world::script_room() {
-        return false;
+    if blind() || is_broken(MAKE) {
+        return Err(Refused::Failed);
     }
-    let Some(l) = crate::world::unfinished() else { return true };
-    let full = l[1].0 >= MOST_UNFINISHED || l[2].0 >= MOST_UNFINISHED;
+    let (room, most) = match need {
+        Need::Street => (crate::world::script_room(), MOST_UNFINISHED),
+        Need::Player => (crate::world::script_places().is_none_or(|n| n >= 8), MOST_UNFINISHED + 25),
+    };
+    if !room {
+        return Err(Refused::Full);
+    }
+    let Some(l) = crate::world::unfinished() else { return Ok(()) };
+    let full = l[1].0 >= most || l[2].0 >= most;
     if full {
         let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
         if told.is_none_or(|t| t.elapsed().as_secs() >= 5) {
@@ -1382,7 +1471,7 @@ fn room_to_make(caller: &'static std::panic::Location<'static>) -> bool {
             note(&format!("making refused: the game has {} people and {} vehicles half made (from {}:{})", l[1].0, l[2].0, caller.file(), caller.line()));
         }
     }
-    !full
+    if full { Err(Refused::Full) } else { Ok(()) }
 }
 
 /// The cells of the hook's wrapper, which hands them on as they are: the first twelve are one piece of memory
@@ -1401,7 +1490,7 @@ fn vehicle_cells(model: u64, at: [f32; 3], heading: f32, preset: Option<u32>) ->
 
 #[track_caller]
 pub fn create_vehicle(model: u64, at: [f32; 3], heading: f32, preset: Option<u32>) -> Option<Creating> {
-    if !room_to_make(std::panic::Location::caller()) || crate::world::drawables_left().is_some_and(|n| n <= 20) {
+    if room_to_make(std::panic::Location::caller(), Need::Street).is_err() || crate::world::drawables_left().is_some_and(|n| n <= 20) {
         return None;
     }
     ask_for(0xFFFF_FF01, model, vehicle_cells(model, at, heading, preset))
@@ -1763,6 +1852,38 @@ mod tests {
         as_the_hook_does(&p, 0, 0);
         assert_eq!(FAULT.load(Relaxed), 0);
         ROUNDS.store(0, Relaxed);
+    }
+
+    #[test]
+    fn what_has_to_be_known_may_fail_a_few_times_and_not_for_ever() {
+        let t = std::time::Instant::now();
+        let at = |s: u64| t + std::time::Duration::from_secs(s);
+        let mut all = Vec::new();
+        assert_eq!([0, 1, 2].map(|s| strikes(&mut all, MUST_KNOW[0], at(s))), [1, 2, 3]);
+        assert_eq!(strikes(&mut all, MUST_KNOW[1], at(3)), 1, "each for itself");
+        assert_eq!(strikes(&mut all, MUST_KNOW[0], at(4)), STRIKES);
+        assert_eq!((strikes(&mut all, MUST_KNOW[0], at(400)), all.len()), (1, 2), "hours of play don't add up");
+        assert_eq!(strike("SOMETHING_ELSE"), None);
+    }
+
+    #[test]
+    fn what_is_read_once_a_frame_is_read_anew_in_the_next_and_after_a_change() {
+        let _one = pretend::start();
+        let e = |n: u64| Entity { lo: 0xABC_0000 + n, hi: 77 };
+        ONCE_ON.set(true);
+        let asked = std::cell::Cell::new(0);
+        let read = |n| once("a test", e(n), || { asked.set(asked.get() + 1); asked.get() });
+        let same = (0..50).any(|_| { let a = read(1); (0..4).all(|_| read(1) == a) });
+        assert!(same);
+        assert!(read(2) != read(1));
+        let before = read(1);
+        once_more(e(1));
+        assert!(read(1) > before);
+        let before = read(1);
+        FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(read(1) > before);
+        assert_eq!(once("another", e(1), || "text"), "text");
+        ONCE_ON.set(false);
     }
 
     #[test]

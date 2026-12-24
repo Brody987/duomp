@@ -510,11 +510,13 @@ struct Going {
     unseen: u32,
     looks: u32,
     at: f64,
+    began: f64,
+    whose: u32,
 }
 
 impl Going {
     fn new(blast: Blast, now: f64) -> Going {
-        Going { blast, unseen: 0, looks: 0, at: now }
+        Going { blast, unseen: 0, looks: 0, at: now, began: now, whose: 0 }
     }
 }
 
@@ -573,6 +575,26 @@ impl BlastPacket {
     }
 }
 
+struct Seen {
+    looked_at: f64,
+    there_at: f64,
+    here_last: bool,
+    whose: usize,
+    search: Option<Search>,
+    lost: [(u8, u128); 2],
+    going: Vec<Going>,
+    copies: Vec<Going>,
+    far: VecDeque<(Blast, f64)>,
+    embers: VecDeque<(Place, f64)>,
+    news: Vec<Blast>,
+}
+
+impl Default for Seen {
+    fn default() -> Seen {
+        Seen { looked_at: f64::MIN, there_at: f64::MIN, here_last: false, whose: 0, search: None, lost: [(0, 0); 2], going: Vec::new(), copies: Vec::new(), far: VecDeque::new(), embers: VecDeque::new(), news: Vec::new() }
+    }
+}
+
 pub struct Signals {
     me: u32,
     peer: u32,
@@ -594,23 +616,15 @@ pub struct Signals {
     glimpsed: f64,
     sirens: [Sirens; 2],
 
-    looked_at: f64,
-    there_at: f64,
-    here_last: bool,
-    search: Option<Search>,
-    lost: [(u8, u128); 2],
-    going: Vec<Going>,
-    copies: Vec<Going>,
+    seen: Seen,
     waiting: VecDeque<Waiting>,
-    next: u32,
+    came: u32,
     sent_at: f64,
     out_cap: Cap,
     got: u32,
     owe: bool,
     to_show: VecDeque<(Blast, f64)>,
-    far: VecDeque<(Blast, f64)>,
     in_cap: Cap,
-    embers: VecDeque<(Place, f64)>,
     last: Option<(&'static str, u8)>,
 }
 
@@ -619,14 +633,27 @@ impl Default for Signals {
         Signals {
             me: (RandomState::new().hash_one(Instant::now()) as u32).max(1),
             peer: 0, gone: VecDeque::new(), mine: None, presses: 0, number: 0, told: (u32::MAX, f64::MIN), theirs: None,
-            horn: Horn::default(), copy: None, again: 0, theirs_at: f64::MIN, own: None, steady: Steady::default(), blink: Blink::default(), copy_blink: Blink::default(), glimpsed: f64::MIN, sirens: Default::default(), looked_at: f64::MIN, there_at: f64::MIN, here_last: false, search: None, lost: [(0, 0); 2], going: Vec::new(), copies: Vec::new(),
-            waiting: VecDeque::new(), next: 1, sent_at: f64::MIN, out_cap: Cap::default(), got: 0, owe: false,
-            to_show: VecDeque::new(), far: VecDeque::new(), in_cap: Cap::default(), embers: VecDeque::new(), last: None,
+            horn: Horn::default(), copy: None, again: 0, theirs_at: f64::MIN, own: None, steady: Steady::default(), blink: Blink::default(), copy_blink: Blink::default(), glimpsed: f64::MIN, sirens: Default::default(), seen: Seen::default(),
+            waiting: VecDeque::new(), came: 0, sent_at: f64::MIN, out_cap: Cap::default(), got: 0, owe: false,
+            to_show: VecDeque::new(), in_cap: Cap::default(), last: None,
         }
     }
 }
 
+static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 impl Signals {
+    pub fn speaks_for(&mut self, own: &Signals) {
+        self.me = own.me;
+    }
+    pub fn say_again(&mut self) {
+        self.told.0 = 0;
+        self.sirens.iter_mut().filter(|s| !s.on.is_empty()).for_each(|s| s.told.0 = 0);
+    }
+    pub fn done(&self) -> bool {
+        self.copy.is_none() && self.sirens.iter().all(|s| s.lit.is_empty())
+    }
+
     pub fn dress(&mut self, car: Entity, chosen: Chosen) {
         let was = self.own.filter(|o| o.0 == car).map_or(Chosen::default(), |o| o.1);
         self.own = Some((car, chosen));
@@ -816,45 +843,95 @@ impl Signals {
     }
 
     pub fn look(&mut self, now: f64, me: Entity, friend: Option<Place>) {
+        self.look_around(now, me, friend.as_slice());
+        self.tell_own(now);
+    }
+    pub fn look_around(&mut self, now: f64, me: Entity, friends: &[Place]) {
+        let at = game::position(me);
+        let mut far: Vec<Place> = Vec::new();
+        for p in friends {
+            if distance(*p, at) > BESIDE && far.iter().all(|f| distance(*p, *f) > BESIDE) {
+                far.push(*p);
+            }
+        }
+        let friend = (!far.is_empty()).then(|| far[self.seen.whose % far.len()]);
+        let was = self.seen.there_at;
+        self.look_once(now, me, friend);
+        if self.seen.there_at != was {
+            self.seen.whose = self.seen.whose.wrapping_add(1);
+        }
+    }
+    pub fn new_blasts(&mut self) -> Vec<New> {
+        self.seen.news.drain(..).map(New).collect()
+    }
+    pub fn tell(&mut self, now: f64, all: &[New]) {
+        for New(b) in all {
+            if self.waiting.len() < MOST && self.out_cap.take(now) {
+                self.waiting.push_back(Waiting { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), blast: *b, at: now });
+                (self.came, self.sent_at, self.last) = (self.came + 1, f64::MIN, Some(("seen", b.kind)));
+            }
+        }
+    }
+    fn tell_own(&mut self, now: f64) {
+        let new = self.new_blasts();
+        self.tell(now, &new);
+    }
+    fn look_once(&mut self, now: f64, me: Entity, friend: Option<Place>) {
         if !game::exists("IS_EXPLOSION_IN_SPHERE") || !game::exists("IS_EXPLOSION_IN_AREA") {
             return;
         }
-        self.look_in(now, game::position(me), friend,
+        self.look_round(now, game::position(me), friend,
             |kind, at| yes(game::call("IS_EXPLOSION_IN_SPHERE", &[u64::from(kind as u32), xy(at), f(at[2]), f(REACH)])),
             |kind, a, b| yes(game::call("IS_EXPLOSION_IN_AREA", &[kind.into(), xy(a), f(a[2]), xy(b), f(b[2])])));
     }
 
+    #[cfg(test)]
     fn look_in(&mut self, now: f64, me: Place, friend: Option<Place>, near: impl Fn(i32, Place) -> bool, inside: impl FnMut(u8, Place, Place) -> bool) {
+        self.look_round(now, me, friend, near, inside);
+        self.tell_own(now);
+    }
+    fn look_round(&mut self, now: f64, me: Place, friend: Option<Place>, near: impl Fn(i32, Place) -> bool, inside: impl FnMut(u8, Place, Place) -> bool) {
         let mut asks = MOST_ASKS;
-        let mut search = match self.search.take() {
+        let mut search = match self.seen.search.take() {
             Some(s) => s,
             None => {
                 let Some(look) = self.turn(now, me, friend) else { return };
-                let (from, unsure) = self.lost[usize::from(look.but.is_some())];
-                let later = self.going.iter().chain(&self.copies).fold(unsure, |all, g| all | 1 << g.blast.kind);
+                let (from, unsure) = self.seen.lost[usize::from(look.but.is_some())];
+                let later = self.seen.going.iter().chain(&self.seen.copies).fold(unsure, |all, g| all | 1 << g.blast.kind);
                 Search::new(look, from, later, &mut asks, |kind| near(kind, look.at))
             }
         };
         if !search.go(&mut asks, inside) {
-            self.search = Some(search);
+            self.seen.search = Some(search);
             return;
         }
-        self.lost[usize::from(search.look.but.is_some())] = (search.next, search.unsure);
-        self.saw(now, search.look, &search.blasts, search.unsure);
+        self.seen.lost[usize::from(search.look.but.is_some())] = (search.next, search.unsure);
+        self.seen.saw(now, search.look, &search.blasts, search.unsure);
     }
 
     fn turn(&mut self, now: f64, me: Place, friend: Option<Place>) -> Option<Look> {
-        let here = now - self.looked_at >= LOOK_MS;
-        let there = friend.filter(|p| p.iter().all(|v| v.abs() <= 50_000.0) && distance(*p, me) > BESIDE && now - self.there_at >= THERE_MS);
-        if let Some(at) = there.filter(|_| !here || self.here_last) {
-            (self.there_at, self.here_last) = (now, false);
+        let here = now - self.seen.looked_at >= LOOK_MS;
+        let there = friend.filter(|p| p.iter().all(|v| v.abs() <= 50_000.0) && distance(*p, me) > BESIDE && now - self.seen.there_at >= THERE_MS);
+        if let Some(at) = there.filter(|_| !here || self.seen.here_last) {
+            (self.seen.there_at, self.seen.here_last) = (now, false);
             return Some(Look { at, but: Some(me), long: false });
         }
         here.then(|| {
-            (self.looked_at, self.here_last) = (now, true);
+            (self.seen.looked_at, self.seen.here_last) = (now, true);
             Look { at: me, but: None, long: false }
         })
     }
+    #[cfg(test)]
+    fn saw(&mut self, now: f64, look: Look, found: &[Blast], unsure: u128) {
+        self.seen.saw(now, look, found, unsure);
+        self.tell_own(now);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct New(Blast);
+
+impl Seen {
 
     fn saw(&mut self, now: f64, look: Look, found: &[Blast], unsure: u128) {
         for g in self.copies.iter_mut().chain(&mut self.going) {
@@ -880,26 +957,42 @@ impl Signals {
                 }
             } else if room(&mut self.going, now) {
                 self.going.push(Going::new(*b, now));
-                if self.waiting.len() < MOST && self.out_cap.take(now) {
-                    self.waiting.push_back(Waiting { id: self.next, blast: *b, at: now });
-                    (self.next, self.sent_at, self.last) = (self.next + 1, f64::MIN, Some(("seen", b.kind)));
+                if self.news.len() < MOST {
+                    self.news.push(*b);
                 }
             }
         }
         self.copies.retain(|c| c.unseen < COPY_GONE);
         self.going.retain(|g| g.unseen < GONE);
     }
+}
 
+impl Signals {
     pub fn run(&mut self, now: f64, me: Entity, hurts: bool) {
+        let mut seen = std::mem::take(&mut self.seen);
+        self.show_in(now, me, hurts, &mut seen);
+        self.seen = seen;
+        self.put_out(now, me, hurts);
+    }
+    pub fn show(&mut self, now: f64, me: Entity, hurts: bool, own: &mut Signals) {
+        self.show_in(now, me, hurts, &mut own.seen);
+    }
+    fn show_in(&mut self, now: f64, me: Entity, hurts: bool, seen: &mut Seen) {
         let at = game::position(me);
-        while let Some(b) = self.due(now, at) {
+        while let Some(b) = self.due_in(now, at, seen) {
             if game::exists("ADD_EXPLOSION") {
                 let args = [xy(b.pos), f(b.pos[2]), b.kind.into(), f(if hurts { 1.0 } else { 0.0 }), 1, 0, f(1.0)];
                 game::call("ADD_EXPLOSION", &args);
             }
         }
-        self.embers.retain(|e| now < e.1);
-        if !hurts && self.embers.iter().any(|e| distance(e.0, at) < 10.0) {
+    }
+    pub fn put_out(&mut self, now: f64, me: Entity, hurts: bool) {
+        self.seen.embers.retain(|e| now < e.1);
+        if self.seen.embers.is_empty() {
+            return;
+        }
+        let at = game::position(me);
+        if !hurts && self.seen.embers.iter().any(|e| distance(e.0, at) < 10.0) {
             let around = [xy(at), f(at[2]), f(2.5)];
             if game::exists("GET_NUMBER_OF_FIRES_IN_RANGE") && game::call("GET_NUMBER_OF_FIRES_IN_RANGE", &around)[0] as i32 > 0
                 && game::exists("STOP_FIRE_IN_RANGE")
@@ -912,23 +1005,31 @@ impl Signals {
         }
     }
 
+    #[cfg(test)]
     fn due(&mut self, now: f64, at: Place) -> Option<Blast> {
+        let mut seen = std::mem::take(&mut self.seen);
+        let b = self.due_in(now, at, &mut seen);
+        self.seen = seen;
+        b
+    }
+    fn due_in(&mut self, now: f64, at: Place, seen: &mut Seen) -> Option<Blast> {
         while let Some((b, when)) = self.to_show.pop_front() {
             let here = |g: &Going| g.blast.kind == b.kind && distance(g.blast.pos, b.pos) < ECHO;
             if distance(b.pos, at) > REACH {
-                if self.far.len() >= MOST {
-                    self.far.pop_front();
+                if seen.far.len() >= MOST {
+                    seen.far.pop_front();
                 }
-                self.far.push_back((b, now + THEIRS_MS));
+                seen.far.push_back((b, now + THEIRS_MS));
                 continue;
             }
-            if now - when > OLD_MS || self.going.iter().any(here) || !room(&mut self.copies, now) {
+            let twice = seen.copies.iter().any(|c| c.whose != self.peer && now - c.began < 1200.0 && here(c));
+            if now - when > OLD_MS || twice || seen.going.iter().any(here) || !room(&mut seen.copies, now) {
                 continue;
             }
-            self.copies.push(Going::new(b, now));
-            self.embers.push_back((b.pos, now + 30_000.0));
-            if self.embers.len() > MOST {
-                self.embers.pop_front();
+            seen.copies.push(Going { whose: self.peer, ..Going::new(b, now) });
+            seen.embers.push_back((b.pos, now + 30_000.0));
+            if seen.embers.len() > MOST {
+                seen.embers.pop_front();
             }
             self.last = Some(("shown", b.kind));
             return Some(b);
@@ -937,16 +1038,17 @@ impl Signals {
     }
 
     pub fn stop(&mut self) {
-        let (copies, embers, own) = (std::mem::take(&mut self.copies), std::mem::take(&mut self.embers), self.own);
+        let seen = std::mem::take(&mut self.seen);
+        let (seen, own) = (Seen { copies: seen.copies, embers: seen.embers, ..Seen::default() }, self.own);
         let (copy, theirs_at) = (self.copy, self.theirs_at);
         let sirens = std::mem::take(&mut self.sirens).map(|s| Sirens { lit: s.lit, ..Sirens::default() });
-        *self = Signals { copies, embers, own, copy, theirs_at, sirens, ..Signals::default() };
+        *self = Signals { seen, own, copy, theirs_at, sirens, ..Signals::default() };
     }
 
     pub fn status(&self) -> String {
         let last = self.last.map_or("none".into(), |(how, kind)| format!("{how} type {kind}"));
         let car = self.theirs.and_then(|t| t.0.lamps);
-        format!("explosions: here {}  copies {}  waiting {}  last {last}  friend's car {car:?}", self.going.len(), self.copies.len(), self.waiting.len())
+        format!("explosions: here {} of {}  copies {}  waiting {}  last {last}  friend's car {car:?}", self.seen.going.len(), self.came, self.seen.copies.len(), self.waiting.len())
     }
 }
 
@@ -993,12 +1095,73 @@ mod tests {
             self.world.retain(|w| now < w.1);
             if let Some(look) = self.s.turn(now, self.at, self.friend) {
                 let found: Vec<Blast> = self.world.iter().map(|w| w.0).filter(|b| distance(b.pos, look.at) < REACH).collect();
-                let before = self.s.next;
+                let before = self.s.came;
                 self.s.saw(now, look, &found, 0);
-                self.told += (self.s.next - before) as usize;
+                self.told += (self.s.came - before) as usize;
             }
             self.s.blast_packet(now).map(|p| p.encode())
         }
+    }
+
+    #[test]
+    fn of_several_each_hears_of_this_games_explosions_and_nobody_of_the_others() {
+        let mut own = Signals::default();
+        let mut each: Vec<Signals> = (0..3).map(|_| Signals::default()).collect();
+        each.iter_mut().for_each(|s| s.speaks_for(&own));
+        assert!(each.iter().all(|s| s.me == own.me));
+        let mut world: Vec<Blast> = Vec::new();
+        let frame = |now: f64, own: &mut Signals, each: &mut [Signals], world: &mut Vec<Blast>| {
+            for s in each.iter_mut() {
+                while let Some(b) = s.due_in(now, HERE, &mut own.seen) {
+                    world.push(b);
+                }
+            }
+            own.seen.saw(now, around(HERE), world, 0);
+            let new = own.new_blasts();
+            each.iter_mut().for_each(|s| s.tell(now, &new));
+        };
+        world.push(blast(5, 10.0));
+        frame(100.0, &mut own, &mut each, &mut world);
+        assert!(each.iter().all(|s| s.waiting.len() == 1));
+        each.iter_mut().for_each(|s| s.waiting.clear());
+        let told = BlastPacket { from: 77, to: 0, got: 0, blasts: vec![(1, 0, blast(9, 60.0))] };
+        assert!(each[0].hear(200.0, &told.encode()));
+        for i in 0..20 {
+            frame(200.0 + f64::from(i) * 66.0, &mut own, &mut each, &mut world);
+        }
+        assert_eq!(world.iter().filter(|b| b.kind == 9).count(), 1);
+        assert!(each.iter().all(|s| s.waiting.is_empty()), "an echo");
+        for (s, from) in [(0, 77), (1, 88)] {
+            let p = BlastPacket { from, to: 0, got: 0, blasts: vec![(2, 0, blast(12, 100.0 + s as f32))] };
+            each[s].hear(3000.0, &p.encode());
+        }
+        frame(3000.0, &mut own, &mut each, &mut world);
+        assert_eq!(world.iter().filter(|b| b.kind == 12).count(), 1);
+        each[0].hear(3100.0, &BlastPacket { from: 77, to: 0, got: 0, blasts: vec![(3, 0, blast(12, 100.0))] }.encode());
+        world.clear();
+        for i in 0..60 {
+            frame(3200.0 + f64::from(i) * 66.0, &mut own, &mut each, &mut world);
+            world.clear();
+        }
+        each[0].hear(8000.0, &BlastPacket { from: 77, to: 0, got: 0, blasts: vec![(4, 0, blast(12, 100.0))] }.encode());
+        frame(8000.0, &mut own, &mut each, &mut world);
+        assert_eq!(world.len(), 1);
+    }
+
+    #[test]
+    fn a_car_and_explosions_told_by_two_parts_are_one_run_of_the_mod() {
+        let (mut own, mut part, mut theirs) = (Signals::default(), Signals::default(), Signals::default());
+        part.speaks_for(&own);
+        let mut t = 0.0;
+        for i in 0..40 {
+            t += 50.0;
+            let lamps = Lamps { horn: i % 2 == 0, ..Lamps::default() };
+            own.outgoing(t, Some(lamps)).into_iter().for_each(|p| assert!(theirs.hear(t, &p)));
+            part.tell(t, &[New(blast(3, i as f32 * 20.0))]);
+            part.outgoing(t, None).into_iter().for_each(|p| assert!(theirs.hear(t, &p)));
+        }
+        assert!(theirs.gone.iter().all(|g| *g == 0), "never taken for a new start: {:?}", theirs.gone);
+        assert!(theirs.theirs.is_some() && !theirs.to_show.is_empty());
     }
 
     struct Luck(u32);
@@ -1097,7 +1260,7 @@ mod tests {
         for i in 1..GONE {
             looks.iter().for_each(|l| s.saw(f64::from(i) * 66.0, *l, &[], 0));
         }
-        assert_eq!(s.going.len(), 1);
+        assert_eq!(s.seen.going.len(), 1);
     }
 
     #[test]
@@ -1131,7 +1294,7 @@ mod tests {
             let look = s.turn(now, me, Some(HERE)).unwrap();
             s.saw(now, look, if look.but.is_some() { &[Blast { kind: 3, pos: HERE }] } else { &[] }, 0);
         }
-        assert!(s.waiting.is_empty() && s.next == 1 && s.copies.len() == 1);
+        assert!(s.waiting.is_empty() && s.came == 0 && s.seen.copies.len() == 1);
     }
 
     #[test]
@@ -1140,18 +1303,18 @@ mod tests {
         let mut s = Signals::default();
         for i in 0..5000 {
             s.saw(f64::from(i) * 66.0, around(HERE), &all, 0);
-            assert!(s.going.len() <= MOST_GOING && s.copies.len() <= MOST_GOING);
+            assert!(s.seen.going.len() <= MOST_GOING && s.seen.copies.len() <= MOST_GOING);
         }
-        assert_eq!(s.next - 1, A_SECOND as u32);
+        assert_eq!(s.came, A_SECOND as u32);
         let mut s = Signals::default();
         for i in 0..5000u16 {
             let now = f64::from(i) * 66.0;
             s.to_show.push_back((blast((i % 68) as u8, f32::from(i % 100) * 2.0), now));
             let _ = s.due(now, HERE);
-            let burning: Vec<Blast> = s.copies.iter().map(|c| c.blast).collect();
+            let burning: Vec<Blast> = s.seen.copies.iter().map(|c| c.blast).collect();
             s.saw(now, around(HERE), &burning, 0);
         }
-        assert!(s.next == 1 && s.copies.len() == MOST_GOING);
+        assert!(s.came == 0 && s.seen.copies.len() == MOST_GOING);
     }
 
     fn answers<'a>(all: &'a [Blast], asked: &'a std::cell::Cell<u32>) -> (impl Fn(i32, Place) -> bool + 'a, impl Fn(u8, Place, Place) -> bool + 'a) {
@@ -1169,9 +1332,9 @@ mod tests {
         let (mut s, asked) = (Signals::default(), std::cell::Cell::new(0));
         let (near, inside) = answers(&[], &asked);
         let looks = (0..600).filter(|i| {
-            let was = s.looked_at;
+            let was = s.seen.looked_at;
             s.look_in(f64::from(*i) * 16.0, HERE, None, &near, &inside);
-            s.looked_at != was
+            s.seen.looked_at != was
         }).count();
         assert!(looks > 100);
         assert_eq!(asked.get(), looks as u32);
@@ -1201,11 +1364,11 @@ mod tests {
                 if (12_000.0..12_330.0).contains(&now) {
                     all.push(blast(50, 60.0));
                 }
-                let (before, asked) = (s.next, std::cell::Cell::new(0));
+                let (before, asked) = (s.came, std::cell::Cell::new(0));
                 let (near, inside) = answers(&all, &asked);
                 s.look_in(now, HERE, None, &near, &inside);
                 assert!(asked.get() <= MOST_ASKS, "{}", asked.get());
-                long += u32::from(s.search.is_some());
+                long += u32::from(s.seen.search.is_some());
                 told.extend(s.waiting.iter().filter(|w| w.id >= before).map(|w| w.blast));
                 s.waiting.clear();
             }
@@ -1226,10 +1389,10 @@ mod tests {
             for i in 0..200 {
                 s.look_in(f64::from(i) * 16.0, HERE, friend, &near, &inside);
             }
-            assert!(fires.iter().all(|f| s.going.iter().any(|g| g.blast.kind == f.kind && distance(g.blast.pos, f.pos) < 0.3)), "{}", s.going.len());
+            assert!(fires.iter().all(|f| s.seen.going.iter().any(|g| g.blast.kind == f.kind && distance(g.blast.pos, f.pos) < 0.3)), "{}", s.seen.going.len());
         }
         let (mut s, asked) = (Signals::default(), std::cell::Cell::new(0));
-        s.here_last = true;
+        s.seen.here_last = true;
         let (near, inside) = answers(&fires, &asked);
         let at = [HERE[0] + 60.0, HERE[1], HERE[2]];
         let mut search = Search::new(s.turn(0.0, HERE, Some(at)).unwrap(), 0, 0, &mut u32::MAX.clone(), |k| near(k, at));
@@ -1242,11 +1405,11 @@ mod tests {
         let mut s = Signals::default();
         s.saw(0.0, long, &[blast(2, 0.0)], 0);
         s.saw(130.0, long, &[blast(2, 4.0)], 0);
-        assert_eq!(s.next - 1, 1);
+        assert_eq!(s.came, 1);
         s.saw(260.0, long, &[blast(2, 8.0), blast(2, 4.0)], 0);
         assert_eq!(s.waiting.iter().map(|w| w.blast).collect::<Vec<_>>(), [blast(2, 0.0), blast(2, 8.0)]);
         s.saw(330.0, around(HERE), &[blast(2, 4.0), blast(2, 8.0)], 0);
-        assert_eq!(s.next - 1, 2);
+        assert_eq!(s.came, 2);
     }
 
     #[test]
@@ -1273,10 +1436,10 @@ mod tests {
         s.saw(0.0, around(HERE), &[blast(5, 0.0)], 0);
         (1..100).for_each(|i| s.saw(f64::from(i) * 66.0, around(HERE), &[], 1 << 5));
         s.saw(6600.0, around(HERE), &[blast(5, 0.0)], 0);
-        assert_eq!(s.next, 2);
+        assert_eq!(s.came, 1);
         for bad in [f32::NAN, f32::INFINITY, 1e9] {
             assert_eq!(s.turn(1e6, HERE, Some([bad, 0.0, 0.0])).map(|l| l.at), Some(HERE));
-            s.looked_at = f64::MIN;
+            s.seen.looked_at = f64::MIN;
         }
     }
 
@@ -1349,7 +1512,7 @@ mod tests {
             let found = [blast(3, 1.5), blast(9, 2.0)];
             s.saw(f64::from(i) * 66.0, around(HERE), &found[..if i > 2 { 2 } else { 1 }], 0);
         }
-        assert!(s.waiting.is_empty() && s.going.is_empty());
+        assert!(s.waiting.is_empty() && s.seen.going.is_empty());
         let away = [HERE[0] + 900.0, HERE[1], HERE[2]];
         (1000..2000).for_each(|i| s.saw(f64::from(i) * 66.0, around(away), &[], 0));
         s.saw(2000.0 * 66.0, around(HERE), &[blast(3, 0.0), blast(9, 2.0)], 0);
@@ -1388,9 +1551,10 @@ mod tests {
         s.hear(3.0, &packet(6, 0, 0, 1..2));
         assert_eq!((s.to_show.len(), s.got, s.peer), (4, 1, 6));
         s.saw(4.0, around(HERE), &[blast(2, 0.0)], 0);
-        s.hear(5.0, &packet(6, s.me ^ 1, 9, 0..0));
+        let id = s.waiting[0].id;
+        s.hear(5.0, &packet(6, s.me ^ 1, id + 9, 0..0));
         assert_eq!(s.waiting.len(), 1);
-        s.hear(5.0, &packet(6, s.me, 1, 0..0));
+        s.hear(5.0, &packet(6, s.me, id, 0..0));
         assert!(s.waiting.is_empty());
         let before = s.me;
         s.stop();
@@ -1404,7 +1568,7 @@ mod tests {
             s.hear(f64::from(n), &packet(n + 7, 0, 0, 1..17));
             while s.due(f64::from(n), HERE).is_some() {}
         }
-        assert!(s.copies.len() <= 2 * A_SECOND as usize, "{}", s.copies.len());
+        assert!(s.seen.copies.len() <= 2 * A_SECOND as usize, "{}", s.seen.copies.len());
         let mut s = Signals::default();
         let old = BlastPacket { from: 1, to: 0, got: 0, blasts: vec![(1, 2500, blast(1, 0.0)), (2, 1500, blast(1, 0.0))] };
         s.hear(0.0, &old.encode());

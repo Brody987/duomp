@@ -1,14 +1,16 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::cars::Bin;
+use crate::cars::sides::{Hearers, PLAYERS, next_number};
+use crate::cars::{Bin, Listener};
 use crate::game::{self, Created, Creating, Entity};
+use crate::link::{HOST_ID, Id};
 use crate::looks;
 use crate::motion::{LOST, Move, decide, distance, wrap};
 use crate::state::State;
 
 pub const TAG: u8 = 5;
 const CROWD: u8 = 0;
-const HITS: u8 = 1;
+pub(crate) const HITS: u8 = 1;
 
 pub const MOST_PEOPLE: usize = 30;
 const MOST_SENT: usize = 75;
@@ -50,7 +52,10 @@ pub enum Act {
     Flee,
     Brawl,
     BrawlYou,
+    BrawlWith(Id),
 }
+
+const WITH: u32 = 0xFFFF_FF00;
 
 impl Act {
     fn pack(self) -> (u8, u32) {
@@ -64,10 +69,14 @@ impl Act {
             Act::Flee => (6, 0),
             Act::Brawl => (7, 0),
             Act::BrawlYou => (8, 0),
+            Act::BrawlWith(id) => (3, WITH | u32::from(id)),
         }
     }
 
     fn unpack(n: u8, kind: u32) -> Option<Act> {
+        if n == 3 && kind & WITH == WITH {
+            return Some(Act::BrawlWith(kind as Id));
+        }
         let all = [Act::Up, Act::Down, Act::Dead, Act::Scene(kind), Act::Cower, Act::Surrender, Act::Flee, Act::Brawl, Act::BrawlYou];
         all.get(n as usize).copied().filter(|a| a.pack().1 == kind && *a != Act::Scene(0))
     }
@@ -77,11 +86,11 @@ impl Act {
     }
 
     fn posed(self) -> bool {
-        matches!(self, Act::Scene(_) | Act::Cower | Act::Surrender | Act::Brawl | Act::BrawlYou)
+        matches!(self, Act::Scene(_) | Act::Cower | Act::Surrender | Act::Brawl | Act::BrawlYou | Act::BrawlWith(_))
     }
 
     fn fight(self) -> bool {
-        matches!(self, Act::Brawl | Act::BrawlYou)
+        matches!(self, Act::Brawl | Act::BrawlYou | Act::BrawlWith(_))
     }
 }
 
@@ -207,15 +216,16 @@ pub struct Sender {
     next: u16,
     pub police_only: bool,
     pub skip_police: bool,
-    pub held: [Option<Entity>; 2],
+    pub held: Vec<Entity>,
     pub sent: usize,
     pub hurt: u32,
     pub last_hit: String,
     pub acts: [u32; 9],
-    pub friend: Option<Entity>,
-    looked_at: f64,
+    pub friends: Vec<(Id, Entity)>,
+    pub me: Id,
+    hearers: Hearers,
     to_read: Vec<Entity>,
-    owed: Vec<(Hit, f64)>,
+    owed: Vec<(Hit, f64, Id)>,
     owed_pace: crate::cars::Every,
     pub left_out: [usize; 3],
     pub bodies: usize,
@@ -229,11 +239,11 @@ struct Known {
     pos: [f32; 3],
     vel: [f32; 3],
     at: f64,
-    sent: bool,
+    sent: u8,
     limp: bool,
     act: Act,
     asked_at: f64,
-    lost: u16,
+    lost: [u16; PLAYERS],
     dead: bool,
     fell: Option<[f32; 3]>,
     killed: (f64, u8),
@@ -248,81 +258,101 @@ impl Sender {
         self
     }
 
-    pub fn look(&mut self, now: f64, me: Entity, friend: [f32; 3], not: &[Entity], full: bool) -> Crowd {
-        if now - std::mem::replace(&mut self.looked_at, now) > 2000.0 {
+    pub fn look(&mut self, now: f64, me: Entity, friends: &[Listener], not: &[Entity], full: bool) -> Vec<(Id, Crowd)> {
+        let id = self.me;
+        self.ids.retain(|_, k| crate::cars::sides::is_from(k.id, id));
+        if self.hearers.news(now, friends) {
             self.ids.values_mut().for_each(|k| k.look.say_again());
         }
         let owed = &self.owed;
         self.ids.values_mut().filter(|k| k.fell.is_some() && !owed.iter().any(|o| o.0.dead && o.0.id == k.id)).for_each(|k| k.fell = None);
         let here = game::position(me);
-        let mut near = Vec::new();
+        let mut lists: Vec<Vec<(f32, Entity)>> = vec![Vec::new(); friends.len()];
         self.left_out = [0; 3];
         for e in game::peds() {
             if e == me || not.contains(&e) {
                 continue;
             }
-            let (was_sent, body, fell) = self.ids.get(&e).map_or((false, false, None), |k| (k.sent, k.dead || k.fell.is_some(), k.fell.filter(|_| !k.dead)));
+            let (was_sent, body, fell) = self.ids.get(&e).map_or((0, false, None), |k| (k.sent, k.dead || k.fell.is_some(), k.fell.filter(|_| !k.dead)));
             let pos = fell.unwrap_or_else(|| game::position(e));
-            let rank = rank(distance(pos, friend), distance(pos, here), was_sent);
-            let Some(rank) = rank.map(|r| if body { r / BODY } else { r }) else {
-                self.ids.get_mut(&e).into_iter().for_each(|k| k.sent = false);
+            let to_host = distance(pos, here);
+            let ranks: Vec<Option<f32>> = friends.iter().map(|f| rank(distance(pos, f.at), to_host, was_sent & Hearers::mask(f.id) != 0).map(|r| if body { r / BODY } else { r })).collect();
+            if ranks.iter().all(Option::is_none) {
+                self.ids.get_mut(&e).into_iter().for_each(|k| k.sent = 0);
                 continue;
-            };
-            let next = &mut self.next;
-            let k = self.ids.entry(e).or_insert_with(|| {
-                *next = next.wrapping_add(1).max(1);
-                Known { id: *next, model: game::model(e), human: game::human(e), pos, at: now, ..Known::default() }
-            });
+            }
+            if !self.ids.contains_key(&e) {
+                let ids = &self.ids;
+                let id = next_number(self.me, &mut self.next, |n| ids.values().any(|k| k.id == n));
+                self.ids.insert(e, Known { id, model: game::model(e), human: game::human(e), pos, at: now, ..Known::default() });
+            }
+            let k = self.ids.get_mut(&e).expect("just put there");
             k.step(pos, now);
-            k.sent = false;
+            k.sent = 0;
             let rides = k.human && game::in_vehicle(e);
             self.left_out[0] += usize::from(rides);
             self.left_out[1] += usize::from(!k.human);
             if k.human && k.model != 0 && !rides && (if self.police_only { game::police(e) } else { !self.skip_police || !game::police(e) }) {
-                near.push((rank, e));
+                lists.iter_mut().zip(ranks).for_each(|(l, r)| l.extend(r.map(|r| (r, e))));
             }
         }
         self.ids.retain(|_, k| now - k.at < GONE_MS);
-        self.left_out[2] = near.len().saturating_sub(MOST_SENT);
-        nearest(&mut near);
+        self.left_out[2] = lists.iter().map(|l| l.len().saturating_sub(MOST_SENT)).max().unwrap_or(0);
+        lists.iter_mut().for_each(nearest);
+        let mut near: Vec<(f32, Entity)> = lists.iter().flatten().copied().collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut seen = HashSet::new();
+        near.retain(|n| seen.insert(n.1));
         self.sent = near.len();
         self.ask(now, me, here, &near, full);
         self.to_read = near.iter().map(|n| n.1).collect();
-        let acts = &mut self.acts;
-        let held = self.held;
-        let bodies = &mut self.bodies;
-        *bodies = 0;
-        let people = near.into_iter().map(|(_, e)| {
-            let k = self.ids.get_mut(&e).expect("just seen");
-            k.sent = true;
-            let limp = game::limp(e);
-            let still = k.vel[0].hypot(k.vel[1]) < 0.3;
-            k.dead = game::dead(e);
-            let act = if k.dead || k.fell.is_some() {
-                *bodies += 1;
-                Act::Dead
-            } else if held.contains(&Some(e)) {
-                Act::Down
-            } else if limp && k.limp || still && game::knocked_out(e) {
-                Act::Down
-            } else if !still && matches!(k.act, Act::Scene(_)) {
-                Act::Up
-            } else {
-                k.act
-            };
-            k.limp = limp;
-            acts[act.pack().0 as usize] += 1;
-            Someone { id: k.id, model: k.model, pos: k.pos, vel: [k.vel[0], k.vel[1]], heading: game::heading(e), act }
-        });
-        Crowd { time: now as u32, people: people.collect() }
+        for (f, list) in friends.iter().zip(&lists) {
+            list.iter().for_each(|(_, e)| self.ids.get_mut(e).expect("just seen").sent |= Hearers::mask(f.id));
+        }
+        self.bodies = 0;
+        let told: HashMap<Entity, Someone> = near.into_iter().map(|(_, e)| (e, self.someone(e))).collect();
+        lists.into_iter().zip(friends).map(|(list, f)| {
+            let people = list.into_iter().map(|(_, e)| {
+                let s = told[&e].clone();
+                Someone { act: if s.act == Act::BrawlWith(f.id) { Act::BrawlYou } else { s.act }, ..s }
+            });
+            (f.id, Crowd { time: now as u32, people: people.collect() })
+        }).collect()
+    }
+
+    #[cfg(test)]
+    fn tell_one(&mut self, now: f64, me: Entity, friend: [f32; 3]) -> Crowd {
+        self.look(now, me, &[Listener { id: 1, at: friend, beside: true }], &[], true).remove(0).1
+    }
+
+    fn someone(&mut self, e: Entity) -> Someone {
+        let k = self.ids.get_mut(&e).expect("just seen");
+        let limp = game::limp(e);
+        let still = k.vel[0].hypot(k.vel[1]) < 0.3;
+        k.dead = game::dead(e);
+        let act = if k.dead || k.fell.is_some() {
+            self.bodies += 1;
+            Act::Dead
+        } else if self.held.contains(&e) {
+            Act::Down
+        } else if limp && k.limp || still && game::knocked_out(e) {
+            Act::Down
+        } else if !still && matches!(k.act, Act::Scene(_)) {
+            Act::Up
+        } else {
+            k.act
+        };
+        k.limp = limp;
+        self.acts[act.pack().0 as usize] += 1;
+        Someone { id: k.id, model: k.model, pos: k.pos, vel: [k.vel[0], k.vel[1]], heading: game::heading(e), act }
     }
 
     fn ask(&mut self, now: f64, me: Entity, here: [f32; 3], near: &[(f32, Entity)], full: bool) {
         let mut turn: Vec<(f64, Entity)> = near.iter().map(|(_, e)| (&self.ids[e], *e)).filter(|(k, _)| !k.dead).map(|(k, e)| (k.asked_at, e)).collect();
         turn.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, e) in turn.into_iter().take(if full { ASK_MOST } else { 0 }) {
+        for (_, e) in turn.into_iter().take(if full { ASK_MOST * near.len().div_ceil(MOST_SENT).clamp(1, 2) } else { 0 }) {
             let k = self.ids.get_mut(&e).expect("just seen");
-            (k.asked_at, k.act) = (now, if distance(k.pos, here) < ASK_AROUND { up_to(e, me, self.friend) } else { Act::Up });
+            (k.asked_at, k.act) = (now, if distance(k.pos, here) < ASK_AROUND { up_to(e, me, &self.friends) } else { Act::Up });
         }
     }
 
@@ -347,22 +377,25 @@ impl Sender {
 
     pub fn looks(&mut self, now: f64, whose: u8) -> Option<looks::Keys> {
         self.read_looks(now);
-        looks::tell(now, whose, self.ids.values_mut().filter(|k| k.sent).map(|k| (k.id, k.model, &mut k.look)))
+        looks::tell(now, whose, self.ids.values_mut().filter(|k| k.sent != 0).map(|k| (k.id, k.model, &mut k.look)))
     }
 
     pub fn id_of(&self, e: Entity) -> Option<u16> {
-        self.ids.get(&e).filter(|k| k.sent).map(|k| k.id)
+        self.ids.get(&e).filter(|k| k.sent != 0).map(|k| k.id)
     }
     pub fn with_id(&self, id: u16) -> Option<Entity> {
         self.ids.iter().find(|(_, k)| k.id == id).map(|(e, _)| *e)
     }
 
-    pub fn hit(&mut self, hits: &Hits, now: f64) {
+    pub fn hit(&mut self, from: Id, hits: &Hits, now: f64) {
+        if usize::from(from) >= PLAYERS {
+            return;
+        }
         for h in &hits.0 {
             let room = self.owed.len() < MOST_OWED && self.ids.values().any(|k| k.id == h.id);
-            match self.owed.iter_mut().find(|o| o.0.id == h.id) {
-                Some((o, at)) => (o.lost, o.dead, *at) = (o.lost.max(h.lost), o.dead || h.dead, now),
-                None if room => self.owed.push((*h, now)),
+            match self.owed.iter_mut().find(|o| o.0.id == h.id && o.2 == from) {
+                Some((o, at, _)) => (o.lost, o.dead, *at) = (o.lost.max(h.lost), o.dead || h.dead, now),
+                None if room => self.owed.push((*h, now, from)),
                 None => continue,
             }
             if h.dead
@@ -370,7 +403,7 @@ impl Sender {
                 && game::alive(*e) && !game::in_vehicle(*e)
             {
                 let story = game::in_story(*e);
-                crate::arms::told("killed by the friend", &format!("id {}, the story's {story}", h.id));
+                crate::arms::told("killed by the friend", &format!("id {}, by player {from}, the story's {story}", h.id));
                 (k.fell, k.killed) = ((!story).then_some(k.pos), (f64::MIN, 0));
             }
         }
@@ -385,9 +418,9 @@ impl Sender {
         }
         let here = game::position(me);
         let ids = &mut self.ids;
-        self.owed.retain(|(h, _)| ids.iter().find(|(_, k)| k.id == h.id).is_some_and(|(e, k)| h.dead && now - k.killed.0 < KILL_AGAIN_MS || game::alive(*e) && !game::dead(*e) && (h.dead || h.lost > k.lost)));
+        self.owed.retain(|(h, _, by)| ids.iter().find(|(_, k)| k.id == h.id).is_some_and(|(e, k)| h.dead && now - k.killed.0 < KILL_AGAIN_MS || game::alive(*e) && !game::dead(*e) && (h.dead || h.lost > k.lost[usize::from(*by)])));
         for i in 0..self.owed.len() {
-            let h = self.owed[i].0;
+            let (h, _, by) = self.owed[i];
             let Some((e, k)) = ids.iter_mut().find(|(_, k)| k.id == h.id) else { continue };
             if h.dead && now - k.killed.0 < KILL_AGAIN_MS {
                 continue;
@@ -405,7 +438,7 @@ impl Sender {
             if game::in_story(*e) || !game::hurtable(*e) || !game::still(*e) {
                 continue;
             }
-            let more = k.owes(h.lost);
+            let more = k.owes(by, h.lost);
             self.hurt += 1;
             let before = game::health(*e);
             if h.dead {
@@ -415,8 +448,9 @@ impl Sender {
                     return;
                 }
             } else {
-                let gap = self.friend.filter(|f| game::alive(*f)).map(|f| distance(game::position(f), game::position(*e)));
-                match self.friend.filter(|_| gap.is_some_and(|g| g < 40.0)) {
+                let friend = self.friends.iter().find(|f| f.0 == by).map(|f| f.1);
+                let gap = friend.filter(|f| game::alive(*f)).map(|f| distance(game::position(f), game::position(*e)));
+                match friend.filter(|_| gap.is_some_and(|g| g < 40.0)) {
                     Some(f) if !game::in_vehicle(f) => game::hurt_by(*e, more, f),
                     _ => game::hurt(*e, more),
                 }
@@ -438,14 +472,15 @@ impl Known {
         (self.pos, self.at) = (pos, now);
     }
 
-    fn owes(&mut self, lost: u16) -> u16 {
-        let more = lost.saturating_sub(self.lost);
-        self.lost += more;
+    fn owes(&mut self, by: Id, lost: u16) -> u16 {
+        let mine = &mut self.lost[usize::from(by)];
+        let more = lost.saturating_sub(*mine);
+        *mine += more;
         more
     }
 }
 
-fn up_to(e: Entity, me: Entity, friend: Option<Entity>) -> Act {
+fn up_to(e: Entity, me: Entity, friends: &[(Id, Entity)]) -> Act {
     if game::surrendering(e) {
         Act::Surrender
     } else if game::cowering(e) {
@@ -454,8 +489,8 @@ fn up_to(e: Entity, me: Entity, friend: Option<Entity>) -> Act {
         Act::Flee
     } else if game::brawling(e, me) {
         Act::Brawl
-    } else if friend.is_some_and(|f| game::brawling(e, f)) {
-        Act::BrawlYou
+    } else if let Some((id, _)) = friends.iter().find(|f| game::brawling(e, f.1)) {
+        Act::BrawlWith(*id)
     } else {
         match game::scene(e) {
             0 => Act::Up,
@@ -530,9 +565,11 @@ impl Posed {
     }
 }
 
-fn rival(act: Act, host: Option<Entity>, busy: bool, player: Entity) -> Option<Entity> {
+pub type Figures<'a> = &'a dyn Fn(Id) -> Option<Entity>;
+
+fn rival(act: Act, other: Option<Entity>, busy: bool, player: Entity) -> Option<Entity> {
     match act {
-        Act::Brawl => host.filter(|_| !busy),
+        Act::Brawl | Act::BrawlWith(_) => other.filter(|_| !busy),
         Act::BrawlYou => Some(player),
         _ => None,
     }
@@ -566,23 +603,27 @@ impl Health {
 }
 
 #[derive(Default)]
-struct Reports(HashMap<u16, (Hit, u8, f64)>);
+struct Reports(HashMap<u16, (Id, Hit, u8, f64)>);
 
 impl Reports {
-    fn add(&mut self, h: Hit) {
-        self.0.insert(h.id, (h, REPEATS, 0.0));
+    fn add(&mut self, to: Id, h: Hit) {
+        self.0.insert(h.id, (to, h, REPEATS, 0.0));
     }
 
-    fn due(&mut self, now: f64) -> Option<Hits> {
-        let mut out = Vec::new();
-        self.0.retain(|_, (h, left, next)| {
-            if now >= *next && out.len() < MOST_PEOPLE {
-                out.push(*h);
+    fn due(&mut self, now: f64) -> Vec<(Id, Hits)> {
+        let mut out: Vec<(Id, Hits)> = Vec::new();
+        self.0.retain(|_, (to, h, left, next)| {
+            let i = out.iter().position(|o| o.0 == *to).unwrap_or(out.len());
+            if now >= *next && out.get(i).is_none_or(|o| o.1.0.len() < MOST_PEOPLE) {
+                if i == out.len() {
+                    out.push((*to, Hits::default()));
+                }
+                out[i].1.0.push(*h);
                 (*left, *next) = (*left - 1, now + 600.0);
             }
             *left > 0
         });
-        (!out.is_empty()).then_some(Hits(out))
+        out
     }
 }
 
@@ -608,6 +649,7 @@ struct Lie {
 }
 
 struct Shown {
+    from: Id,
     lost: bool,
     who: Someone,
     heard: f64,
@@ -678,12 +720,11 @@ fn on_over(age: f64, far: f32, seen: bool) -> bool {
 #[derive(Default)]
 pub struct Walkers {
     people: HashMap<u16, Shown>,
-    pub held: [Option<Entity>; 2],
+    pub held: Vec<Entity>,
     on: Vec<On>,
     on_look: crate::cars::Every,
     on_pace: crate::cars::Every,
-    time: u32,
-    heard: f64,
+    sources: [Source; PLAYERS],
     pace: crate::cars::Pace,
     fells: crate::cars::Every,
     next_at: f64,
@@ -695,7 +736,14 @@ pub struct Walkers {
     pub keep_own: bool,
     pub keep_police: bool,
     pub quiet: bool,
+    pub silent: u8,
     ran: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Source {
+    time: u32,
+    heard: f64,
     spoke: f64,
 }
 
@@ -705,7 +753,8 @@ impl Walkers {
         self
     }
 
-    pub fn hear(&mut self, mut c: Crowd, now: f64, full: bool) {
+    pub fn hear_from(&mut self, from: Id, mut c: Crowd, now: f64, full: bool) {
+        let Some(source) = self.sources.get_mut(usize::from(from)) else { return };
         if !full {
             for w in &mut c.people {
                 w.act = match w.act {
@@ -715,18 +764,18 @@ impl Walkers {
                 };
             }
         }
-        if c.time <= self.time && self.time - c.time < 5000 {
+        if c.time <= source.time && source.time - c.time < 5000 {
             return;
         }
-        (self.time, self.heard, self.spoke) = (c.time, now, now);
+        *source = Source { time: c.time, heard: now, spoke: now };
         for who in c.people {
             let room = self.people.len() < MOST_KNOWN;
             match self.people.get_mut(&who.id) {
-                Some(s) if s.who.model == who.model => (s.who, s.heard) = (who, now),
+                Some(s) if s.from == from && s.who.model == who.model => (s.who, s.heard) = (who, now),
                 Some(_) => {}
                 None if !room => {}
                 None => {
-                    self.people.insert(who.id, Shown::new(who, now));
+                    self.people.insert(who.id, Shown::new(from, who, now));
                 }
             }
         }
@@ -737,15 +786,16 @@ impl Walkers {
     }
 
     pub fn active(&self, now: f64) -> bool {
-        self.time != 0 && now - self.heard < FORGET_MS
+        self.sources.iter().any(|s| s.time != 0 && now - s.heard < FORGET_MS)
     }
 
     pub fn held_up(&self, now: f64) -> bool {
-        self.time != 0 && (700.0..HELD_UP_MS).contains(&(now - self.spoke))
+        let s = self.sources[usize::from(HOST_ID)];
+        s.time != 0 && (700.0..HELD_UP_MS).contains(&(now - s.spoke))
     }
 
     pub fn slept(&mut self, ms: f64) {
-        self.heard += ms;
+        self.sources.iter_mut().for_each(|s| s.heard += ms);
         self.people.values_mut().for_each(|s| s.heard += ms);
     }
 
@@ -766,27 +816,32 @@ impl Walkers {
         self.making.iter().filter(|m| now - m.since < SLOW_MS).count() >= 2 || self.making.len() > MOST_SLOW
     }
 
-    pub fn hits(&mut self, now: f64) -> Option<Hits> {
+    pub fn hits(&mut self, now: f64) -> Vec<(Id, Hits)> {
         self.reports.due(now)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn run(&mut self, now: f64, me: Entity, ahead: [f32; 3], host: Option<Entity>, not: &[Entity], wait: bool, bin: &mut Bin) {
+    pub fn run(&mut self, now: f64, me: Entity, ahead: [f32; 3], figures: Figures, not: &[Entity], wait: bool, bin: &mut Bin) {
         let here = game::position(me);
         let since = now - std::mem::replace(&mut self.ran, now);
         if self.quiet {
             self.slept(since.clamp(0.0, 250.0));
             self.people.values_mut().for_each(|s| s.who.vel = [0.0; 2]);
+        } else if self.silent != 0 {
+            for s in self.people.values_mut().filter(|s| self.silent & Hearers::mask(s.from) != 0) {
+                s.heard += since.clamp(0.0, 250.0);
+                s.who.vel = [0.0; 2];
+            }
         }
         self.walk_on(now, here, bin);
         self.collect(now, bin);
         for s in self.people.values_mut() {
             s.come_out(now);
-            if s.entity.is_some() && self.held.contains(&s.entity) {
+            if s.entity.is_some_and(|e| self.held.contains(&e)) {
                 continue;
             }
-            if s.drive(now, me, here, host, &mut self.fells, bin) {
-                self.reports.add(Hit { id: s.who.id, lost: s.health.lost, dead: s.health.dead });
+            if s.drive(now, me, here, figures, &mut self.fells, bin) {
+                self.reports.add(s.from, Hit { id: s.who.id, lost: s.health.lost, dead: s.health.dead });
             }
             if std::mem::take(&mut s.lost)
                 && let Some(e) = s.entity.take()
@@ -806,8 +861,9 @@ impl Walkers {
             }
         }
         let made = |e| self.people.values().any(|s| s.entity == Some(e)) || self.on.iter().any(|o| o.entity == e);
+        let others: Vec<Entity> = (0..PLAYERS as Id).filter_map(figures).collect();
         let (keep, police) = (self.keep_own, self.keep_police);
-        self.own.run(now, active && !keep, here, |e| e == me || host == Some(e) || not.contains(&e) || made(e) || police && game::police(e));
+        self.own.run(now, active && !keep, here, |e| e == me || others.contains(&e) || not.contains(&e) || made(e) || police && game::police(e));
     }
 
     fn check_look(&mut self, now: f64) {
@@ -998,8 +1054,9 @@ impl Shown {
         }
     }
 
-    fn new(who: Someone, now: f64) -> Shown {
+    fn new(from: Id, who: Someone, now: f64) -> Shown {
         Shown {
+            from,
             who,
             heard: now,
             since: now,
@@ -1035,7 +1092,7 @@ impl Shown {
         self.health.start_over();
     }
 
-    fn drive(&mut self, now: f64, player: Entity, me: [f32; 3], host: Option<Entity>, fells: &mut crate::cars::Every, bin: &mut Bin) -> bool {
+    fn drive(&mut self, now: f64, player: Entity, me: [f32; 3], figures: Figures, fells: &mut crate::cars::Every, bin: &mut Bin) -> bool {
         let Some(e) = self.entity else { return false };
         if distance(self.who.pos, me) > CLOSE && now - self.moved_at < 50.0 {
             return false;
@@ -1086,7 +1143,7 @@ impl Shown {
             return news;
         }
         self.wrong_since = None;
-        if self.pose(now, e, player, here, me, host) {
+        if self.pose(now, e, player, here, me, figures) {
             self.doing = Doing::Posing;
             return news;
         }
@@ -1158,7 +1215,7 @@ impl Shown {
         game::push(e, gap.map(|g| g / off * speed));
     }
 
-    fn pose(&mut self, now: f64, e: Entity, player: Entity, here: [f32; 3], me: [f32; 3], host: Option<Entity>) -> bool {
+    fn pose(&mut self, now: f64, e: Entity, player: Entity, here: [f32; 3], me: [f32; 3], figures: Figures) -> bool {
         let w = &self.who;
         let off = distance(here, w.pos);
         let speed = w.vel[0].hypot(w.vel[1]);
@@ -1185,11 +1242,16 @@ impl Shown {
             }
             p.ending = None;
         }
-        let busy = wanted == Act::Brawl && host.is_some_and(game::scene_has);
+        let other = match wanted {
+            Act::Brawl => figures(self.from),
+            Act::BrawlWith(id) => figures(id),
+            _ => None,
+        };
+        let busy = other.is_some_and(game::scene_has);
         if busy {
             p.tries = 0;
         }
-        let rival = rival(wanted, host, busy, player);
+        let rival = rival(wanted, other, busy, player);
         let rival = rival.filter(|r| distance(game::position(*r), here) < 5.0);
         if !p.act.posed() || wanted.fight() && rival.is_none() {
             return false;
@@ -1441,13 +1503,13 @@ mod tests {
         let c = |time, x, model| Crowd { time, people: vec![Someone { id: 3, model, pos: [x, 0.0, 0.0], ..Someone::default() }] };
         let mut w = Walkers::default();
         assert!(!w.active(0.0));
-        w.hear(c(20_000, 1.0, 1), 0.0, true);
-        w.hear(c(19_900, 9.0, 1), 10.0, true);
-        w.hear(c(20_000, 9.0, 1), 10.0, true);
+        w.hear_from(0, c(20_000, 1.0, 1), 0.0, true);
+        w.hear_from(0, c(19_900, 9.0, 1), 10.0, true);
+        w.hear_from(0, c(20_000, 9.0, 1), 10.0, true);
         assert_eq!(w.people[&3].who.pos[0], 1.0);
-        w.hear(c(100, 2.0, 1), 20.0, true);
+        w.hear_from(0, c(100, 2.0, 1), 20.0, true);
         assert_eq!(w.people[&3].who.pos[0], 2.0);
-        w.hear(c(200, 5.0, 2), 120.0, true);
+        w.hear_from(0, c(200, 5.0, 2), 120.0, true);
         assert_eq!((w.people[&3].who.model, w.people[&3].heard), (1, 20.0));
         assert!(w.active(1000.0) && !w.active(2000.0) && !w.busy(0.0));
         assert_eq!(w.count(), (0, 1));
@@ -1460,12 +1522,12 @@ mod tests {
             Crowd { time, people: vec![who(1, Act::Dead), who(2, Act::Down), who(3, Act::Scene(9)), who(4, Act::Brawl), who(5, Act::Up)] }
         };
         let mut w = Walkers::default();
-        w.hear(crowd(100), 0.0, false);
+        w.hear_from(0, crowd(100), 0.0, false);
         let mut ids: Vec<u16> = w.people.keys().copied().collect();
         ids.sort();
         assert_eq!(ids, [1, 2, 3, 4, 5]);
         assert_eq!([1, 2, 3, 4, 5].map(|i| w.people[&i].who.act), [Act::Down, Act::Down, Act::Up, Act::Up, Act::Up]);
-        w.hear(crowd(200), 100.0, true);
+        w.hear_from(0, crowd(200), 100.0, true);
         assert_eq!(w.count().1, 5);
     }
 
@@ -1495,8 +1557,8 @@ mod tests {
     fn who_is_no_longer_heard_of_is_forgotten_and_nobody_unmade_walks_on() {
         let c = |time, ids: &[u16]| Crowd { time, people: ids.iter().map(|id| Someone { id: *id, model: 1, vel: [1.4, 0.0], ..Someone::default() }).collect() };
         let (mut w, mut bin) = (Walkers::default(), Bin::default());
-        w.hear(c(100, &[1, 2]), 0.0, true);
-        w.hear(c(200, &[2]), 1400.0, true);
+        w.hear_from(0, c(100, &[1, 2]), 0.0, true);
+        w.hear_from(0, c(200, &[2]), 1400.0, true);
         w.walk_on(1499.0, [0.0; 3], &mut bin);
         assert_eq!(w.count().1, 2);
         w.walk_on(1500.0, [0.0; 3], &mut bin);
@@ -1510,7 +1572,7 @@ mod tests {
         assert_eq!(parts.len(), 3);
         let mut w = Walkers::default();
         for p in parts {
-            w.hear(Crowd::decode(&p.encode()).unwrap(), 10.0, false);
+            w.hear_from(0, Crowd::decode(&p.encode()).unwrap(), 10.0, false);
         }
         assert_eq!(w.count().1, MOST_SENT);
     }
@@ -1587,7 +1649,7 @@ mod tests {
     fn looks_are_told_of_those_shared_and_known_beside_the_crowd() {
         let mut s = Sender::default();
         for id in 1..=40u16 {
-            let mut k = Known { id, model: 7, sent: id <= 30, ..Known::default() };
+            let mut k = Known { id, model: 7, sent: u8::from(id <= 30), ..Known::default() };
             if id != 5 {
                 k.look.read(0.0, Some(Some(u32::from(id) + 100)));
             }
@@ -1606,17 +1668,17 @@ mod tests {
     #[test]
     fn reports_are_repeated_then_stop_and_count_once() {
         let mut r = Reports::default();
-        assert!(r.due(0.0).is_none());
-        r.add(Hit { id: 4, lost: 30, dead: false });
+        assert!(r.due(0.0).is_empty());
+        r.add(0, Hit { id: 4, lost: 30, dead: false });
         let mut k = Known::default();
         let (mut said, mut taken) = (0, 0);
         for frame in 0..600 {
             let now = f64::from(frame) * 16.0;
             if frame == 60 {
-                r.add(Hit { id: 4, lost: 75, dead: true });
+                r.add(0, Hit { id: 4, lost: 75, dead: true });
             }
-            for h in r.due(now).into_iter().flat_map(|h| h.0) {
-                (said, taken) = (said + 1, taken + k.owes(h.lost));
+            for h in r.due(now).into_iter().flat_map(|h| h.1.0) {
+                (said, taken) = (said + 1, taken + k.owes(1, h.lost));
             }
         }
         assert_eq!((said, taken), (2 + i32::from(REPEATS), 75));
@@ -1649,7 +1711,7 @@ mod tests {
         }
         fn says(&mut self, ids: std::ops::RangeInclusive<u16>, act: Act, pos: [f32; 3]) {
             let people = ids.map(|id| Someone { id, model: 7, pos, vel: [0.0; 2], heading: 0.0, act }).collect();
-            self.w.hear(Crowd { time: self.now as u32, people }, self.now, true);
+            self.w.hear_from(0, Crowd { time: self.now as u32, people }, self.now, true);
         }
         fn goes_on(&mut self, ms: f64, most: u16, act: Act, pos: [f32; 3], until: impl Fn(&Street) -> bool) -> f64 {
             let (from, mut said) = (self.now, 0.0);
@@ -1660,7 +1722,7 @@ mod tests {
                 }
                 pretend::step(16.0);
                 self.now += 16.0;
-                self.w.run(self.now, pretend::with(|w| w.me), [0.0; 3], None, &[], true, &mut self.bin);
+                self.w.run(self.now, pretend::with(|w| w.me), [0.0; 3], &|_| None, &[], true, &mut self.bin);
             }
             self.now - from
         }
@@ -1749,12 +1811,12 @@ mod tests {
             let up = now + f64::from(falls);
             let e = pretend::add(Thing { pos: THERE, model: 7, hp: 150, most: 150, limp: up, ..Thing::default() });
             let (mut host, mut friend) = (Sender::default(), Reports::default());
-            host.look(now, me, THERE, &[], true);
-            friend.add(Hit { id: host.ids[&e].id, lost: 150, dead: true });
+            host.tell_one(now, me, THERE);
+            friend.add(0, Hit { id: host.ids[&e].id, lost: 150, dead: true });
             while !body(e).dead && now < up + 1000.0 {
                 pretend::step(16.0);
                 now += 16.0;
-                friend.due(now).into_iter().for_each(|h| host.hit(&h, now));
+                friend.due(now).into_iter().for_each(|h| host.hit(1, &h.1, now));
                 host.settle(now, me);
                 assert!(!body(e).dead || now >= up, "hurt while falling");
             }
@@ -1770,9 +1832,9 @@ mod tests {
         let now = pretend::time().unwrap().1;
         let e = pretend::add(Thing { pos: THERE, model: 7, hp: 150, most: 150, melee: f64::MAX, ..Thing::default() });
         let mut host = Sender::default();
-        host.look(now, me, THERE, &[], true);
+        host.tell_one(now, me, THERE);
         assert!(!game::steady(e) && game::hurtable(e));
-        host.hit(&Hits(vec![Hit { id: host.ids[&e].id, lost: 40, dead: false }]), now);
+        host.hit(1, &Hits(vec![Hit { id: host.ids[&e].id, lost: 40, dead: false }]), now);
         host.settle(now, me);
         assert_eq!(body(e).hp, 110);
     }
@@ -1784,10 +1846,10 @@ mod tests {
         let mut now = pretend::time().unwrap().1;
         let all: Vec<Entity> = (0..8).map(|_| pretend::add(Thing { pos: THERE, model: 7, hp: 150, most: 150, ..Thing::default() })).collect();
         let mut host = Sender::default();
-        host.look(now, me, THERE, &[], true);
+        host.tell_one(now, me, THERE);
         let ids: Vec<u16> = all.iter().map(|e| host.ids[e].id).collect();
         for _ in 0..200 {
-            host.hit(&Hits(ids.iter().map(|id| Hit { id: *id, lost: 40, dead: false }).chain((900..1000).map(|id| Hit { id, lost: 9, dead: true })).collect()), now);
+            host.hit(1, &Hits(ids.iter().map(|id| Hit { id: *id, lost: 40, dead: false }).chain((900..1000).map(|id| Hit { id, lost: 9, dead: true })).collect()), now);
             let was = pretend::often("APPLY_DAMAGE_TO_PED");
             host.settle(now, me);
             assert!(pretend::often("APPLY_DAMAGE_TO_PED") - was <= 1);
@@ -1796,7 +1858,7 @@ mod tests {
         }
         assert!(all.iter().all(|e| body(*e).hp == 110) && host.owed.len() <= all.len());
         pretend::with(|w| w.all.get_mut(&all[0]).unwrap().limp = now + OWED_MS);
-        host.hit(&Hits(vec![Hit { id: ids[0], lost: 90, dead: false }]), now);
+        host.hit(1, &Hits(vec![Hit { id: ids[0], lost: 90, dead: false }]), now);
         pretend::step(OWED_MS + 100.0);
         host.settle(now + OWED_MS + 100.0, me);
         assert!(host.owed.is_empty() && body(all[0]).hp == 110);
@@ -1807,18 +1869,18 @@ mod tests {
         let _game = pretend::start();
         let (mut s, all) = Street::with(1..=1);
         s.goes_on(1000.0, 1, Act::Down, THERE, |_| false);
-        assert!(s.w.hits(s.now).is_none());
+        assert!(s.w.hits(s.now).is_empty());
         pretend::with(|w| w.all.get_mut(&all[0]).unwrap().dead = true);
         s.goes_on(300.0, 1, Act::Down, THERE, |_| false);
-        assert_eq!(s.w.hits(s.now), Some(Hits(vec![Hit { id: 1, lost: 0, dead: true }])));
+        assert_eq!(s.w.hits(s.now), [(0, Hits(vec![Hit { id: 1, lost: 0, dead: true }]))]);
         let mut said = 1;
         for _ in 0..100 {
             s.goes_on(100.0, 1, Act::Down, THERE, |_| false);
-            said += s.w.hits(s.now).map_or(0, |h| h.0.len());
+            said += s.w.hits(s.now).iter().map(|h| h.1.0.len()).sum::<usize>();
         }
         assert_eq!(said, usize::from(REPEATS));
         s.goes_on(10_000.0, 1, Act::Dead, THERE, |_| false);
-        assert!(s.w.people[&1].entity == Some(all[0]) && s.w.hits(s.now).is_none());
+        assert!(s.w.people[&1].entity == Some(all[0]) && s.w.hits(s.now).is_empty());
         assert_eq!(odd(), Vec::<String>::new());
     }
 
@@ -1829,7 +1891,7 @@ mod tests {
         s.goes_on(1000.0, 1, Act::Down, THERE, |_| false);
         for _ in 0..30 {
             s.goes_on(100.0, 1, Act::Dead, THERE, |_| false);
-            assert!(s.w.hits(s.now).is_none());
+            assert!(s.w.hits(s.now).is_empty());
         }
     }
 
@@ -1839,8 +1901,8 @@ mod tests {
             pretend::step(16.0);
             s.now += 16.0;
             let who = Someone { id: 1, model: 700, pos, act: Act::Dead, ..Someone::default() };
-            s.w.hear(Crowd { time: s.now as u32, people: vec![who] }, s.now, true);
-            s.w.run(s.now, pretend::with(|w| w.me), [0.0; 3], None, &[], false, &mut s.bin);
+            s.w.hear_from(0, Crowd { time: s.now as u32, people: vec![who] }, s.now, true);
+            s.w.run(s.now, pretend::with(|w| w.me), [0.0; 3], &|_| None, &[], false, &mut s.bin);
             if let Some(e) = s.w.people[&1].entity {
                 let b = body(e);
                 seen.push((!b.unseen, b.dead));
@@ -1903,7 +1965,7 @@ mod tests {
         let look = |host: &mut Sender| {
             pretend::step(90.0);
             pretend::asked();
-            let c = host.look(pretend::time().unwrap().1, me, [0.0; 3], &[], true);
+            let c = host.tell_one(pretend::time().unwrap().1, me, [0.0; 3]);
             (c, pretend::asked())
         };
         let bodies: Vec<Entity> = (0..10).map(|i| pretend::add(at(90.0 + i as f32))).collect();
@@ -1934,7 +1996,7 @@ mod tests {
             for i in 0..n {
                 pretend::step(16.0);
                 let now = pretend::time().unwrap().1;
-                if i % 6 == 0 { host.look(now, me, far, &[], true); }
+                if i % 6 == 0 { host.tell_one(now, me, far); }
                 pretend::asked();
                 host.settle(now, me);
                 asked += pretend::asked();
@@ -1942,7 +2004,7 @@ mod tests {
             asked as f32 / n as f32
         };
         frames(&mut host, 1);
-        host.hit(&Hits(all.iter().map(|e| Hit { id: host.ids[e].id, lost: 100, dead: true }).collect()), pretend::time().unwrap().1);
+        host.hit(1, &Hits(all.iter().map(|e| Hit { id: host.ids[e].id, lost: 100, dead: true }).collect()), pretend::time().unwrap().1);
         let cost = frames(&mut host, 4000);
         assert!(cost < 5.0 && host.bodies == 30 && all.iter().all(|e| !body(*e).dead), "{cost} questions a frame");
         pretend::with(|w| w.all.get_mut(&me).unwrap().pos = [60.0, 0.0, 0.0]);
@@ -1962,10 +2024,10 @@ mod tests {
             pretend::step(16.0);
             let now = pretend::time().unwrap().1;
             if i % 6 == 0 {
-                acts.push(host.look(now, me, THERE, &[], true).people[0].act);
+                acts.push(host.tell_one(now, me, THERE).people[0].act);
             }
             if i == 3 {
-                host.hit(&Hits(vec![Hit { id: host.ids[&e].id, lost: 0, dead: true }]), now);
+                host.hit(1, &Hits(vec![Hit { id: host.ids[&e].id, lost: 0, dead: true }]), now);
             }
             host.settle(now, me);
             pretend::with(|w| w.all.get_mut(&e).unwrap().dead = false);
@@ -1985,5 +2047,89 @@ mod tests {
         pretend::asked();
         s.goes_on(6000.0, 1, Act::Dead, [17.0, 0.0, 0.0], |_| false);
         assert_eq!((s.w.people[&1].entity, pretend::often("SET_ENTITY_VELOCITY")), (Some(all[0]), 0));
+    }
+
+    #[test]
+    fn each_of_three_friends_is_told_of_their_own_street_and_all_know_someone_by_one_number() {
+        let _game = pretend::start();
+        let me = pretend::with(|w| { w.humans = true; w.me });
+        let mut dice = 1u32;
+        let mut next = |most: f32| { dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (dice >> 8) as f32 / 16_777_216.0 * most };
+        for middle in [-200.0, 200.0] {
+            for _ in 0..100 {
+                pretend::add(Thing { model: 77, pos: [middle + next(120.0) - 60.0, next(120.0) - 60.0, 0.0], ..Thing::default() });
+            }
+        }
+        let mut host = Sender::default();
+        let friends = |off: f32| [(1, -200.0), (2, -190.0), (3, 200.0)].map(|(id, x)| Listener { id, at: [x, off, 0.0], beside: true });
+        let mut numbers: HashMap<u16, (u64, [i32; 2])> = HashMap::new();
+        let mut before: Vec<HashSet<u16>> = vec![HashSet::new(); 3];
+        for round in 0..30 {
+            let off = if round % 2 == 0 { 1.5 } else { -1.5 };
+            let all = host.look(pretend::time().unwrap().1, me, &friends(off), &[], true);
+            assert_eq!(all.iter().map(|c| (c.0, c.1.people.len())).collect::<Vec<_>>(), [(1, MOST_SENT), (2, MOST_SENT), (3, MOST_SENT)]);
+            for (i, (_, crowd)) in all.iter().enumerate() {
+                let side = if i < 2 { -200.0 } else { 200.0 };
+                assert!(crowd.people.iter().all(|p| (p.pos[0] - side).abs() < 61.0));
+                for p in &crowd.people {
+                    let is = (p.model, [p.pos[0].round() as i32, p.pos[1].round() as i32]);
+                    assert_eq!(*numbers.entry(p.id).or_insert(is), is, "one number, one person");
+                }
+                let ids: HashSet<u16> = crowd.people.iter().map(|p| p.id).collect();
+                assert!(round == 0 || ids.symmetric_difference(&before[i]).count() == 0, "nobody comes and goes with a step");
+                before[i] = ids;
+            }
+            pretend::step(100.0);
+        }
+        assert!(host.ids.values().filter(|k| k.sent & Hearers::mask(1) != 0).count() == MOST_SENT);
+        assert!(host.with_id(*before[2].iter().next().unwrap()).is_some());
+    }
+
+    #[test]
+    fn two_friends_hurt_the_same_person_and_both_count() {
+        let _game = pretend::start();
+        let me = pretend::with(|w| { w.humans = true; w.me });
+        let e = pretend::add(Thing { model: 77, pos: THERE, hp: 200, ..Thing::default() });
+        let mut host = Sender::default();
+        host.tell_one(pretend::time().unwrap().1, me, THERE);
+        let id = host.ids[&e].id;
+        for (by, lost) in [(1, 30), (2, 30), (1, 30), (2, 50)] {
+            host.hit(by, &Hits(vec![Hit { id, lost, dead: false }]), pretend::time().unwrap().1);
+            for _ in 0..20 {
+                pretend::step(16.0);
+                host.settle(pretend::time().unwrap().1, me);
+            }
+        }
+        assert_eq!((host.ids[&e].lost[1], host.ids[&e].lost[2], host.hurt), (30, 50, 3));
+    }
+
+    #[test]
+    fn who_fights_one_friend_is_seen_by_the_others_to_fight_them() {
+        for (act, over) in [(Act::BrawlWith(3), (3, 0xFFFF_FF03)), (Act::BrawlYou, (8, 0)), (Act::Brawl, (7, 0))] {
+            assert_eq!(act.pack(), over);
+            assert_eq!(Act::unpack(over.0, over.1), Some(act));
+            assert!(act.posed() && act.fight());
+        }
+    }
+
+    #[test]
+    fn two_players_police_never_push_each_other_out() {
+        let who = |id: u16, x: f32| Someone { id, model: 7, pos: [x, 0.0, 0.0], ..Someone::default() };
+        let mut w = Walkers::default().keeping_own();
+        let far = |from: Id| u16::from(from) << 13;
+        for t in 0..10u32 {
+            let now = f64::from(t) * 150.0;
+            w.hear_from(1, Crowd { time: 90_000 + t * 150, people: vec![who(far(1) | 5, 1.0)] }, now, true);
+            w.hear_from(2, Crowd { time: 10 + t * 150, people: vec![who(far(2) | 5, 2.0)] }, now, true);
+            w.hear_from(2, Crowd { time: 11 + t * 150, people: vec![who(far(1) | 5, 9.0)] }, now, true);
+        }
+        assert_eq!(w.people.len(), 2);
+        assert!(w.people[&(far(1) | 5)].who.pos[0] == 1.0 && w.people[&(far(2) | 5)].from == 2 && w.active(2000.0));
+        let mut r = Reports::default();
+        r.add(1, Hit { id: 5, lost: 1, dead: false });
+        r.add(2, Hit { id: 6, lost: 1, dead: false });
+        let mut to: Vec<Id> = r.due(1.0).into_iter().map(|h| h.0).collect();
+        to.sort_unstable();
+        assert_eq!(to, [1, 2]);
     }
 }

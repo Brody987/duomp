@@ -14,7 +14,7 @@ use crate::game::{self, Entity, call, exists, f, xy};
 use crate::motion::{distance, wrap};
 use crate::people;
 
-pub const KIND: u8 = 3;
+pub(crate) const KIND: u8 = 3;
 const LONG: usize = 17;
 
 const FIRST: &str = "_GET_FIRST_ENTITY_PED_IS_CARRYING";
@@ -244,6 +244,10 @@ impl Carry {
             call(LET_GO, &[h.who.lo, h.who.hi, 1, 1]);
         }
         crate::arms::told("their load let go", &format!("hangs still {}", game::hangs_on(h.who, h.on)));
+    }
+
+    pub fn done(&self) -> bool {
+        self.hung.is_none()
     }
 
     pub fn stop(&mut self) {
