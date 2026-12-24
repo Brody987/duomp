@@ -12,6 +12,7 @@ It's still a test version so expect bugs and the odd freeze. **Copy your story s
 | **[Duomp Launcher (auto download)](https://github.com/Brody987/duomp/releases/latest/download/DuompLauncher.exe)** | Easiest. One exe that finds your port, installs Duomp, keeps it updated and has a Play button |
 | [Duomp.zip](https://github.com/Brody987/duomp/releases/latest/download/Duomp.zip) | Install by hand once, then it updates itself when the game starts |
 | [Duomp-manual.zip (no auto download)](https://github.com/Brody987/duomp/releases/latest/download/Duomp-manual.zip) | Install by hand, and it never downloads anything. You get every new version yourself |
+| **[Duomp 0.4.7 test build](https://github.com/Brody987/duomp/releases/tag/v0.4.7-test)** | The newest one, for testing. Install by hand. I haven't tried it with real friends yet, so expect bugs. Everyone in your game needs it |
 
 [All versions and patch notes](https://github.com/Brody987/duomp/releases)
 
