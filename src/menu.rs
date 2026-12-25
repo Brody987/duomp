@@ -317,7 +317,7 @@ impl Menu {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -416,6 +416,22 @@ mod tests {
         for (act, label) in all {
             assert!(label.chars().count() <= 62, "{act:?}: {label}");
         }
+    }
+
+    /// Whether a line drawn small under the list (the note at 0.28) stays inside the panel: it starts 0.012 in and is
+    /// not wrapped, so it has some 0.256 of the screen's width, at 16:10 as well as at 16:9.
+    pub(crate) fn fits_under_the_list(text: &str, scale: f32) -> bool {
+        [1.6, 1.778].iter().all(|aspect| crate::chat::wide(text, scale, *aspect) <= 0.256)
+    }
+
+    #[test]
+    fn the_small_lines_under_the_list_fit_the_panel() {
+        for text in ["99 more above", "99 more below"] {
+            assert!(fits_under_the_list(text, 0.28), "{text}");
+        }
+        assert!(fits_under_the_list("Arrows, Enter, F6 to close", 0.26));
+        // The measure tells one that runs past the edge.
+        assert!(!fits_under_the_list("Close the game and start it again: then your own saves are back as they were", 0.28));
     }
 
     #[test]
