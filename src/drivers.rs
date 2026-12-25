@@ -75,7 +75,9 @@ pub struct Real {
 
 impl Real {
     pub fn new_player(&mut self, id: Id) {
-        self.owed.retain(|o| o.2 != id);
+        // Whom they killed is dead, whoever plays there now.
+        self.owed.retain(|o| o.2 != id || o.0.dead);
+        self.owed.iter_mut().filter(|o| o.2 == id).for_each(|o| o.0.lost = 0);
         self.done.retain(|k, _| k.1 != id);
     }
 
@@ -90,8 +92,8 @@ impl Real {
         }
     }
 
-    /// One a round. `car`: this game's car with a number, `not`: the players' own characters here.
-    pub fn settle(&mut self, now: f64, me: Entity, car: impl Fn(u16) -> Option<Entity>, not: &[Entity], friend: impl Fn(Id) -> Option<Entity>) {
+    /// One a round. `seat`: where they sit, `car`: this game's car with a number, `not`: the players' own characters here.
+    pub fn settle(&mut self, now: f64, me: Entity, seat: i32, car: impl Fn(u16) -> Option<Entity>, not: &[Entity], friend: impl Fn(Id) -> Option<Entity>) {
         self.owed.retain(|o| now - o.1 < OWED_MS);
         if self.owed.is_empty() || !self.pace.may(now, 30.0) {
             return;
@@ -101,7 +103,7 @@ impl Real {
         let here = game::position(me);
         for i in 0..self.owed.len() {
             let (h, _, by) = self.owed[i];
-            let who = car(h.id).filter(|c| game::alive(*c)).and_then(|c| game::in_seat(c, DRIVER));
+            let who = car(h.id).filter(|c| game::alive(*c)).and_then(|c| game::in_seat(c, seat));
             let Some(d) = who.filter(|d| *d != me && !not.contains(d) && !game::is_player(*d) && !game::dead(*d) && (!game::in_story(*d) || game::no_friend(*d, me))) else {
                 self.owed.swap_remove(i);
                 return;
@@ -123,7 +125,7 @@ impl Real {
                 Some(f) => game::hurt_by(d, by_how_much, f),
                 None => game::hurt(d, by_how_much),
             }
-            crate::arms::told("a driver hurt by the friend", &format!("car {}, hp {before} -> {}", h.id, game::health(d)));
+            crate::arms::told("somebody in a car hurt by the friend", &format!("car {}, seat {seat}, hp {before} -> {}", h.id, game::health(d)));
             self.done.insert((h.id, by), (h.lost, d, now));
             self.owed.swap_remove(i);
             return;
@@ -316,7 +318,7 @@ mod tests {
             while now < until {
                 pretend::step(16.0);
                 now += 16.0;
-                r.settle(now, me, |id| cars.iter().find(|c| c.0 == id).map(|c| c.1), &[body], |_| None);
+                r.settle(now, me, DRIVER, |id| cars.iter().find(|c| c.0 == id).map(|c| c.1), &[body], |_| None);
             }
             now
         };
@@ -348,6 +350,53 @@ mod tests {
         pretend::remove(d);
         assert_eq!(r.dead(2e6, cars.into_iter(), &[body]), Some(Told::Dead(vec![])), "nobody sits there");
         assert_eq!(r.dead(3e6, cars.into_iter(), &[body]), None);
+    }
+
+    /// Piece 11, both games in one: the friend shoots the driver of the copy of a street car. What the friend did goes
+    /// to the host through its bytes, said again as reports are; the real driver dies there once, and that the driver
+    /// is dead comes back: the copy's driver stays dead and isn't replaced.
+    #[test]
+    fn piece11_the_driver_of_a_street_car_the_friend_shoots_dies_once_at_the_host_and_stays_dead_at_the_friend() {
+        let _game = pretend::start();
+        let me = pretend::with(|w| w.me);
+        let (real_car, real) = car([20.0, 0.0, 0.0], Thing::default());
+        let (copy_car, copy) = car([20.0, 3.0, 0.0], Thing::default());
+        let cars = [(1u16, real_car)];
+        let (mut host, mut friend) = (Real::default(), Copy::after(0));
+        let (mut now, mut heard, mut told) = (pretend::time().unwrap().1, f64::MIN, Vec::new());
+        let mut news = Vec::new();
+        let before = pretend::often("APPLY_DAMAGE_TO_PED");
+        for i in 0..1500 {
+            pretend::step(16.0);
+            now += 16.0;
+            if i == 100 {
+                pretend::with(|w| { let t = w.all.get_mut(&copy).unwrap(); (t.hp, t.dead) = (0, true) });
+            }
+            match friend.look(now, copy, heard) {
+                Now::Same => {}
+                Now::Harmed { lost, dead } => told.push((now, Told::Harm(Hits(vec![Hit { id: 1, lost, dead }])).encode())),
+                n => news.push(n),
+            }
+            // Each report is said again a few times.
+            for (at, b) in &told {
+                if [0.0, 300.0, 600.0, 900.0].iter().any(|d| now - at >= *d && now - at < d + 16.0) {
+                    let Some(Told::Harm(h)) = Told::decode(b) else { panic!("harm") };
+                    host.hit(1, &h, now);
+                }
+            }
+            host.settle(now, me, DRIVER, |id| cars.iter().find(|c| c.0 == id).map(|c| c.1), &[], |_| None);
+            if let Some(t) = host.dead(now, cars.into_iter(), &[]) {
+                if let Some(Told::Dead(all)) = Told::decode(&t.encode()) && all.contains(&1) {
+                    heard = now;
+                }
+            }
+        }
+        let hurt = pretend::often("APPLY_DAMAGE_TO_PED") - before;
+        println!("piece11: reported {} times, the real driver {:?}, hurt {hurt} times; the copy's driver {:?}, dead here {}, news {news:?}", told.len(), hp(real), hp(copy), friend.dead());
+        assert_eq!(hp(real).1, true, "dies in the host's game");
+        assert_eq!(hurt, 1, "once");
+        assert!(hp(copy).1 && friend.dead() && news.is_empty(), "stays dead in the friend's game, nobody new takes the wheel");
+        let _ = copy_car;
     }
 
     #[test]

@@ -665,7 +665,10 @@ async fn host(ep: Endpoint, secret: Secret, pipe: Pipe) -> Result<()> {
 
 async fn host_kept(ep: Endpoint, secret: Secret, kept: Option<(PathBuf, SecretKey)>, mut pipe: Pipe) -> Result<()> {
     // Not from the same number each time: by it the others know that this isn't the game they were in before.
-    let lobby = Lobby { serial: game_token() as u16, ..Lobby::default() };
+    // Nor the second time one is begun without a restart.
+    static BEGUN: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let serial = (game_token() as u16).wrapping_add(BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(1009));
+    let lobby = Lobby { serial, ..Lobby::default() };
     let hub = Arc::new(Mutex::new(Hub { secret, lobby, ..Hub::default() }));
     let mut orders = std::mem::replace(&mut pipe.orders, mpsc::unbounded_channel().1);
     let id = ep.id();
@@ -976,6 +979,32 @@ mod tests {
             assert!(l.lose(s, at(120)));
         }
         assert_eq!(l.away.len(), MOST_AWAY);
+    }
+
+    /// Of three, the second's line breaks and somebody new gets their number before they are back. What the host knew
+    /// of the one who left (that they can be sent to straight) is not given to the newcomer, nothing addressed to that
+    /// number goes anywhere until the newcomer says hello, and the one who comes back has another number.
+    #[test]
+    fn a_number_taken_by_somebody_new_carries_nothing_of_who_had_it() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut l = Lobby::default();
+        let seats: Vec<Seat> = (1..=3).map(|n| l.take_at(n, t).unwrap().0).collect();
+        seats.iter().for_each(|s| l.hello(*s));
+        let to_two = address(2, &[kind::PLAYER, 5]);
+        assert_eq!((l.relay_to(1, &to_two), l.world_to()), (vec![2], vec![1, 2, 3]));
+        assert!(l.lose(seats[1], at(1)));
+        let (new, old) = l.take_at(9, at(2)).unwrap();
+        assert_eq!((new.id, old, l.primary()), (2, None, Some(1)));
+        assert!(!l.able(2) && l.relay_to(1, &to_two).is_empty() && l.world_to() == [1, 3], "no hello from the newcomer yet");
+        l.hello(seats[1]);
+        assert!(!l.able(2), "a late hello of the one who left counts for nothing");
+        let (back, old) = l.take_at(2, at(5)).unwrap();
+        assert_eq!((back.id, old, l.primary()), (4, None, Some(1)), "another number, and the first friend stays first");
+        assert!(!l.able(4) && l.relay_to(4, &address(2, &[kind::PLAYER, 5])).is_empty());
+        l.hello(new);
+        assert!(l.able(2) && l.relay_to(1, &to_two) == [2] && !l.able(4));
+        assert!(l.lose(seats[0], at(6)) && l.primary() == Some(4), "the one whose line broke has their second turn back");
     }
 
     #[test]

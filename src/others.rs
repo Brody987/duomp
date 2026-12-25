@@ -78,6 +78,17 @@ impl Others {
         }
     }
 
+    /// Those whose number somebody else has by now go away.
+    pub fn only(&mut self, seats: &[Seat], bin: &mut Bin) {
+        let stale: Vec<Id> = self.players.iter().filter(|(id, o)| seats.iter().any(|s| s.id == **id && s.serial != o.serial)).map(|p| *p.0).collect();
+        for id in stale {
+            let mut o = self.players.remove(&id).expect("listed");
+            o.body.drop_making();
+            crate::patch::friend(id, None, None);
+            o.body.entity.into_iter().for_each(|e| bin.add(e, false));
+        }
+    }
+
     pub fn clear(&mut self, bin: &mut Bin) {
         for (_, mut o) in std::mem::take(&mut self.players) {
             o.body.drop_making();
@@ -114,8 +125,10 @@ impl Others {
         self.players.values_mut().filter(|o| o.heard_at > 0.0).for_each(|o| o.heard_at += ms);
     }
 
-    pub fn hand_over(&mut self, id: Id) -> Option<(Body, Track, Feed, Option<String>, f64)> {
-        self.players.remove(&id).map(|mut o| {
+    /// Whoever sits there, if it is who was shown: somebody else who took their number meanwhile isn't given their body.
+    pub fn hand_over(&mut self, seat: Seat) -> Option<(Body, Track, Feed, Option<String>, f64)> {
+        self.players.get(&seat.id).filter(|o| o.serial == seat.serial)?;
+        self.players.remove(&seat.id).map(|mut o| {
             o.body.another = false;
             (o.body, o.track, o.feed, o.name, if o.heard_at > 0.0 { o.heard_at } else { f64::MIN })
         })
@@ -206,6 +219,32 @@ mod tests {
         assert!(a.due(100_000.0, true) && !a.due(102_900.0, true) && a.due(103_000.0, true));
         let mut a = Again::default();
         assert!(a.due(0.0, false) && !a.due(2000.0, false) && a.due(3000.0, false) && a.due(6000.0, true));
+    }
+
+    /// Of three others, the second leaves and somebody else gets their number. Nothing of the one who left is kept for
+    /// the newcomer (name, what was heard), and the one who becomes the friend is taken out, here or by hand_over.
+    #[test]
+    fn whose_number_another_takes_starts_afresh_and_the_friend_is_never_shown_twice() {
+        let (mut o, mut bin, log) = (Others::default(), Bin::default(), |_: &str| {});
+        let seat = |id, serial| Seat { id, serial };
+        let said = |name: &str, time| Message::Player(State { name: name.into(), time, ..State::default() }).encode();
+        o.sync(&[seat(0, 1), seat(1, 2), seat(2, 3), seat(3, 4)], 0, Some(1), &mut bin, &log);
+        assert_eq!(o.players.keys().copied().collect::<Vec<_>>(), [2, 3], "not me and not the friend");
+        assert!(o.hear(2, &said("Two", 5000), 100.0, false).is_some() && o.hear(3, &said("Three", 5000), 100.0, false).is_some());
+        assert!(o.hear(1, &said("Friend", 5000), 100.0, false).is_none(), "the friend's words aren't for these");
+        assert_eq!(std::mem::take(&mut o.news), ["Two", "Three"]);
+        o.sync(&[seat(0, 1), seat(1, 2), seat(3, 4)], 0, Some(1), &mut bin, &log);
+        assert!(o.name_of(2).is_none() && o.shown(150.0).len() == 1);
+        o.sync(&[seat(0, 1), seat(1, 2), seat(2, 9), seat(3, 4)], 0, Some(1), &mut bin, &log);
+        assert!(o.name_of(2).is_none() && o.shown_as(150.0).iter().all(|s| s.0 == 3), "nothing heard from the newcomer yet");
+        assert!(o.hear(2, &said("New", 200), 300.0, false).is_some(), "their own clock, behind the one who left");
+        assert_eq!((o.name_of(2).as_deref(), std::mem::take(&mut o.news).as_slice()), (Some("New"), &["New".to_string()][..]));
+        o.sync(&[seat(0, 1), seat(2, 9), seat(3, 4)], 0, Some(3), &mut bin, &log);
+        assert_eq!(o.players.keys().copied().collect::<Vec<_>>(), [2], "the new friend is no longer one of these");
+        assert!(o.hand_over(seat(2, 8)).is_none() && o.players.len() == 1, "somebody else has that number by now");
+        assert!(o.hand_over(seat(2, 9)).is_some_and(|h| h.3.as_deref() == Some("New")) && o.players.is_empty());
+        o.sync(&[seat(0, 1), seat(2, 9)], 0, Some(2), &mut bin, &log);
+        assert!(o.players.is_empty() && o.entities().is_empty());
     }
 
     #[test]
