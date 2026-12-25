@@ -21,6 +21,7 @@ pub mod events;
 mod rounds;
 mod gone;
 mod late;
+mod outline;
 mod scheme;
 mod helpers;
 mod known;
@@ -55,7 +56,7 @@ fn went_in(n: usize) {
     GUARDS[n / 64].fetch_or(1 << (n % 64), Relaxed);
 }
 
-const NAMES: [&str; 129] = [
+const NAMES: [&str; 131] = [
     "no object to ask", "part update", "part place", "list walk", "menu opens", "menu eases", "scripts", "focus", "camera",
     "aim without a gun", "entering", "health", "part link", "part kind", "part near", "held object", "vehicle piece", "missing list",
     "model part", "linked object", "component pool", "seating", "crash camera", "wheel rim", "gone owner",
@@ -83,6 +84,7 @@ const NAMES: [&str; 129] = [
     "round begun", "round done", "last round begun", "last round done", "first round begun", "first round done",
     "pose parts exchanged", "event gone", "freed object held", "part without a shape", "answer for a free place",
     "freed object walked", "freed object walked, large",
+    "outline worked out", "outline done",
 ];
 const SCRIPTS: usize = 6;
 const SHOW_GUNS: usize = 25;
@@ -594,6 +596,7 @@ fn sites(b: usize, data: usize) -> Vec<Site> {
     all.extend(scheme::sites(b, data));
     all.extend(gone::sites(b, data));
     all.extend(late::sites(b, data));
+    all.extend(outline::sites(b, data));
     all
 }
 
@@ -945,6 +948,12 @@ pub fn start(log: &crate::link::Log) {
 
 pub fn has(name: &str) -> bool {
     NAMES.iter().position(|n| *n == name).is_some_and(is_in)
+}
+
+/// The first bytes of a function of the game's that is hooked, and a jump to where it goes on after them.
+pub fn beginning(is: &[u8], on: usize) -> Option<usize> {
+    let code = [is, &jump(on)].concat();
+    lay(memory()?, &[Site { at: 0, expect: &[], code, out: Vec::new(), framed: 0 }]).map(|to| to[0])
 }
 
 pub fn hook(at: usize, was: &[u8], to: usize) -> Result<(), &'static str> {
