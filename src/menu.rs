@@ -1,6 +1,29 @@
 use crate::game::{self, Align};
 
 pub const F6: u32 = 0x75;
+
+/// The key that opens the menu, from F1 to F24: `menu_key` in online.ini, for whoever has F6 for something else.
+static KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(F6);
+pub fn use_key(name: Option<&str>) {
+    KEY.store(function_key(name).unwrap_or(F6), std::sync::atomic::Ordering::Relaxed);
+}
+/// Its name, when it isn't F6.
+pub fn other_key() -> Option<String> {
+    let key = KEY.load(std::sync::atomic::Ordering::Relaxed);
+    (key != F6).then(|| format!("F{}", key - F1 + 1))
+}
+/// What was pressed, as everything here knows it: the menu's key is F6, and F6 is nothing when another opens the menu.
+pub fn meant(vk: u32) -> Option<u32> {
+    meant_with(KEY.load(std::sync::atomic::Ordering::Relaxed), vk)
+}
+const F1: u32 = 0x70;
+fn function_key(name: Option<&str>) -> Option<u32> {
+    let n: u32 = name?.strip_prefix(['F', 'f'])?.parse().ok()?;
+    (1..=24).contains(&n).then(|| F1 + n - 1)
+}
+fn meant_with(key: u32, vk: u32) -> Option<u32> {
+    if vk == key { Some(F6) } else { (vk != F6).then_some(vk) }
+}
 const ENTER: u32 = 0x0D;
 const UP: u32 = 0x26;
 const DOWN: u32 = 0x28;
@@ -72,7 +95,7 @@ pub struct Facts {
     pub friend_car: bool,
     pub test: bool,
     pub name: String,
-    pub names: bool,
+    pub names: Names,
     pub emote: Option<&'static str>,
     pub share_time: bool,
     pub share_traffic: bool,
@@ -104,10 +127,41 @@ pub struct Facts {
     pub friends_save: bool,
     pub share_save: bool,
     pub join_save: bool,
+    /// Whether the host's save can be taken over here at all.
+    pub save_choice: bool,
     pub look: u8,
     pub auto_update: Option<bool>,
     pub others: Vec<(crate::link::Seat, String)>,
     pub asked: Option<Act>,
+}
+
+/// When the others' names and health bars are drawn. It counts on this PC only.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Names {
+    #[default]
+    Always,
+    Far,
+    Off,
+}
+impl Names {
+    const FAR: f32 = 100.0;
+    const ALL: [(Names, &str, &str); 3] = [(Names::Always, "always", "Always"), (Names::Far, "far", "Only over 100 m away"), (Names::Off, "off", "Off")];
+    pub fn read(word: Option<&str>) -> Names {
+        Self::ALL.iter().find(|n| Some(n.1) == word).map_or(Names::Always, |n| n.0)
+    }
+    pub fn word(self) -> &'static str {
+        Self::ALL[self as usize].1
+    }
+    pub fn next(self) -> Names {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()].0
+    }
+    pub fn shown(self, metres: f32) -> bool {
+        match self {
+            Names::Always => true,
+            Names::Far => metres > Self::FAR,
+            Names::Off => false,
+        }
+    }
 }
 
 pub const LOOKS: [(&str, u64); 3] = [("Myself", 0), ("Jason", game::JASON), ("Lucia", game::LUCIA)];
@@ -156,6 +210,9 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
     } else if s.friends_save {
         v.push((Act::OwnSaves, "Put my own saves back".into()));
     }
+    if s.save_choice && !s.hosting {
+        v.push((Act::JoinSave, format!("Join with: {}", if s.join_save { "the host's save" } else { "my own save (missions may not match)" })));
+    }
     if !s.online || s.hosting {
         if s.hosting && s.share_save {
             v.push((Act::NewestSave, "Share my newest save instead (friend restarts again)".into()));
@@ -165,6 +222,7 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
         v.push((Act::Emote, format!("Emote: {emote} (Enter for the next)")));
     }
     v.push((Act::PasteName, format!("My name: {} (paste a new one)", s.name)));
+    v.push((Act::Names, format!("Names and health bars: {}", Names::ALL[s.names as usize].2)));
     v.push((Act::Look, format!("My friend sees me as: {}", LOOKS[usize::from(s.look) % LOOKS.len()].0)));
     if let Some((lights, blinkers)) = s.lamps {
         v.push((Act::Lights, format!("Car lights: {lights}")));
@@ -268,13 +326,43 @@ impl Menu {
         more(items.len() - first - shown, y, "below");
         y += ROW;
         game::text(hint, X + 0.012, y + 0.014, 0.28, 0xC8C4_D0FF, Align::Left);
-        game::text("Arrows, Enter, F6 to close", X + 0.012, y + 0.038, 0.26, 0x9A96_A2FF, Align::Left);
+        let close = other_key().unwrap_or_else(|| "F6".into());
+        game::text(&format!("Arrows, Enter, {close} to close"), X + 0.012, y + 0.038, 0.26, 0x9A96_A2FF, Align::Left);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_are_drawn_always_or_far_off_or_never() {
+        let mut n = Names::read(None);
+        for (word, near, far) in [("always", true, true), ("far", false, true), ("off", false, false)] {
+            assert_eq!((n.word(), n.shown(0.0), n.shown(100.0), n.shown(100.1), Names::read(Some(word))), (word, near, near, far, n));
+            n = n.next();
+        }
+        assert_eq!((n, Names::read(Some("1"))), (Names::Always, Names::Always));
+        let label = |names| items(&Facts { names, ..Facts::default() }).into_iter().find(|i| i.0 == Act::Names).unwrap().1;
+        assert_eq!([Names::Always, Names::Far, Names::Off].map(label), ["Always", "Only over 100 m away", "Off"].map(|w| format!("Names and health bars: {w}")));
+    }
+
+    #[test]
+    fn whoever_joins_chooses_the_save_where_there_is_a_choice() {
+        let label = |f: Facts| items(&f).into_iter().find(|i| i.0 == Act::JoinSave).map(|i| i.1);
+        assert_eq!(label(Facts { save_choice: true, join_save: true, ..Facts::default() }).as_deref(), Some("Join with: the host's save"));
+        assert!(label(Facts { save_choice: true, online: true, ..Facts::default() }).is_some_and(|l| l.contains("my own save")));
+        assert_eq!(label(Facts { save_choice: true, online: true, hosting: true, ..Facts::default() }), None);
+        assert_eq!(label(Facts::default()), None);
+    }
+
+    #[test]
+    fn another_key_opens_the_menu_and_f6_is_then_left_to_others() {
+        assert_eq!(["F6", "f1", "F16", "F24"].map(|n| function_key(Some(n))), [F6, 0x70, 0x7F, 0x87].map(Some));
+        assert!([None, Some(""), Some("F0"), Some("F25"), Some("K"), Some("F-1"), Some("F")].iter().all(|n| function_key(*n).is_none()));
+        assert_eq!([F6, ENTER, 0x7F].map(|vk| meant_with(F6, vk)), [Some(F6), Some(ENTER), Some(0x7F)]);
+        assert_eq!([F6, ENTER, 0x7F].map(|vk| meant_with(0x7F, vk)), [None, Some(ENTER), Some(F6)]);
+    }
 
     #[test]
     fn only_the_host_can_kick_and_everything_final_is_asked_twice() {
@@ -322,7 +410,7 @@ mod tests {
     #[test]
     fn switches_that_are_always_on_or_off_are_not_offered() {
         let list = acts(&Facts { online: true, hosting: true, friend: true, ..Facts::default() });
-        for a in [Act::Outfits, Act::Exact, Act::ShareTraffic, Act::ShareWeather, Act::FreeRoam, Act::Extras, Act::ShareSave, Act::JoinSave, Act::Names, Act::ShareStars, Act::AllowBring, Act::Keys] {
+        for a in [Act::Outfits, Act::Exact, Act::ShareTraffic, Act::ShareWeather, Act::FreeRoam, Act::Extras, Act::ShareSave, Act::JoinSave, Act::ShareStars, Act::AllowBring, Act::Keys] {
             assert!(!list.contains(&a), "{a:?}");
         }
         assert!(list.contains(&Act::Pvp) && list.contains(&Act::Police));
