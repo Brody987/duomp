@@ -213,18 +213,36 @@ fn light(car: Entity, lamp: u64, on: bool, or: impl FnOnce()) {
 struct Horn {
     heard: Option<u8>,
     at: Option<f64>,
+    /// When it was last asked, and the longest time between two asks of late: in a long frame a horn that is held is
+    /// sounded again only so much later, so each time it sounds that much longer.
+    asked: Option<f64>,
+    longest: f64,
 }
 
 impl Horn {
     const AGAIN_MS: f64 = 350.0;
+    /// How long it sounds each time: till it is sounded again, at 30 frames a second and quicker.
+    const SOUNDS_MS: f64 = Self::AGAIN_MS + 50.0;
+    /// A frame longer than at 30 a second makes it sound longer by so much more. What is longer than the last is no
+    /// frame: then it wasn't asked for a while.
+    const FRAME_MS: f64 = 34.0;
+    const LONGEST_FRAME_MS: f64 = 300.0;
 
-    fn sounds(&mut self, now: f64, presses: u8, held: bool) -> bool {
+    /// How long it sounds now (ms), if it does.
+    fn sounds(&mut self, now: f64, presses: u8, held: bool) -> Option<u64> {
+        if let Some(was) = self.asked.replace(now) {
+            let gap = now - was;
+            if (0.0..=Self::LONGEST_FRAME_MS).contains(&gap) {
+                // Forgotten bit by bit: some second after a long frame alone it is as before.
+                self.longest = gap.max(self.longest - gap * 0.25);
+            }
+        }
         let new = self.heard.replace(presses).is_some_and(|n| n != presses);
         let go = (new || held) && self.at.is_none_or(|t| now - t >= Self::AGAIN_MS);
-        if go {
-            self.at = Some(now);
-        }
-        go
+        if !go { return None }
+        self.at = Some(now);
+        let longer = if held { (self.longest - Self::FRAME_MS).max(0.0) } else { 0.0 };
+        Some((Self::SOUNDS_MS + longer) as u64)
     }
 }
 
@@ -615,6 +633,8 @@ pub struct Signals {
     copy_blink: Blink,
     glimpsed: f64,
     sirens: [Sirens; 2],
+    held: crate::cars::pedals::Told,
+    theirs_held: Option<(crate::cars::pedals::Pedals, u32, f64)>,
 
     seen: Seen,
     waiting: VecDeque<Waiting>,
@@ -633,7 +653,7 @@ impl Default for Signals {
         Signals {
             me: (RandomState::new().hash_one(Instant::now()) as u32).max(1),
             peer: 0, gone: VecDeque::new(), mine: None, presses: 0, number: 0, told: (u32::MAX, f64::MIN), theirs: None,
-            horn: Horn::default(), copy: None, again: 0, theirs_at: f64::MIN, own: None, steady: Steady::default(), blink: Blink::default(), copy_blink: Blink::default(), glimpsed: f64::MIN, sirens: Default::default(), seen: Seen::default(),
+            horn: Horn::default(), copy: None, again: 0, theirs_at: f64::MIN, own: None, steady: Steady::default(), blink: Blink::default(), copy_blink: Blink::default(), glimpsed: f64::MIN, sirens: Default::default(), held: Default::default(), theirs_held: None, seen: Seen::default(),
             waiting: VecDeque::new(), came: 0, sent_at: f64::MIN, out_cap: Cap::default(), got: 0, owe: false,
             to_show: VecDeque::new(), in_cap: Cap::default(), last: None,
         }
@@ -696,6 +716,18 @@ impl Signals {
         self.blast_packet(now).map(|p| p.encode()).or_else(|| self.car_packet(now).map(|p| p.encode()))
     }
 
+    /// What the player holds of the car they drive, when it is due.
+    pub fn hold(&mut self, now: f64, car: Entity) -> Option<Vec<u8>> {
+        let p = crate::cars::pedals::read(car)?;
+        self.held.due(now, self.me, p)
+    }
+    /// What the friend holds goes to the copy of the car they drive.
+    pub fn held(&self, now: f64, car: Entity) {
+        if let Some((p, _, _)) = self.theirs_held.filter(|t| now - t.2 < 500.0) {
+            crate::cars::pedals::give(car, p);
+        }
+    }
+
     fn drive(&mut self, mine: Option<Lamps>) {
         let honks = |l: Option<Lamps>| l.is_some_and(|l| l.horn);
         if honks(mine) && !honks(self.mine) {
@@ -735,7 +767,11 @@ impl Signals {
         if packet.first() != Some(&TAG) {
             return false;
         }
-        if let Some(p) = CarPacket::decode(packet) {
+        if let Some((from, number, p)) = crate::cars::pedals::decode(packet) {
+            if self.know(from) && self.theirs_held.is_none_or(|t| number > t.1) {
+                self.theirs_held = Some((p, number, now));
+            }
+        } else if let Some(p) = CarPacket::decode(packet) {
             if self.know(p.from) && self.theirs.is_none_or(|(t, _)| p.number > t.number) {
                 self.theirs = Some((p, now));
             }
@@ -779,7 +815,7 @@ impl Signals {
         if self.gone.len() > 8 {
             self.gone.pop_front();
         }
-        (self.got, self.theirs, self.horn) = (0, None, Horn::default());
+        (self.got, self.theirs, self.theirs_held, self.horn) = (0, None, None, Horn::default());
         self.sirens.iter_mut().for_each(|s| s.theirs = None);
         true
     }
@@ -787,8 +823,8 @@ impl Signals {
     pub fn apply(&mut self, now: f64, car: Entity) {
         let Some((p, heard)) = self.theirs else { return };
         let Some(want) = p.lamps else { return };
-        if self.horn.sounds(now, p.presses, want.horn && now - heard < 3000.0) {
-            tell(PLAY_HORN, car, &[Horn::AGAIN_MS as u64 + 50]);
+        if let Some(ms) = self.horn.sounds(now, p.presses, want.horn && now - heard < 3000.0) {
+            tell(PLAY_HORN, car, &[ms]);
         }
         self.theirs_at = now;
         if self.copy.is_some_and(|c| c.0 != car) {
@@ -1723,11 +1759,42 @@ mod tests {
         }
         assert_eq!((s.presses, s.mine), (1, l(false)));
         let mut h = Horn::default();
-        assert!(!h.sounds(0.0, 4, false));
-        assert!(h.sounds(16.0, 5, false));
-        assert!(!h.sounds(500.0, 5, false));
-        let long = (0..120).filter(|i| h.sounds(1000.0 + f64::from(*i) * 16.0, 6, true)).count();
-        assert_eq!(long, 6);
+        assert!(h.sounds(0.0, 4, false).is_none());
+        assert_eq!(h.sounds(16.0, 5, false), Some(400));
+        assert!(h.sounds(500.0, 5, false).is_none());
+        let long: Vec<u64> = (0..120).filter_map(|i| h.sounds(1000.0 + f64::from(i) * 16.0, 6, true)).collect();
+        assert_eq!(long, [400; 6]);
+    }
+
+    #[test]
+    fn a_held_horn_goes_on_without_a_break_however_long_the_frames() {
+        // Frame after frame of `ms`, some a little longer: from when it first sounds, it sounds till each next time.
+        let breaks = |ms: f64, jitter: f64| {
+            let (mut h, mut until, mut now, mut longest) = (Horn::default(), None::<f64>, 0.0, 0u64);
+            for i in 0..200 {
+                now += ms + if i % 3 == 0 { jitter } else { 0.0 };
+                // It is asked each frame, before the horn is held as well.
+                if let Some(long) = h.sounds(now, 0, i >= 5) {
+                    if until.is_some_and(|u| u < now) { return Err(now) }
+                    until = Some(now + long as f64);
+                    longest = longest.max(long);
+                }
+            }
+            Ok(longest)
+        };
+        for ms in [8.0, 16.0, 1000.0 / 30.0] {
+            assert_eq!(breaks(ms, 0.0), Ok(400), "{ms} ms");
+        }
+        for (ms, jitter) in [(50.0, 10.0), (100.0, 0.0), (210.0, 0.0), (180.0, 40.0), (240.0, 20.0)] {
+            assert!(breaks(ms, jitter).is_ok_and(|l| l as f64 <= 400.0 + ms + jitter), "{ms} ms: {:?}", breaks(ms, jitter));
+        }
+        // A short tap sounds as long as ever, and after one long frame alone it is soon as before.
+        let mut h = Horn::default();
+        h.sounds(0.0, 0, false);
+        assert_eq!(h.sounds(250.0, 1, false), Some(400));
+        assert!(h.sounds(270.0, 1, true).is_none());
+        let after: Vec<u64> = (1..100).filter_map(|i| h.sounds(270.0 + f64::from(i) * 16.0, 1, true)).collect();
+        assert!(after[0] > 400 && after[2..].iter().all(|l| *l == 400), "{after:?}");
     }
 
     #[test]
@@ -1740,5 +1807,19 @@ mod tests {
         assert!(orders(a, a).is_empty());
         assert!(orders(a, Lamps { engine: None, horn: false, ..a }).is_empty());
         assert_eq!(orders(a, Lamps { engine: Some(false), ..a }), [Order::Engine(false)]);
+    }
+
+    #[test]
+    fn nothing_sent_ends_the_game() {
+        let lamps = Lamps { engine: Some(true), siren: true, wail: false, horn: true, chosen: Chosen { lights: Lights::Low, left: true, right: false } };
+        let car = CarPacket { from: 5, number: 1, lamps: Some(lamps), presses: 2 };
+        let sirens = SirenPacket { from: 5, number: 2, police: true, on: vec![1, 2, 3] };
+        let pedals = crate::cars::pedals::Pedals { steer: 0.5, gas: 1.0, brake: 0.0, hand: false };
+        let pedals = crate::cars::pedals::Told::default().due(0.0, 5, pedals).unwrap();
+        let mut s = Signals::default();
+        crate::state::shaken(&[car.encode(), sirens.encode(), packet(5, 0, 0, 1..4), pedals], |b| {
+            s.hear(0.0, b);
+        });
+        assert!(s.to_show.len() <= MOST && s.sirens.iter().all(|x| x.theirs.as_ref().is_none_or(|t| t.0.len() <= MOST_SIRENS)));
     }
 }

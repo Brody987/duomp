@@ -159,3 +159,124 @@ fn five_friends_cost_the_host_little_more_than_one() {
     assert!(cost[1].0 < cost[0].0 * 5 / 2, "{cost:?}");
     assert!(cost[1].1 < cost[0].1 * 6, "{cost:?}");
 }
+
+#[test]
+fn a_number_never_means_a_car_of_the_street_and_one_of_the_police() {
+    let _game = pretend::start();
+    streets(&[[0.0; 3]], 40);
+    let friend = [Listener { id: 1, at: [5.0, 0.0, 0.0], beside: true }];
+    let (mut street, mut police) = (Sender::default(), Sender::default().police());
+    for _ in 0..5 {
+        pretend::step(100.0);
+        game::new_frame();
+        for s in [&mut street, &mut police] { s.look(now(), [0.0; 3], &friend, &[], &[]); }
+    }
+    let of = |s: &Sender| s.ids.values().map(|k| k.id).collect::<HashSet<u16>>();
+    assert!(of(&street).len() > 20 && of(&police).len() > 20 && of(&street).is_disjoint(&of(&police)));
+    assert!(of(&street).iter().all(|n| !sides::of_police(*n)) && of(&police).iter().all(|n| sides::of_police(*n)));
+    // Known by the number it was told under last, also while a friend sits in it and it isn't told.
+    let (e, _) = street.shown().map(|(n, e)| (e, n)).next().unwrap();
+    assert_eq!(street.number_of(&police, e), street.id_of(e));
+    police.ids.get_mut(&e).unwrap().told = now() + 1.0;
+    assert_eq!(street.number_of(&police, e), police.id_of(e));
+}
+
+#[test]
+fn a_car_driven_far_from_its_game_stays_where_it_is_left() {
+    [false, true].into_iter().for_each(driven_far);
+}
+/// `had`: somebody drove it there, and was pulled out of it.
+fn driven_far(had: bool) {
+    let _game = pretend::start();
+    let (me, none) = (pretend::with(|w| w.me), HashSet::new());
+    let (mut f, mut bin) = (Fleet::default(), Bin::default());
+    let mut time = 0;
+    let mut go = |f: &mut Fleet, bin: &mut Bin, ms: f64, told: bool, mine: Option<Entity>| for _ in 0..(ms / 50.0) as u32 {
+        pretend::step(50.0);
+        game::new_frame();
+        game::FRAME.fetch_add(1, Relaxed);
+        let t = now();
+        time += 50;
+        if told {
+            let one = |id: u16, x: f32| Car { id, model: 5, driver: if had { 1000 } else { 0 }, pos: [x, 40.0, 0.0], ..Car::default() };
+            f.hear(Traffic { time, cars: vec![one(7, 0.0), one(8, 30.0)] }, t);
+        }
+        f.run(t, me, [0.0; 3], mine, &[], false, u32::MAX, &none, bin, None);
+        bin.empty(t);
+    };
+    go(&mut f, &mut bin, 6000.0, true, None);
+    let [car, other] = [7, 8].map(|id| f.cars[&id].wheels.entity.unwrap());
+    let old = f.cars[&7].driver;
+    assert_eq!((old.is_some(), old.is_some_and(|d| game::in_seat(car, DRIVER) == Some(d))), (had, had));
+    pretend::with(|w| w.all.get_mut(&car).unwrap().seats[0] = me);
+    go(&mut f, &mut bin, 1000.0, true, Some(car));
+    pretend::with(|w| w.all.get_mut(&car).unwrap().pos = [600.0, 40.0, 0.0]);
+    go(&mut f, &mut bin, 10_000.0, false, Some(car));
+    assert!(f.has(car) && !f.has(other) && !game::alive(other), "the one nobody drove goes with its game");
+    game::get_out(me, car);
+    go(&mut f, &mut bin, 3000.0, false, None);
+    assert!(f.has(car), "not while they may still be climbing out");
+    // That goes by the real clock.
+    *IN_USE.lock().unwrap() = None;
+    go(&mut f, &mut bin, 3000.0, false, None);
+    assert!(!f.has(car) && game::alive(car) && bin.is_empty(), "driver {had}");
+    assert_eq!((game::position(car)[0], game::in_seat(car, DRIVER)), (600.0, None));
+    assert!(old.is_none_or(|d| !game::alive(d)), "whoever was pulled out of it goes");
+    assert_eq!(pretend::with(|w| w.all.values().filter(|t| t.born.is_some()).count()), 0, "the car is the game's again, and nobody else is left");
+}
+
+/// A car of this game's own street is shown as theirs, as it goes where theirs does. Then theirs is gone.
+#[test]
+fn a_car_taken_over_from_the_street_goes_back_to_it_at_once() {
+    let _game = pretend::start();
+    let (me, none) = (pretend::with(|w| w.me), HashSet::new());
+    for (driver, stops) in [(true, false), (true, true), (false, false)] {
+        let (mut f, mut bin) = (Fleet::default(), Bin::default());
+        let who = pretend::add(Thing { model: 1000, hp: 200, most: 200, ..Thing::default() });
+        let seat = if driver { who } else { Entity::default() };
+        let car = pretend::add(Thing { car: true, model: 5, pos: [30.0, 41.0, 0.0], vel: [8.0, 0.0, 0.0], seats: std::array::from_fn(|i| if i == 0 { seat } else { Entity::default() }), ..Thing::default() });
+        let mut time = 0;
+        let mut go = |f: &mut Fleet, bin: &mut Bin, ms: f64, told: Option<f32>| for _ in 0..(ms / 50.0) as u32 {
+            pretend::step(50.0);
+            game::new_frame();
+            game::FRAME.fetch_add(1, Relaxed);
+            let t = now();
+            time += 50;
+            if let Some(speed) = told {
+                f.hear(Traffic { time, cars: vec![Car { id: 7, model: 5, driver: 1000, pos: [30.0 + time as f32 * speed / 1000.0, 40.0, 0.0], vel: [speed, 0.0, 0.0], ..Car::default() }] }, t);
+            }
+            f.run(t, me, [0.0; 3], None, &[], false, u32::MAX, &none, bin, None);
+            bin.empty(t);
+        };
+        go(&mut f, &mut bin, 2000.0, Some(8.0));
+        assert_eq!(f.cars[&7].wheels.entity, Some(car), "taken over, not made beside it");
+        if stops { go(&mut f, &mut bin, 1000.0, Some(0.0)) }
+        let wander = pretend::often("TASK_VEHICLE_DRIVE_WANDER");
+        go(&mut f, &mut bin, FORGET_MS + 1500.0, None);
+        assert!(!f.has(car) && game::alive(car) && bin.is_empty(), "driver {driver}, stops {stops}: {} in the bin", bin.len());
+        if driver {
+            assert!(game::alive(who) && game::in_seat(car, DRIVER) == Some(who) && pretend::often("TASK_VEHICLE_DRIVE_WANDER") == wander + 1, "drives on");
+        }
+        pretend::with(|w| { w.all.retain(|e, _| *e == me); w.order.retain(|e| *e == me) });
+    }
+}
+
+#[test]
+fn what_was_dealt_counts_from_nothing_after_a_new_line_and_only_with_that_player() {
+    let _game = pretend::start();
+    let mut f = Fleet::default();
+    let of = |id: Id, n: u16| u16::from(id) << 13 | n;
+    f.hear_from(0, Traffic { time: 10, cars: vec![Car { id: of(0, 5), model: 5, ..Car::default() }] }, 1000.0);
+    f.hear_from(1, Traffic { time: 10, cars: vec![Car { id: of(1, 5), model: 5, ..Car::default() }] }, 1000.0);
+    for (from, id) in [(0, of(0, 5)), (1, of(1, 5))] {
+        f.dealt.insert(id, (120, 1000.0));
+        f.dealt.insert(id + 1, (80, 1000.0));
+        f.cars.get_mut(&id).unwrap().pilot = crate::drivers::Copy::after(120);
+        f.harm.add(from, crate::people::Hit { id, lost: 120, dead: false });
+    }
+    f.new_player(1, false);
+    assert_eq!((f.dealt.contains_key(&of(0, 6)), f.dealt.contains_key(&of(1, 6)), f.dealt.len()), (true, false, 2));
+    assert_eq!([of(0, 5), of(1, 5)].map(|id| f.cars[&id].pilot.lost()), [120, 0]);
+    let told: Vec<_> = f.harm.due(2000.0).into_iter().map(|h| h.0).collect();
+    assert_eq!(told, [0]);
+}

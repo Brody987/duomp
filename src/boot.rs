@@ -4,14 +4,16 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
     Thread32Next};
 use windows_sys::Win32::System::LibraryLoader::{GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryExW};
+    GET_MODULE_HANDLE_EX_FLAG_PIN, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleBaseNameW, GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetThreadDescription, OpenThread,
     THREAD_QUERY_LIMITED_INFORMATION};
+
+use crate::patch::{NO_MORE, NtGetNextThread};
 
 #[repr(C)]
 struct TitleInfo {
@@ -20,6 +22,13 @@ struct TitleInfo {
     image_base: *mut c_void,
     image_size: u64,
     exe_path: *const u16,
+}
+
+/// Keeps this file loaded until the game ends.
+pub fn stay() {
+    let mut module = std::ptr::null_mut();
+    // SAFETY: an address in this module; it only counts it as in use for good.
+    unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, stay as *const u16, &mut module) };
 }
 
 pub fn this_file() -> Option<PathBuf> {
@@ -100,8 +109,56 @@ fn is_larp(image: HMODULE) -> bool {
     String::from_utf16_lossy(&name[..n]).to_lowercase().starts_with("larp-image-")
 }
 
+/// Asked every few milliseconds while the game loads, so only this process's own threads are gone through where that
+/// works: a list of every thread there is on the computer takes milliseconds to make.
 fn has_thread(wanted: &str) -> bool {
-    // SAFETY: a snapshot and handles we own, closed here; descriptions are freed after reading.
+    if !crate::wine::on() && let Some(found) = has_own_thread(wanted) {
+        return found;
+    }
+    has_listed_thread(wanted)
+}
+
+/// None: it can't be told this way.
+fn has_own_thread(wanted: &str) -> Option<bool> {
+    let mut last: HANDLE = std::ptr::null_mut();
+    loop {
+        let mut next: HANDLE = std::ptr::null_mut();
+        // SAFETY: plain calls; `last` is a handle we own or none, and is closed once the next one is there.
+        let done = unsafe {
+            let done = NtGetNextThread(GetCurrentProcess(), last, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut next);
+            if !last.is_null() {
+                CloseHandle(last);
+            }
+            done
+        };
+        if done != 0 {
+            return (done == NO_MORE).then_some(false);
+        }
+        if is_named(next, wanted) {
+            // SAFETY: ours, and not used any more.
+            unsafe { CloseHandle(next) };
+            return Some(true);
+        }
+        last = next;
+    }
+}
+
+fn is_named(thread: HANDLE, wanted: &str) -> bool {
+    let mut name = std::ptr::null_mut();
+    // SAFETY: a handle we own; the description ends with a 0 and is freed after reading.
+    unsafe {
+        if GetThreadDescription(thread, &mut name) < 0 || name.is_null() {
+            return false;
+        }
+        let len = (0..256).take_while(|i| *name.add(*i) != 0).count();
+        let is = String::from_utf16_lossy(std::slice::from_raw_parts(name, len)) == wanted;
+        LocalFree(name.cast());
+        is
+    }
+}
+
+fn has_listed_thread(wanted: &str) -> bool {
+    // SAFETY: a snapshot and handles we own, closed here.
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -114,12 +171,7 @@ fn has_thread(wanted: &str) -> bool {
             if t.th32OwnerProcessID == GetCurrentProcessId() {
                 let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, t.th32ThreadID);
                 if !h.is_null() {
-                    let mut name = std::ptr::null_mut();
-                    if GetThreadDescription(h, &mut name) >= 0 && !name.is_null() {
-                        let len = (0..256).take_while(|i| *name.add(*i) != 0).count();
-                        found = String::from_utf16_lossy(std::slice::from_raw_parts(name, len)) == wanted;
-                        LocalFree(name.cast());
-                    }
+                    found = is_named(h, wanted);
                     CloseHandle(h);
                 }
             }
@@ -201,7 +253,7 @@ fn saves(root: &Path) {
             return;
         }
         if started() || began.elapsed() > Duration::from_secs(60) {
-            return crate::saves::tell(root, "Saves not changed: the last game was still closing. Close it fully and start it again");
+            return crate::saves::tell(root, "Saves not changed: the last game was still closing. Restart it fully");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -254,13 +306,16 @@ mod tests {
 
     #[test]
     fn named_threads_are_found_and_no_game_is_seen_where_there_is_none() {
-        assert!(!has_thread("title-main") && names_work() && !has_thread("duomp-named"));
+        assert!(!has_thread("title-main") && names_work());
+        // The system clears one that has ended off its list a moment later.
+        assert!((0..2000).any(|_| !has_thread("duomp-named") || { std::thread::sleep(Duration::from_millis(1)); false }));
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let t = std::thread::Builder::new().name("title-main".into()).spawn(move || rx.recv()).unwrap();
         let began = Instant::now();
         while !has_thread("title-main") {
             assert!(began.elapsed() < Duration::from_secs(5));
         }
+        assert!(has_listed_thread("title-main") && has_own_thread("title-main") == Some(true) && has_own_thread("title-mai") == Some(false));
         drop(tx);
         let _ = t.join();
         assert!(game().is_none());

@@ -27,7 +27,13 @@ pub(super) fn with(n: usize) -> &'static [usize] {
 }
 
 const BEGINS_IS: [u8; 19] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xD8, 0, 0, 0];
+/// Which of the 64 places is this thread's: mov eax, gs:[48h]; mov edx, eax; shr edx, 2; and edx, 3Fh.
+#[cfg(not(target_os = "linux"))]
 const SLOT: [u8; 16] = [0x65, 0x8B, 0x04, 0x25, 0x48, 0, 0, 0, 0x89, 0xC2, 0xC1, 0xEA, 2, 0x83, 0xE2, 0x3F];
+/// Linux: threads are numbered one after the other, not in fours, so nothing is shifted out (a nop instead): those
+/// made together would have one place among them.
+#[cfg(target_os = "linux")]
+const SLOT: [u8; 16] = [0x65, 0x8B, 0x04, 0x25, 0x48, 0, 0, 0, 0x89, 0xC2, 0x0F, 0x1F, 0, 0x83, 0xE2, 0x3F];
 pub(super) fn begins(data: usize, turns: Turns, is: &[u8], back: usize) -> Vec<u8> {
     let mut c = Code(Vec::new());
     c.put(&[0x9C, 0x50, 0x51, 0x52, 0x53]); // pushfq; push rax, rcx, rdx, rbx
@@ -89,11 +95,14 @@ pub(super) fn ends(data: usize, turns: Turns, is: &[u8], back: usize) -> Vec<u8>
         c.land(other);
         c.put(&[0x5A, 0x58]); // pop rdx, rax
     }
-    c.put(&[0x48, 0xB9]).put(&(data + turns.at).to_le_bytes()).put(&[0x83, 0x39, 0]); // mov rcx, at them; cmp dword [rcx], 0
+    c.put(&[0x50, 0x52, 0x48, 0xB9]).put(&(data + turns.at).to_le_bytes()).put(&[0x8B, 0x01]); // push rax, rdx; mov rcx, at them; mov eax, [rcx]
+    let again = c.0.len();
+    c.put(&[0x85, 0xC0]); // test eax, eax
     let none = c.hop(0x7E);
-    c.put(&[0xF0, 0xFF, 0x09]); // lock dec dword [rcx]
+    c.put(&[0x8D, 0x50, 0xFF, 0xF0, 0x0F, 0xB1, 0x11]); // lea edx, [rax-1]; lock cmpxchg [rcx], edx: never below none, whoever sets it to none meanwhile
+    c.put(&[0x75, (again as i64 - (c.0.len() as i64 + 2)) as i8 as u8]); // jne again
     c.land(none);
-    c.put(is).put(&jump(back));
+    c.put(&[0x5A, 0x58]).put(is).put(&jump(back)); // pop rdx, rax
     c.0
 }
 
@@ -132,7 +141,7 @@ pub fn deletes(name: &str) -> bool {
 mod tests {
     use super::super::NAMES;
     use super::super::more::tests::{RAX, RCX, RSP, Rig, WAY, alike, at};
-    use super::super::tests::{counted, made, thing};
+    use super::super::tests::{as_a_thread_of_the_game, counted, made, thing};
     use super::*;
     use std::sync::atomic::AtomicU32;
 
@@ -223,7 +232,7 @@ mod tests {
         f[2](); // counted below, had it waited
         assert_eq!((at_them(data, round).load(SeqCst), at_them(data, TURNS).load(SeqCst), counted(data, BEGINS)), (1, 1, 0));
         f[3]();
-        assert!(std::thread::spawn(move || { let t = took(f[2]); f[3](); t }).join().unwrap() >= 500);
+        assert!(std::thread::spawn(move || { as_a_thread_of_the_game(); let t = took(f[2]); f[3](); t }).join().unwrap() >= 500);
         gave_up(data).store(0, SeqCst);
         f[1]();
         assert!(inside(data).iter().all(|i| i.load(SeqCst) == 0));
@@ -254,7 +263,20 @@ mod tests {
         let (code, data) = made(|d| [begins(d, TURNS, RET, 0), ends(d, TURNS, RET, 0)].concat());
         // SAFETY: the code just made, which keeps every register but rcx and comes back with `ret`.
         let [begin, end] = [code, code + ends_at].map(|c| unsafe { std::mem::transmute::<usize, extern "win64" fn()>(c) });
-        let threads: Vec<_> = (0..6).map(|_| std::thread::spawn(move || {
+        // However it ends, the workers stop: left running after a failed assert they kept every core of a small
+        // machine busy, and each test after this one that waits for a thread of its own failed with it (CI).
+        struct Stop;
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                END.store(true, SeqCst);
+            }
+        }
+        let stop = Stop;
+        // One core each beside this thread's. With more workers than that, as on CI's four, one that is inside is
+        // put off by others that spin while they wait, and the change finds nobody at work only by chance.
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(1, 6);
+        let threads: Vec<_> = (0..workers).map(|_| std::thread::spawn(move || {
+            as_a_thread_of_the_game();
             let mut n = 0u32;
             while !END.load(SeqCst) {
                 begin();
@@ -268,7 +290,8 @@ mod tests {
         })).collect();
         let (mut most, mut changes) = (std::time::Duration::ZERO, 0);
         let began = std::time::Instant::now();
-        while began.elapsed().as_millis() < 300 {
+        // The shortest sleep of Windows is 16 ms while nothing asks for a finer clock.
+        while began.elapsed().as_millis() < 300 || changes <= 20 && began.elapsed().as_secs() < 10 {
             let (turn, waited) = step::take(Some(changing(data)), 7, std::time::Duration::from_secs(5), || {
                 gave_up(data).store(0, SeqCst);
                 at_them(data, TURNS).load(SeqCst) > 0
@@ -282,7 +305,7 @@ mod tests {
             changes += 1;
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
-        END.store(true, SeqCst);
+        drop(stop);
         let done: u32 = threads.into_iter().map(|t| t.join().unwrap()).sum();
         println!("{changes} changes, the longest wait {most:?}, {done} pieces of work, {} waited", counted(data, BEGINS));
         assert_eq!((TOGETHER.load(SeqCst), at_them(data, TURNS).load(SeqCst)), (0, 0));

@@ -28,7 +28,10 @@ pub(super) fn with(n: usize) -> &'static [usize] {
     match n {
         OWNER_JOB | OWNER_READ | OWNER_WRITE => &[OWNER_JOB, OWNER_READ, OWNER_WRITE, OWNER_CLEAN, OWNER_WALK, OWNER_WALK_2],
         _ => match super::events::with(n) {
-            [] => super::known::with(n),
+            [] => match super::outline::with(n) {
+                [] => super::known::with(n),
+                both => both,
+            },
             both => both,
         },
     }
@@ -337,7 +340,7 @@ pub(super) fn sites(b: usize, data: usize) -> Vec<Site> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::tests::{RESTORE, SAVE, counted, made, thing};
+    use super::super::tests::{RESTORE, SAVE, as_a_thread_of_the_game, counted, made, thing};
     use super::super::{CODE, COUNTS, lay, memory};
     use super::*;
     use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -374,6 +377,7 @@ pub(super) mod tests {
             made(|_| [&c, RESTORE].concat()).0
         }
         pub(in crate::patch) fn run(&self, code: usize, regs: &[(usize, u64)]) -> [u64; 19] {
+            as_a_thread_of_the_game();
             let mut r: [u64; 16] = std::array::from_fn(mark);
             regs.iter().for_each(|(i, v)| r[*i] = *v);
             let mut c = [SAVE, &[0x48, 0xB8]].concat(); // mov rax, ours; mov [rax+98h], rsp
@@ -383,9 +387,20 @@ pub(super) mod tests {
                 c.extend([0x48 | (i as u8 >> 3) << 2, 0x8B, 0x41 | (i as u8 & 7) << 3, i as u8 * 8]); // mov r, [rcx+8i]
             }
             c.extend(jump(code));
-            // SAFETY: the code just made, called as it is written; it ends in one of our ways.
-            let go: extern "win64" fn(*const u64) = unsafe { std::mem::transmute(made(|_| c.clone()).0) };
-            go(std::hint::black_box(&r).as_ptr());
+            let go = made(|_| c.clone()).0;
+            // The game's code keeps none of xmm6 to xmm15 (one way out loads xmm6 from the game's frame, which here is
+            // ours), so the call says it changes them all. Called as a plain function, a build may keep a number of
+            // the test's there across it: CI's did (LTO off), and read a length that was no length.
+            // SAFETY: the code just made, called as it is written, with the room a call has above it; it ends in one of
+            // our ways, which give back rbx, rbp, rsi, rdi and r12 to r15 and the stack.
+            unsafe {
+                std::arch::asm!(
+                    "sub rsp, 32", "call {go}", "add rsp, 32",
+                    go = in(reg) go, in("rcx") std::hint::black_box(&r).as_ptr(), clobber_abi("win64"),
+                    out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _,
+                    out("xmm11") _, out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+                );
+            }
             // SAFETY: ours, leaked, and written by the way it ended in.
             unsafe { std::ptr::read_volatile(self.0 as *const [u64; 19]) }
         }
@@ -573,6 +588,7 @@ pub(super) mod tests {
         windows_sys::Win32::System::Threading::Sleep as *const () as usize
     }
     pub(in crate::patch) fn framed(make: impl Fn(usize) -> (Vec<u8>, usize)) -> (usize, usize) {
+        as_a_thread_of_the_game();
         let at = memory().unwrap();
         let (code, framed) = make(at + CODE);
         (lay(at, &[Site { at: 0, expect: &[], code, out: Vec::new(), framed }]).unwrap()[0], at + CODE)
@@ -624,6 +640,7 @@ pub(super) mod tests {
             .map(|_| {
                 let (one, line) = (one.clone(), line.clone());
                 std::thread::spawn(move || {
+                    as_a_thread_of_the_game();
                     for _ in 0..300 {
                         if line.wait().is_leader() {
                             one[0].store(0x5000, SeqCst);
@@ -649,6 +666,7 @@ pub(super) mod tests {
     }
 
     fn turns<const N: usize>(job: usize) -> ([usize; N], usize) {
+        as_a_thread_of_the_game();
         let base = memory().unwrap();
         let data = base + CODE;
         let all: Vec<Site> = (0..N)
@@ -664,7 +682,7 @@ pub(super) mod tests {
     fn those_at_the_maps_take_turns_and_a_broken_one_holds_nobody_up() {
         static INSIDE: AtomicU32 = AtomicU32::new(0);
         static RUNS: AtomicU32 = AtomicU32::new(0);
-        extern "C-unwind" fn job(what: usize, more: usize, last: usize) -> usize {
+        extern "win64-unwind" fn job(what: usize, more: usize, last: usize) -> usize {
             assert_eq!(INSIDE.fetch_add(1, SeqCst), 0, "two at once");
             std::thread::yield_now();
             RUNS.fetch_add(1, SeqCst);
@@ -676,13 +694,21 @@ pub(super) mod tests {
         }
         let (all, data) = turns::<3>(job as *const () as usize);
         // SAFETY: the code just made, called as it is written; a panic can cross it.
-        let all = all.map(|f| unsafe { std::mem::transmute::<usize, extern "C-unwind" fn(usize, usize, usize) -> usize>(f) });
-        let threads: Vec<_> = (0..6).map(|n| std::thread::spawn(move || (100..400).for_each(|i| assert_eq!(all[n % 3](i, n, 7), 7_000_000 + n * 10_000 + i)))).collect();
+        let all = all.map(|f| unsafe { std::mem::transmute::<usize, extern "win64-unwind" fn(usize, usize, usize) -> usize>(f) });
+        let threads: Vec<_> = (0..6).map(|n| std::thread::spawn(move || {
+            as_a_thread_of_the_game();
+            (100..400).for_each(|i| assert_eq!(all[n % 3](i, n, 7), 7_000_000 + n * 10_000 + i))
+        })).collect();
         threads.into_iter().for_each(|t| t.join().unwrap());
         let lock = lock_at(data, CONTACT_LOCKS);
         assert_eq!((RUNS.load(SeqCst), lock.load(SeqCst)), (1800, 0));
 
+        #[cfg(windows)]
         assert!(std::panic::catch_unwind(|| all[0](13, 0, 0)).is_err());
+        // Linux: nothing finds its way out through made code, so the lock is left as a broken job leaves it.
+        #[cfg(not(windows))]
+        // SAFETY: a plain question.
+        lock.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() } as _, SeqCst);
         // SAFETY: a plain question.
         assert_eq!(lock.load(SeqCst) as u32, unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
         let waited = counted(data, 1);
@@ -721,7 +747,10 @@ pub(super) mod tests {
         LOCK.store(lock as *const _ as usize, SeqCst);
         // SAFETY: the code just made, called as it is written.
         let both = both.map(|f| unsafe { std::mem::transmute::<usize, extern "win64" fn(u64) -> u64>(f) });
-        let slow = std::thread::spawn(move || both[0](1));
+        let slow = std::thread::spawn(move || {
+            as_a_thread_of_the_game();
+            both[0](1)
+        });
         while STEP.load(SeqCst) != 1 {
             std::thread::yield_now();
         }
