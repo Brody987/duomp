@@ -4,13 +4,14 @@ Duomp as a native mod for [PengVIn](https://github.com/bit-twins/PengVIn-for-RDN
 
 ## Building it
 
-On Linux with Rust and a C compiler:
+On Linux with Rust, a C compiler and ALSA's development files (`libasound2-dev`, for the voice chat):
 
 ```sh
 cargo build --release --lib --bin duomp-net
+cargo build --release -p duomp-voice
 ```
 
-`target/release/libduomp.so`, `target/release/duomp-net` and `pengvin/package/mod.toml` go in one folder called `duomp` in PengVIn's mods folder.
+`target/release/libduomp.so`, `target/release/duomp-net`, `target/release/duomp-voice` and `pengvin/package/mod.toml` go in one folder called `duomp` in PengVIn's mods folder.
 
 ## How it fits together
 
@@ -18,6 +19,7 @@ cargo build --release --lib --bin duomp-net
 | --- | --- |
 | `src/linux` | What ScriptHook VI does on Windows, on top of PengVIn's mod interface: the game's functions, keys, rounds, the clipboard, where the saves are |
 | `src/bin/duomp-net.rs`, `src/wire.rs`, `src/linux/remote.rs` | PengVIn keeps the game off the internet. So `src/link.rs` runs in a small program of its own, which the mod starts through PengVIn and talks to over a pipe |
+| `pengvin/voice`, `src/linux/voice.rs` | The voice chat's sound: a program of its own as well, so the mod loads on a system without ALSA's library. Without it only the voices are missing |
 | `pengvin/win` | The few Windows calls the shared code makes, done the Linux way, so that code stays the same for both |
 | `pengvin/c` | The same for the C files |
 | `pengvin/natives.in` | The game's functions by number, from NativeDB (CC BY 4.0) |
