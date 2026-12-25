@@ -49,6 +49,7 @@ kept! {
     they_climb: Option<(Ride, f64, f64)> = None,
     kept_out: Option<((Entity, i32), f64)> = None,
     contest: Contest<Entity> = Contest::default(),
+    leap: Leap = Leap::default(),
     theirs_only: Option<(Entity, Entity)> = None,
     arms: crate::arms::Arms = Default::default(),
     outfits: crate::outfits::Sync = Default::default(),
@@ -57,6 +58,7 @@ kept! {
     damage: Damage = Damage::default(),
     swings: Swings = Swings::default(),
     things: crate::things::Things = Default::default(),
+    phone: crate::phone::Theirs = Default::default(),
     load: crate::carry::Carry = Default::default(),
     ambience: Ambience = Ambience::default(),
     paint: Paint = Paint::default(),
@@ -76,6 +78,7 @@ pub(super) struct Cars {
 pub(super) struct My {
     pub arms: crate::arms::Arms,
     pub things: crate::things::Things,
+    pub phone: crate::phone::Own,
     pub load: crate::carry::Carry,
     pub swings: Swings,
     pub signals: Signals,
@@ -224,7 +227,7 @@ impl App {
             }
             (self.log)(&format!("mates: player {} (serial {}): everything is shared with them", s.id, s.serial));
             let mut m = Mate::new(s.serial);
-            if let Some(o) = self.others.hand_over(s.id) {
+            if let Some(o) = self.others.hand_over(s) {
                 (m.body, m.track, m.feed, m.joined, m.heard_at) = o;
                 m.greeted = m.joined.is_some();
                 if now - m.heard_at < 4000.0 {
@@ -274,7 +277,7 @@ impl App {
     }
 
     pub(super) fn all_held(&self) -> Vec<Entity> {
-        self.load.held().into_iter().chain(self.mates.values().chain(&self.leaving).flat_map(|m| m.load.held())).flatten().collect()
+        self.load.held().into_iter().chain(self.mates.values().chain(&self.leaving).flat_map(|m| m.load.held())).chain(self.my.load.held()).flatten().collect()
     }
 
     pub(super) fn mates_age(&mut self, now: f64, slept: Option<f64>) {
@@ -356,19 +359,13 @@ impl App {
     }
 
     pub(super) fn greet_mates(&mut self, now: f64) {
-        let mut died = Vec::new();
         for m in self.mates.values_mut().filter(|m| m.greeted && now - m.heard_at < 4000.0) {
             let Some(s) = m.track.latest() else { continue };
             if !s.name.is_empty() {
                 m.joined = Some(s.name.clone());
             }
-            let dead = s.flags & state::DEAD != 0;
-            if dead && !m.dead[1] {
-                died.extend(m.joined.clone());
-            }
-            m.dead[1] = dead;
+            m.dead[1] = s.flags & state::DEAD != 0;
         }
-        died.into_iter().for_each(|name| self.chat.say(&format!("{name} died"), now));
     }
 
     pub(super) fn seats_by_id(&self) -> Vec<(Id, (Entity, i32))> {
@@ -395,6 +392,10 @@ impl App {
         let Some(mut m) = self.mates.remove(&id) else { return false };
         m.swap(self);
         self.leaving.push(m);
+        // A trip to them is one to the friend from now on.
+        if self.trip_to == Some(id) {
+            self.trip_to = None;
+        }
         true
     }
 
@@ -434,6 +435,21 @@ impl App {
         self.mates.iter().filter(|(_, m)| now - m.heard_at < 4000.0).filter_map(|(id, m)| Some((*id, m.track.now(now)?))).collect()
     }
 
+    /// The friends' bodies, and which of them may show how the player's own moves.
+    pub(super) fn posed(&self, now: f64) -> Vec<crate::pose::Shown> {
+        let one = |id: Id, track: &Track, body: &Body, vitals: &Vitals, swings: &Swings| {
+            let entity = body.entity.filter(|e| body.shown() && game::alive(*e))?;
+            let may = track.latest().is_some_and(|f| crate::pose::alike(f, entity, self.set.poses_in_cars)) && !track.stale(now) && !vitals.is_down() && !body.moves.untouchable() && !body.moves.lies() && !swings.at_work();
+            Some(crate::pose::Shown { id: id.into(), body: entity, may })
+        };
+        let friend = one(self.partner.unwrap_or(HOST_ID), &self.track, &self.body, &self.vitals, &self.swings);
+        friend.into_iter().chain(self.mates.iter().filter_map(|(id, m)| one(*id, &m.track, &m.body, &m.vitals, &m.swings))).collect()
+    }
+
+    pub(super) fn mates_posed(&mut self, whole: &[crate::pose::Who]) {
+        self.mates.iter_mut().for_each(|(id, m)| m.body.posed = whole.contains(&(*id).into()));
+    }
+
     pub(super) fn mates_ride(&self, now: f64) -> bool {
         self.mates.values().any(|m| now - m.heard_at < 4000.0 && (m.they_climb.as_ref().is_some_and(|w| now - w.2 < CLIMB_MS) || m.track.latest().is_some_and(|f| f.ride.is_some())))
     }
@@ -464,13 +480,15 @@ impl App {
             }
         }
         c.figures = self.partner.zip(self.body.entity).into_iter().chain(self.mates.iter().filter_map(|(id, m)| Some((*id, m.body.entity?)))).collect();
-        if let Some((mine, _)) = game::player().and_then(game::ride) {
+        // Asked once for both: nothing between moves the player.
+        let ride = game::once("player", Entity::default(), game::player).and_then(game::ride);
+        if let Some((mine, _)) = ride {
             let theirs = self.partner.zip(self.their_seat).into_iter().chain(self.mates.iter().filter_map(|(id, m)| Some((*id, m.their_seat?))));
             c.riders = theirs.filter(|s| s.1.0 == mine).map(|s| s.0).chain([self.me_id]).collect();
             c.riders.sort_unstable();
         }
         self.cars_of = c;
-        let mine = game::player().and_then(game::ride).map(|m| m.0);
+        let mine = ride.map(|m| m.0);
         let mut along = vec![self.me_id];
         if mine.is_some() {
             along.extend(self.partner.filter(|_| self.rides_in() == mine));
@@ -501,7 +519,7 @@ impl App {
             return (false, *n);
         }
         if knows {
-            let told = self.fleet.id_of(car);
+            let told = self.copy_number(car);
             if told != 0 {
                 return (false, told);
             }
@@ -512,7 +530,19 @@ impl App {
                 return (false, sides::rides_with(*id));
             }
         }
-        (false, if self.hosting { self.sender.id_of(car) } else { self.fleet.id_of(car) })
+        (false, if self.hosting { self.own_number(car) } else { self.copy_number(car) })
+    }
+
+    /// The number the others know a car of this game by, and the one a copy of theirs was told with.
+    pub(super) fn own_number(&self, car: Entity) -> u16 {
+        self.sender.number_of(&self.cops.1, car)
+    }
+    pub(super) fn copy_number(&self, car: Entity) -> u16 {
+        match self.fleet.id_of(car) {
+            // Version 11 counted its police cars like the street's: such a number would mean another car there.
+            0 => Some(self.cop_fleet.id_of(car)).filter(|n| sides::of_police(*n)).unwrap_or(0),
+            n => n,
+        }
     }
 
     pub(super) fn my_car_of(&self, r: &Ride) -> Option<Entity> {
@@ -527,7 +557,7 @@ impl App {
     }
 
     pub(super) fn my_numbered(&self, id: u16) -> Option<Entity> {
-        self.sender.find(id).filter(|_| id != 0 && (self.hosting || self.me_id != HOST_ID && id >> 13 == u16::from(self.me_id)))
+        self.sender.find(id).or_else(|| self.cops.1.find(id)).filter(|_| id != 0 && (self.hosting || self.me_id != HOST_ID && id >> 13 == u16::from(self.me_id)))
     }
 
     pub(super) fn meant(&self, r: &Ride) -> Meant {

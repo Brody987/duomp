@@ -6,6 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 pub const TAG: u8 = 12;
 const LIMIT: usize = 48;
+/// Said once when a piece of a friend's clothes can't be put on here: shown under the menu's list, so it fits there.
+const NEEDS_KIT: &str = "A piece of their clothes is left out: only street people wear it";
+const TURNED_OFF: &str = "Shared clothes are off until a restart: the game failed";
 const ITEMS: &[(u32, u8)] = include!("garments.in");
 static FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -400,7 +403,7 @@ impl Sync {
             Ok(packet) => packet,
             Err(reason) => {
                 FAILED.store(!cfg!(test), Relaxed);
-                self.notice = Some("Clothes disabled for this session.");
+                self.notice = Some(TURNED_OFF);
                 log(&format!("outfits disabled for this session: {reason}"));
                 None
             }
@@ -536,12 +539,11 @@ impl Sync {
             }
             3 => {
                 if !self.needs_kit {
-                    self.notice =
-                        Some("Missing clothing kit. Untested extras can load it but may freeze.");
+                    self.notice = Some(NEEDS_KIT);
                     self.needs_kit = true;
                 }
                 log(&format!(
-                    "outfits: {change:?} needs an NPC kit, waiting for extras"
+                    "outfits: {change:?} needs an NPC kit, left out"
                 ));
                 fit.skip.push(change);
                 fit.pending = None;
@@ -583,6 +585,14 @@ mod tests {
         let dressed = Outfit { model: 1, items: vec![shirt, pants, shoes] };
         assert_eq!(difference(&dressed, &have, &[]), None);
     }
+
+    #[test]
+    fn what_the_clothes_say_fits_the_menu() {
+        for text in [NEEDS_KIT, TURNED_OFF] {
+            assert!(crate::menu::tests::fits_under_the_list(text, 0.28), "{text}");
+        }
+    }
+
     fn look(ids: &[Piece]) -> Outfit {
         Outfit {
             model: 123,
@@ -789,5 +799,19 @@ mod tests {
         let unrelated = vec![0u8; 0x526E340 + 16];
         // SAFETY: the buffer spans all signature offsets.
         assert_eq!(unsafe { wardrobe_check(unrelated.as_ptr() as usize) }, 0);
+    }
+
+    #[test]
+    fn nothing_sent_ends_the_game() {
+        let (mut theirs, have) = (Sync::default(), Outfit { model: 123, items: vec![first(0), first(10), first(15)] });
+        let mut two = [item(1, 0), item(10, 0)];
+        two.sort();
+        crate::state::shaken(&[test_packet(), look(&two).encode(5)], |b| {
+            if let Some((_, o)) = Outfit::decode(b) {
+                assert!(o.items.len() <= LIMIT && o.items.windows(2).all(|p| p[0].id < p[1].id));
+                difference(&o, &have, &[]);
+            }
+            theirs.receive(0.0, b);
+        });
     }
 }
