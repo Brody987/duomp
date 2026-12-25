@@ -51,6 +51,7 @@ const GETS_IN: f32 = 6.0;
 const STOPS_MS: f64 = 500.0;
 const SHARED_SAVE: &str = "shared-save.bin";
 const TRAFFIC_MS: f64 = 66.0;
+const CROWD_MS: f64 = 66.0;
 const CHECK_CARS: u32 = 130;
 const UNICODE_TEXT: u32 = 13;
 
@@ -95,12 +96,24 @@ struct Settings {
     poses: bool,
     poses_in_cars: bool,
     map_icons: bool,
+    /// How many cars and people the streets have while this player hosts, in hundredths of what the game would make.
+    host_cars: u8,
+    host_people: u8,
     pvp: bool,
     allow_bring: bool,
     debug: bool,
     share_save: bool,
     join_save: bool,
     look: u8,
+}
+
+/// Fewer by default: there is less to share then, and what is there comes over sooner.
+const HOSTS_AMOUNT: u8 = 50;
+fn amount(said: Option<&str>) -> u8 {
+    said.and_then(|v| v.parse().ok()).filter(|n| *n <= 100).unwrap_or(HOSTS_AMOUNT)
+}
+fn next_amount(now: u8) -> u8 {
+    [25, 50, 75, 100].into_iter().find(|n| *n > now).unwrap_or(0)
 }
 
 impl Settings {
@@ -148,6 +161,8 @@ impl Settings {
             poses: on("share_poses", true),
             poses_in_cars: on("poses_in_cars", true),
             map_icons: on("map_icons", true),
+            host_cars: amount(get("host_cars")),
+            host_people: amount(get("host_people")),
             pvp: on("pvp", false),
             allow_bring: always("allow_bring", true),
             debug: cfg!(feature = "dev") && on("debug", false),
@@ -160,6 +175,7 @@ impl Settings {
     fn save(&self, dir: &Path) {
         let mut text = format!("name={}\nlook={}\n", self.name, self.look);
         text += &format!("voice={}\nvoice_key={}\nvoice_far={}\nvoice_volume={}\n", self.voice.mode.word(), crate::voice::key_name(self.voice.key), self.voice.far as u8, self.voice.volume);
+        text += &format!("host_cars={}\nhost_people={}\n", self.host_cars, self.host_people);
         for (k, v) in [("names", self.names), ("share_time", self.share_time), ("share_traffic", self.share_traffic),
             ("make_up_ping", self.make_up_ping), ("share_pedals", self.pedals), ("share_poses", self.poses), ("poses_in_cars", self.poses_in_cars), ("map_icons", self.map_icons), ("share_people", self.share_people), ("people_acts", self.people_acts), ("extras_on", self.extras), ("no_police", self.no_police), ("share_stars", self.share_stars), ("quick_keys", self.keys), ("flinch", self.flinch), ("share_scenes", self.share_scenes), ("auto_update", self.auto_update), ("free_roam", self.free_roam), ("crash_guards", self.guards), ("same_clothes", self.same_clothes), ("run_in_menus", self.run_in_menus), ("same_cars", self.same_cars), ("doors_shared", self.share_doors), ("share_weather", self.share_weather), ("share_outfits", self.outfits), ("cars_proven", self.cars_proven), ("pvp", self.pvp), ("share_paint", self.share_paint), ("share_load", self.share_load), ("held_things", self.share_things), ("share_songs", self.share_songs), ("allow_bring", self.allow_bring), ("debug", self.debug)] {
             text += &format!("{k}={}\n", v as u8);
@@ -490,6 +506,7 @@ impl App {
             voice_far: self.set.voice.far,
             voice_key: crate::voice::key_name(self.set.voice.key),
             voice_volume: self.set.voice.volume,
+            streets: [self.set.host_cars, self.set.host_people],
             extra: self.switches(),
             page: self.menu.page,
             emote: self.emotes.label(),
@@ -756,6 +773,8 @@ impl App {
             Act::VoiceKey => self.set.voice.key = crate::voice::next_key(self.set.voice.key),
             Act::VoiceVolume => self.set.voice.volume = crate::voice::next_volume(self.set.voice.volume),
             Act::Switch(i) => self.switch(i),
+            Act::HostCars => self.set.host_cars = next_amount(self.set.host_cars),
+            Act::HostPeople => self.set.host_people = next_amount(self.set.host_people),
             Act::More | Act::Back => {}
             Act::ShareTime => self.set.share_time ^= true,
             Act::ShareTraffic => {
@@ -2187,7 +2206,7 @@ impl App {
 
     fn street_due(&self, now: f64, status: &Status) -> bool {
         status.connected && ((self.hosting || !self.together || !self.used.is_empty()) && self.set.share_traffic && now - self.traffic_at >= TRAFFIC_MS
-            || self.hosting && self.set.share_people && now - self.crowd_at >= 90.0
+            || self.hosting && self.set.share_people && now - self.crowd_at >= CROWD_MS
             || self.stars.0 > 0 && self.set.share_people && !self.set.no_police && now - self.cops_at >= 150.0)
     }
 
@@ -2390,7 +2409,7 @@ impl App {
             self.friend_car.hand_back(now, &mut self.fleet);
         }
         self.own_ways(status);
-        if self.hosting && self.set.share_people && status.connected && now - self.crowd_at >= 90.0 && now - self.traffic_at > 20.0 {
+        if self.hosting && self.set.share_people && status.connected && now - self.crowd_at >= CROWD_MS && now - self.traffic_at > 20.0 {
             self.crowd_at = now;
             let near = self.sides.for_people();
             if !near.is_empty() {
@@ -2800,6 +2819,10 @@ impl App {
         crate::patch::full_speed(status.connected);
         if self.hosts_streets(status) {
             game::no_own_traffic();
+        }
+        if self.hosting && status.connected {
+            if self.set.host_cars < 100 { game::traffic(f32::from(self.set.host_cars) / 100.0) }
+            if self.set.host_people < 100 { game::people(f32::from(self.set.host_people) / 100.0) }
         }
     }
 
