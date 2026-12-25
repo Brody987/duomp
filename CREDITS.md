@@ -19,4 +19,5 @@ Based on GotTwoApples by TideOPL and contributors: https://github.com/TideOPL/Go
 | [menyoo-dx12](https://github.com/joeplenty/menyoo-dx12) | MIT | the idea of shared stars |
 | [4PlayersCoop](https://github.com/vyksav/4PlayersCoop) | GPL-3.0 | its build of ScriptHook VI |
 | NativeDB | CC BY 4.0 | function names |
+| [PengVIn](https://github.com/bit-twins/PengVIn-for-RDNA1) | GPL-3.0-or-later | on Linux: its mod interface (`pengvin/pengvin-mod`, unchanged) and how its own mods make people and cars |
 | [iroh](https://github.com/n0-computer/iroh) | MIT / Apache-2.0 | networking |
