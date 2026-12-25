@@ -20,7 +20,13 @@ pub enum Act {
     Names,
     Voice,
     VoiceFar,
-    Poses,
+    VoiceKey,
+    VoiceVolume,
+    /// One of the switches on the page for what is new (plugin/extra.rs).
+    Switch(u8),
+    /// That page, and the way back.
+    More,
+    Back,
     Emote,
     ShareTime,
     ShareTraffic,
@@ -45,7 +51,6 @@ pub enum Act {
     NewestSave,
     JoinSave,
     CarCheck,
-    MapIcons,
     ShareWeather,
     Pvp,
     Race,
@@ -78,7 +83,11 @@ pub struct Facts {
     pub names: bool,
     pub voice: String,
     pub voice_far: bool,
-    pub poses: bool,
+    pub voice_key: String,
+    pub voice_volume: u32,
+    pub extra: Vec<(Act, String)>,
+    /// The page for what is new is open.
+    pub page: bool,
     pub emote: Option<&'static str>,
     pub share_time: bool,
     pub share_traffic: bool,
@@ -96,7 +105,6 @@ pub struct Facts {
     pub stars_alone: bool,
     pub keys: bool,
     pub free_roam: bool,
-    pub map_icons: bool,
     pub share_weather: bool,
     pub pvp: bool,
     pub pvp_on: bool,
@@ -125,7 +133,21 @@ pub fn shown_model(look: u8, own: u64) -> u64 {
     }
 }
 
+/// The page for what is new or not tried much.
+fn more(s: &Facts) -> Vec<(Act, String)> {
+    let mut v = vec![(Act::Back, "Back".into())];
+    v.push((Act::Voice, format!("Voice chat: {}", s.voice)));
+    v.push((Act::VoiceKey, format!("Key to talk: {}", s.voice_key)));
+    v.push((Act::VoiceVolume, format!("How loud voices are: {}%", s.voice_volume)));
+    v.push((Act::VoiceFar, format!("Voices are heard: {}", if s.voice_far { "Everywhere" } else { "Nearby" })));
+    v.extend(s.extra.iter().cloned());
+    v
+}
+
 pub fn items(s: &Facts) -> Vec<(Act, String)> {
+    if s.page {
+        return more(s);
+    }
     let on = |b| if b { "On" } else { "Off" };
     let mut v = Vec::new();
     if s.online {
@@ -171,10 +193,7 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
         v.push((Act::Emote, format!("Emote: {emote} (Enter for the next)")));
     }
     v.push((Act::PasteName, format!("My name: {} (paste a new one)", s.name)));
-    v.push((Act::Voice, format!("Voice chat: {}", s.voice)));
-    v.push((Act::VoiceFar, format!("Voices are heard: {}", if s.voice_far { "Everywhere" } else { "Nearby" })));
-    v.push((Act::MapIcons, format!("Friends on the map: {}", on(s.map_icons))));
-    v.push((Act::Poses, format!("Friends move their whole body: {}", on(s.poses))));
+    v.push((Act::More, "Experimental: voice chat, body, map and more".into()));
     v.push((Act::Look, format!("My friend sees me as: {}", LOOKS[usize::from(s.look) % LOOKS.len()].0)));
     if let Some((lights, blinkers)) = s.lamps {
         v.push((Act::Lights, format!("Car lights: {lights}")));
@@ -222,13 +241,18 @@ pub fn items(s: &Facts) -> Vec<(Act, String)> {
 #[derive(Default)]
 pub struct Menu {
     pub open: bool,
+    /// On the page for what is new.
+    pub page: bool,
     at: usize,
+    /// Where the first page was left.
+    left: usize,
 }
 
 impl Menu {
     pub fn key(&mut self, vk: u32, items: &[(Act, String)]) -> Option<Act> {
         if vk == F6 {
             self.open = !self.open;
+            if std::mem::take(&mut self.page) { self.at = self.left }
             return None;
         }
         if !self.open {
@@ -238,7 +262,11 @@ impl Menu {
         match vk {
             UP => self.at = (self.at + items.len() - 1) % items.len(),
             DOWN => self.at = (self.at + 1) % items.len(),
-            ENTER => return Some(items[self.at].0),
+            ENTER => match items[self.at].0 {
+                Act::More => (self.page, self.left, self.at) = (true, self.at, 0),
+                Act::Back => (self.page, self.at) = (false, self.left),
+                act => return Some(act),
+            },
             _ => {}
         }
         None
@@ -256,7 +284,7 @@ impl Menu {
         let height = 0.16 + ROW * (shown + 2) as f32;
         game::rect(X, y, W, height, 0x1210_18E6);
         game::rect(X, y, W, 0.004, 0xFF5F_A2FF);
-        game::text("DUOMP", X + 0.012, y + 0.014, 0.5, 0xFFFF_FFFF, Align::Left);
+        game::text(if self.page { "DUOMP  Experimental" } else { "DUOMP" }, X + 0.012, y + 0.014, 0.5, 0xFFFF_FFFF, Align::Left);
         y += 0.056;
         game::text(status, X + 0.012, y, 0.32, 0xFFB3_D1FF, Align::Left);
         y += 0.038;
@@ -284,6 +312,27 @@ impl Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_new_has_a_page_and_the_way_back_leads_where_it_was() {
+        let facts = |m: &Menu| Facts { page: m.page, voice_key: "N".into(), voice_volume: 100, extra: vec![(Act::Switch(0), "Body: On".into())], ..Facts::default() };
+        let mut m = Menu::default();
+        let press = |m: &mut Menu, vk: u32| { let list = items(&facts(m)); m.key(vk, &list) };
+        press(&mut m, F6);
+        let more = items(&facts(&m)).iter().position(|i| i.0 == Act::More).unwrap();
+        (0..more).for_each(|_| assert_eq!(press(&mut m, DOWN), None));
+        assert_eq!((press(&mut m, ENTER), m.page, m.at), (None, true, 0));
+        assert!(items(&facts(&m)).iter().any(|i| i.1 == "Key to talk: N") && !items(&facts(&m)).iter().any(|i| i.0 == Act::Create));
+        press(&mut m, UP);
+        assert_eq!((press(&mut m, ENTER), m.page), (Some(Act::Switch(0)), true));
+        press(&mut m, DOWN);
+        assert_eq!((press(&mut m, ENTER), m.page, m.at), (None, false, more));
+        // Closed on it, it opens on the first page.
+        press(&mut m, ENTER);
+        press(&mut m, F6);
+        press(&mut m, F6);
+        assert_eq!((m.open, m.page, m.at), (true, false, more));
+    }
 
     #[test]
     fn only_the_host_can_kick_and_everything_final_is_asked_twice() {
