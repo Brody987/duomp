@@ -403,11 +403,11 @@ mod tests {
             let seats = [crate::link::Seat { id: 1, serial: 1 }, crate::link::Seat { id: 2, serial: 2 }];
             let asked = asked.or(Some(Act::Kick(seats[0])));
             for (online, hosting, can_send_save, save_planned, racing) in [(true, true, true, true, false), (false, false, false, false, true), (true, false, false, false, false)] {
-                let f = Facts { online, hosting, has_code: true, can_rejoin: true, friend: true, friend_car: true, name: name.clone(), names: Names::Far,
+                let f = Facts { online, hosting, has_code: true, can_rejoin: true, friend: true, friend_car: true, name: name.clone(), names: true,
                     voice: "Open, whenever you speak".into(), voice_key: "F24".into(), voice_volume: 200, streets: [100, 100], emote: Some("smoke"),
                     lamps: Some(("high beams", "hazards")), paint: true, paint_off, hosts, pvp: true, racing, can_send_save, save_planned,
                     save_doing: doing.map(String::from), save_offer: Some("SARC0015, 23 hours old".into()), friends_save: true, share_save: true,
-                    save_choice: true, look: 2, auto_update: Some(false), others: seats.iter().map(|s| (*s, name.clone())).collect(), asked, ..Facts::default() };
+                    look: 2, auto_update: Some(false), others: seats.iter().map(|s| (*s, name.clone())).collect(), asked, ..Facts::default() };
                 all.extend(items(&f));
                 all.extend(items(&Facts { page: true, ..f }));
             }
