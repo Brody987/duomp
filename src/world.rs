@@ -61,7 +61,7 @@ pub fn base() -> Option<usize> {
     *BASE.get_or_init(|| crate::boot::game().filter(|g| g.1 == SIZE as _).map(|g| g.0 as usize))
 }
 
-fn pointer(at: usize) -> Option<usize> {
+pub(crate) fn pointer(at: usize) -> Option<usize> {
     let [lo, hi] = read::<2>(at)?;
     Some((lo as usize) | (hi as usize) << 32).filter(|p| *p != 0)
 }
@@ -128,17 +128,17 @@ pub fn steerable(e: crate::game::Entity) -> bool {
     if let Some(k) = crate::game::pretend::kind(e) {
         return k != crate::game::pretend::HITCHED;
     }
-    fn look(e: crate::game::Entity) -> Option<bool> {
-        static SAME: OnceLock<bool> = OnceLock::new();
-        let base = base()?;
-        if !*SAME.get_or_init(|| bytes(base + CONTROLS, 12).is_some_and(|b| b == [0x89, 0xC8, 0x25, 0, 0, 0x3E, 0, 0x3D, 0, 0, 0x04, 0])) {
-            return None;
-        }
-        let (_, id) = object(e)?;
-        // SAFETY: the game's own look-up, its first bytes just checked. It only reads.
-        unsafe { safely::call("the look-up of a car's controls", base + CONTROLS, [id.into()]) }.map(|c| c != 0)
+    controls_of(e).is_some()
+}
+pub fn controls_of(e: crate::game::Entity) -> Option<usize> {
+    static SAME: OnceLock<bool> = OnceLock::new();
+    let base = base()?;
+    if !*SAME.get_or_init(|| bytes(base + CONTROLS, 12).is_some_and(|b| b == [0x89, 0xC8, 0x25, 0, 0, 0x3E, 0, 0x3D, 0, 0, 0x04, 0])) {
+        return None;
     }
-    look(e).unwrap_or(false)
+    let (_, id) = object(e)?;
+    // SAFETY: the game's own look-up, its first bytes just checked. It only reads.
+    unsafe { safely::call("the look-up of a car's controls", base + CONTROLS, [id.into()]) }.map(|c| c as usize).filter(|c| *c != 0)
 }
 
 const HURT: usize = 0x111_DC50;
@@ -263,6 +263,23 @@ pub fn threads() -> Vec<Thread> {
         let text = printable(&raw);
         (id != 0 && state < 4).then_some(Thread { id, state, hash, text })
     }).collect()
+}
+
+/// Only which scripts run, by the names' hashes: this is asked several times a second, and the rest of [`threads`] takes
+/// five looks at each of them.
+pub fn running() -> Vec<u32> {
+    #[cfg(test)]
+    if let Some(s) = crate::game::pretend::scripts() {
+        return s;
+    }
+    let Some(base) = base() else { return Vec::new() };
+    let (Some(list), Some(n)) = (pointer(base + THREADS), read::<1>(base + THREAD_COUNT)) else { return Vec::new() };
+    let n = (n[0] & 0xFFFF).min(512) as usize;
+    let hash = |t: usize| {
+        let t = read::<37>(t + 0x2B8)?; // up to 0x34C
+        (t[36] != 0 && t[35] & 0xFF < 4).then_some(t[0])
+    };
+    (0..n).filter_map(|i| hash(pointer(list + i * 8)?)).collect()
 }
 
 fn printable(raw: &[u8]) -> String {

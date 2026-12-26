@@ -9,12 +9,21 @@ const GUESS_MS: f64 = 250.0;
 // FasterMP lead_parts: how far ahead of the last message is still a good guess, less on foot
 // and less when the messages come unevenly.
 const LEAD_CAR_MS: f64 = 185.0;
-const LEAD_FOOT_MS: f64 = 110.0;
+const LEAD_FOOT_MS: f64 = 185.0;
 const LEAD_LEAST_MS: f64 = 35.0;
+/// How soon a changed guess of someone on foot is made good, and from how far off they are put there at once.
+const CARRY_MS: f64 = 60.0;
+const CARRIED: f32 = 1.5;
+/// A turn is made good sooner: it is seen at once when it lags.
+const TURN_MS: f64 = 25.0;
+/// How far ahead a turn is followed, and how much of it: more is seen as shaking.
+const SPIN_MS: f64 = 60.0;
+const SPIN: f32 = 0.7;
+const FALLS: f32 = 9.8;
 
 // Adapted from FasterMP puppets.rs offset_of/steady and carry (GPL-3.0-or-later).
 // See COOP-SOURCES.md. Keep milliseconds throughout and allocate nothing per packet.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Clock {
     recent: [f64; 31],
     len: usize,
@@ -38,6 +47,72 @@ impl Clock {
     }
 }
 
+thread_local! {
+    static AGO: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+/// How long ago the message came in that is read now, in ms. Messages are read with the game's next picture, all that came
+/// since the last one at once. Taken for when they came, that made the best line look as uneven as the pictures are long,
+/// and everybody was shown later than need be, by some 50 ms at 30 pictures a second.
+pub fn came_ago(ms: f64) {
+    AGO.set(ms.max(0.0));
+}
+
+/// When a message about the street really was on its way: the time it says, by how long its sender's messages take on
+/// average. Counted from when each happens to come in, everything would hop with an uneven line.
+#[derive(Clone, Copy, Default)]
+pub struct Beat {
+    clock: Clock,
+    offset: Option<f64>,
+    at: f64,
+}
+impl Beat {
+    pub fn came(&mut self, time: u32, now: f64) -> f64 {
+        let now = now - AGO.get();
+        let gap = now - f64::from(time);
+        if self.offset.is_some_and(|o| (gap - o).abs() > 2000.0) { *self = Beat::default() }
+        let offset = self.clock.steady(gap, self.offset, now - self.at);
+        (self.offset, self.at) = (Some(offset), now);
+        // Never far from when it was heard, whatever the clocks do.
+        (f64::from(time) + offset).clamp(now - 150.0, now + 60.0)
+    }
+}
+
+/// How the speed and the facing of a thing in the street changed between its last messages. What is told of its speed
+/// is how it went on average since the message before, so half of a change is made good first.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Change {
+    gain: [f32; 3],
+    spin: f32,
+    half: f32,
+}
+impl Change {
+    const STEADY: f32 = 0.6;
+
+    /// `gap` seconds went by between the two.
+    pub fn told(&mut self, was: ([f32; 3], f32), is: ([f32; 3], f32), gap: f32) {
+        let goes = |v: [f32; 3]| distance(v, [0.0; 3]) > 0.4;
+        if !(0.03..0.25).contains(&gap) || !goes(was.0) || !goes(is.0) {
+            *self = Change::default();
+            return;
+        }
+        for i in 0..3 {
+            self.gain[i] += (((is.0[i] - was.0[i]) / gap).clamp(-12.0, 12.0) - self.gain[i]) * Self::STEADY;
+        }
+        self.spin += ((wrap(is.1 - was.1) / gap).clamp(-2.5, 2.5) - self.spin) * Self::STEADY;
+        self.half = gap / 2.0;
+    }
+
+    /// What it moved, how fast it goes and how far it turned `t` seconds after it was told to go at `vel`. One that
+    /// brakes comes to a stand and doesn't go back.
+    pub fn after(&self, vel: [f32; 3], t: f32) -> ([f32; 3], [f32; 3], f32) {
+        let from: [f32; 3] = std::array::from_fn(|i| vel[i] + self.gain[i] * self.half);
+        let speed = distance(from, [0.0; 3]);
+        let along = (0..3).map(|i| self.gain[i] * from[i]).sum::<f32>() / speed.max(0.01);
+        let on = if along < -0.01 { t.min(speed / -along) } else { t };
+        (std::array::from_fn(|i| (from[i] + 0.5 * self.gain[i] * on) * on), std::array::from_fn(|i| from[i] + self.gain[i] * on), self.spin * t)
+    }
+}
+
 fn same_ride(a: &Ride, b: &Ride) -> bool {
     (a.model, a.id, a.yours, a.seat) == (b.model, b.id, b.yours, b.seat)
 }
@@ -50,16 +125,39 @@ pub struct Track {
     shown: f64,
     moved_at: f64,
     lead: f64,
+    /// Where someone on foot was shown as the last message came, less where it says: it is taken back bit by bit.
+    carry: ([f32; 3], f64),
+    /// The same of the way they face.
+    turned: f32,
     pub trip: f64,
     pub rejected: u32,
 }
 
 impl Default for Track {
-    fn default() -> Self { Track { clock: Clock::default(), samples: VecDeque::with_capacity(81), offset: None, late: 100.0, shown: DELAY_MS, moved_at: 0.0, lead: 0.0, trip: 0.0, rejected: 0 } }
+    fn default() -> Self { Track { clock: Clock::default(), samples: VecDeque::with_capacity(81), offset: None, late: 100.0, shown: DELAY_MS, moved_at: 0.0, lead: 0.0, carry: ([0.0; 3], 0.0), turned: 0.0, trip: 0.0, rejected: 0 } }
 }
 
 impl Track {
     pub fn add(&mut self, s: State, now_ms: f64) -> bool {
+        let now_ms = now_ms - AGO.get();
+        // Each message changes the guess of where they are, and so the place they are walked to: seen as small hops,
+        // worst when messages come unevenly. The change is spread over the next moments instead.
+        let shown = if s.ride.is_none() { self.now(now_ms).filter(|w| w.ride.is_none() && w.model == s.model) } else { None };
+        let taken = self.take(s, now_ms);
+        if taken {
+            (self.carry, self.turned) = (([0.0; 3], now_ms), 0.0);
+            if let (Some(was), Some(is)) = (shown, self.now(now_ms)) {
+                let off: [f32; 3] = std::array::from_fn(|i| was.pos[i] - is.pos[i]);
+                if off[0].hypot(off[1]) < CARRIED && off[2].abs() < CARRIED {
+                    self.carry.0 = off;
+                    self.turned = Some(wrap(was.heading - is.heading)).filter(|t| t.abs() < 1.0).unwrap_or(0.0);
+                }
+            }
+        }
+        taken
+    }
+
+    fn take(&mut self, s: State, now_ms: f64) -> bool {
         if let Some(last) = self.latest() {
             if now_ms - self.moved_at >= 4000.0 || s.time < last.time && s.time.wrapping_sub(last.time) < 5000 {
                 *self = Track { trip: self.trip, ..Self::default() };
@@ -76,14 +174,31 @@ impl Track {
         let wanted = (35.0 + self.late * 1.5).clamp(LEAST_DELAY_MS, DELAY_MS);
         let gone = (now_ms - self.moved_at).clamp(0.0, 100.0);
         self.shown += (wanted - self.shown).clamp(-0.06 * gone, 0.12 * gone);
-        // All of the way in a vehicle, whose path is steady, and half of it on foot.
-        let (way, most) = if s.ride.is_some() { (self.trip, LEAD_CAR_MS) } else { (self.trip * 0.5, LEAD_FOOT_MS) };
+        // All of the way in a vehicle, whose path is steady. On foot too for as long as they go on as they did, and half
+        // of it as they turn, start or stop.
+        let (way, most) = if s.ride.is_some() { (self.trip, LEAD_CAR_MS) } else { (self.trip * (0.5 + 0.5 * f64::from(self.steady(&s))), LEAD_FOOT_MS) };
+        // Taken back at once on foot: what that changes is spread by `carry`.
+        let back = if s.ride.is_some() { 0.12 } else { 1.0 };
         let lead = way.min((most - self.late * 1.5).max(LEAD_LEAST_MS));
-        self.lead += (lead - self.lead).clamp(-0.12 * gone, 0.12 * gone);
+        self.lead += (lead - self.lead).clamp(-back * gone, 0.12 * gone);
         self.moved_at = now_ms;
         self.samples.push_back(s);
         while self.samples.len() > 80 { self.samples.pop_front(); }
         true
+    }
+
+    /// 1 for someone on foot who goes as they did a moment ago, 0 for one who does otherwise.
+    fn steady(&self, s: &State) -> f32 {
+        let most = self.samples.iter().rev().take_while(|o| s.time.saturating_sub(o.time) <= 130)
+            .map(|o| (o.vel[0] - s.vel[0]).hypot(o.vel[1] - s.vel[1])).fold(0.0, f32::max);
+        (1.0 - (most - 0.3) / 1.5).clamp(0.0, 1.0)
+    }
+
+    /// How fast someone on foot turns, in a millisecond. 0 for one who faces another way at once: that doesn't go on.
+    fn spin(&self, newest: &State) -> f32 {
+        self.samples.iter().rev().map(|o| (o, newest.time.saturating_sub(o.time))).find(|o| o.1 >= 32).filter(|o| o.1 <= 120)
+            .map(|(o, gap)| wrap(newest.heading - o.heading) / gap as f32)
+            .filter(|r| r.abs() < 0.015).unwrap_or(0.0)
     }
 
     pub fn latest(&self) -> Option<&State> { self.samples.back() }
@@ -102,7 +217,10 @@ impl Track {
         }
         let mut s = self.at(now_ms)?;
         let ahead = if s.ride.is_some() || s.model != newest.model {
-            s = newest.clone();
+            // The newest as it is, but in the name's room already taken: a name is the only part that would be got again.
+            let mut name = std::mem::take(&mut s.name);
+            name.clone_from(&newest.name);
+            s = State { name, ride: newest.ride.clone(), ..*newest };
             age.min(most)
         } else {
             let start = f64::from(self.samples.front()?.time);
@@ -113,14 +231,26 @@ impl Track {
         s.pos = std::array::from_fn(|i| s.pos[i] + s.vel[i] * t);
         let t = (age.min(most) * 0.001) as f32;
         let fresh = [newest.pos[0] + newest.vel[0] * t, newest.pos[1] + newest.vel[1] * t];
-        let miss = (s.pos[0] - fresh[0]).hypot(s.pos[1] - fresh[1]);
-        if miss > 0.18 || newest.vel[0].hypot(newest.vel[1]) < 0.25
-            || s.vel[0] * newest.vel[0] + s.vel[1] * newest.vel[1] <= 0.0
-        {
-            s.pos[..2].copy_from_slice(&fresh);
-        }
+        // Even between two messages; what the next one changes about it is what `carry` spreads out.
+        s.pos[..2].copy_from_slice(&fresh);
+        let (off, since) = self.carry;
+        let left = (-(now_ms - since).max(0.0) / CARRY_MS).exp() as f32;
+        s.pos = std::array::from_fn(|i| s.pos[i] + off[i] * left);
         s.vel[..2].copy_from_slice(&newest.vel[..2]);
         s.heading = newest.heading;
+        let spin = self.spin(newest);
+        if spin != 0.0 {
+            s.heading = wrap(s.heading + spin * age.min(SPIN_MS) as f32 * SPIN);
+        }
+        if newest.flags & crate::state::JUMPING != 0 {
+            // They rise and fall as everything does, but not below where they left the ground.
+            let ground = self.samples.iter().rev().find(|o| o.flags & crate::state::JUMPING == 0).map_or(newest.pos[2], |o| o.pos[2].min(newest.pos[2]));
+            s.pos[2] = (newest.pos[2] + (newest.vel[2] - 0.5 * FALLS * t) * t).max(ground) + off[2] * left;
+            s.vel[2] = newest.vel[2] - FALLS * t;
+        }
+        if self.turned != 0.0 {
+            s.heading = wrap(s.heading + self.turned * (-(now_ms - since).max(0.0) / TURN_MS).exp() as f32);
+        }
         if age >= most {
             s.vel = [0.0; 3];
             s.flags &= !crate::state::JUMPING;
@@ -200,7 +330,8 @@ impl Track {
                     return Some(b.clone());
                 }
                 let mix = |x: [f32; 3], y: [f32; 3]| std::array::from_fn(|i| x[i] + (y[i] - x[i]) * f);
-                Some(State { pos: mix(a.pos, b.pos), vel: mix(a.vel, b.vel),
+                let pos = if a.ride.is_none() { curve(a, b, f) } else { mix(a.pos, b.pos) };
+                Some(State { pos, vel: mix(a.vel, b.vel),
                     heading: wrap(a.heading + wrap(b.heading - a.heading) * f),
                     ride: match (&a.ride, &b.ride) {
                         (Some(x), Some(y)) if x.model == y.model => Some(Ride { pos: mix(x.pos, y.pos), vel: mix(x.vel, y.vel),
@@ -219,12 +350,32 @@ impl Track {
     }
 }
 
+/// The way on foot between two messages, bent as they were walking at both ends. From FasterMP's walk.rs (hermite,
+/// GPL-3.0-or-later), which has it from GotTwoApples: a speed that doesn't fit the way between them isn't gone by.
+fn curve(a: &State, b: &State, f: f32) -> [f32; 3] {
+    let gap = (b.time - a.time) as f32 / 1000.0;
+    let way: [f32; 3] = std::array::from_fn(|i| b.pos[i] - a.pos[i]);
+    let chord = way.map(|w| w / gap.max(0.001));
+    let fits = |v: [f32; 3]| if distance(v, chord) <= 2.0 + 0.5 * distance(chord, [0.0; 3]) { v } else { chord }.map(|v| v * gap);
+    let (u, v) = (fits(a.vel), fits(b.vel));
+    let (f2, f3) = (f * f, f * f * f);
+    std::array::from_fn(|i| if i == 2 {
+        a.pos[2] + way[2] * f
+    } else {
+        a.pos[i] + (f3 - 2.0 * f2 + f) * u[i] + (3.0 * f2 - 2.0 * f3) * way[i] + (f3 - f2) * v[i]
+    })
+}
+
 pub fn trim(here: [f32; 3], to: [f32; 3], dt: f32) -> Option<[f32; 3]> {
     let off = distance(here, to);
     if !(off > 0.02) {
         return None;
     }
-    let share = (0.14 * (dt * 60.0).clamp(0.25, 2.0)).min(8.0 * dt.clamp(0.0, 0.1) / off);
+    // A frame longer than a thirtieth of a second takes as much of the way as the frames it stands for would have
+    // (0.72 of it left after each thirtieth), up to a quarter of a second: at 20 a second the body keeps as close as at
+    // 30, and after a frame of 200 ms it isn't left far behind. Up to a thirtieth as it always was.
+    let part = if dt * 30.0 > 1.0 { 1.0 - 0.72f32.powf((dt * 30.0).min(7.5)) } else { 0.14 * (dt * 60.0).clamp(0.25, 2.0) };
+    let share = part.min(8.0 * dt.clamp(0.0, 0.25) / off);
     Some(std::array::from_fn(|i| here[i] + (to[i] - here[i]) * share))
 }
 
@@ -597,6 +748,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_just_out_of_a_car_is_shown_as_the_newest_says_whatever_their_name_was() {
+        for (was, is) in [("Someone Long Ago", "B"), ("A", "Someone Named Later")] {
+            let mut t = Track::default();
+            for i in 0..=30u32 {
+                let ride = Ride { pos: [i as f32, 0.0, 0.0], vel: [60.0, 0.0, 0.0], model: 9, ..Ride::default() };
+                t.add(State { time: i * 16, pos: [i as f32, 0.0, 0.0], ride: Some(ride), model: 7, health: 100, name: was.into(), ..State::default() }, f64::from(i * 16) + 20.0);
+            }
+            let out = State { time: 496, pos: [31.0, 2.0, 0.0], heading: 1.0, model: 8, health: 200, wanted: 2, name: is.into(), ..State::default() };
+            assert!(t.add(out.clone(), 516.0));
+            assert!(t.at(516.0).unwrap().ride.is_some(), "the one shown a moment ago is still in the car");
+            let s = t.now(516.0).unwrap();
+            assert_eq!((s.name.as_str(), s.ride, s.model, s.health, s.wanted, s.time, s.heading), (is, None, out.model, out.health, out.wanted, out.time, out.heading));
+            assert!((s.pos[0] - out.pos[0]).abs() < 1e-4 && (s.pos[1] - out.pos[1]).abs() < 1e-4, "{:?}", s.pos);
+        }
+    }
+
+    #[test]
     fn someone_who_walks_is_seen_at_an_even_speed() {
         for (real, legs) in [(1.0f32, 1.5f32), (1.2, 1.5), (2.0, 1.5), (7.0, 6.4)] {
             for fps in [30.0f32, 55.0, 144.0] {
@@ -614,6 +782,40 @@ mod tests {
         assert!(trim([0.0; 3], [0.01, 0.0, 0.0], 0.016).is_none() && trim([0.0; 3], [f32::NAN, 0.0, 0.0], 0.016).is_none());
         let far = trim([0.0; 3], [100.0, 0.0, 0.0], 0.016).unwrap();
         assert!((far[0] - 0.128).abs() < 1e-3, "{far:?}");
+    }
+
+    #[test]
+    fn a_slow_frame_closes_the_gap_as_the_quick_frames_it_stands_for_would() {
+        let steps = |dt: f32, n: u32| (0..n).fold([0.0f32; 3], |here, _| trim(here, [0.5, 0.0, 0.0], dt).unwrap_or(here))[0];
+        // A tenth of a second at 30 and at 20 a second, and one frame of 200 ms against six of a thirtieth.
+        let (at30, at20) = (steps(1.0 / 30.0, 3), steps(0.05, 2));
+        assert!((at30 - at20).abs() < 1e-3, "{at30} {at20}");
+        let (at30, slow) = (steps(1.0 / 30.0, 6), steps(0.2, 1));
+        assert!((at30 - slow).abs() < 1e-3, "{at30} {slow}");
+        // As it was up to a thirtieth, never past where it goes, and never faster than 8 m/s however long the frame.
+        assert!((steps(1.0 / 30.0, 1) - 0.14).abs() < 1e-6 && (steps(1.0 / 60.0, 1) - 0.07).abs() < 1e-6);
+        for dt in [0.05f32, 0.2, 0.5, 3.0] {
+            let to = trim([0.0; 3], [100.0, 0.0, 0.0], dt).unwrap()[0];
+            assert!(to > 0.0 && to <= 8.0 * dt.min(0.25) + 1e-4, "{dt}: {to}");
+            assert!(trim([0.0; 3], [0.3, 0.0, 0.0], dt).unwrap()[0] < 0.3);
+        }
+    }
+
+    #[test]
+    fn a_turn_is_seen_without_steps_and_soon() {
+        // Half a turn a second, told of 20 times a second, looked at 100 times.
+        let (mut t, mut was, mut most, mut late) = (Track::default(), None::<f32>, 0.0f32, 0.0f32);
+        for ms in (0..2000u32).step_by(10) {
+            let is = ms as f32 / 1000.0 * PI - PI;
+            if ms % 50 == 0 { t.add(State { time: ms, heading: is, ..State::default() }, f64::from(ms)); }
+            let seen = t.now(f64::from(ms)).unwrap().heading;
+            if ms > 200 {
+                most = most.max(was.map_or(0.0, |w| wrap(seen - w).abs()));
+                late = late.max(wrap(is - seen).abs());
+            }
+            was = Some(seen);
+        }
+        assert!(most < 0.08 && late < 0.25, "steps {most}, behind {late}");
     }
 
     #[test]
@@ -664,6 +866,128 @@ mod tests {
             let (before, after) = (off(way, 0.0, 6.0, 0.0, false), off(way, way, 6.0, 0.0, false));
             assert!(after < before * 0.6 + 0.02, "on foot, {way} ms: {before} m, then {after} m");
         }
+    }
+
+    /// Someone who walks a winding way with stops, seen over a line that shakes and loses messages: how much their
+    /// speed changes from frame to frame at worst and on average, and how far off they are shown.
+    fn walked(hops: bool) -> (f32, f32, f32) {
+        let mut seed = 7u32;
+        let mut chance = move || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / (1u32 << 24) as f32 };
+        let speed = |t: f32| if t % 6.0 > 4.8 { 0.0 } else { 3.6 };
+        let (mut at, mut way) = ([0.0f32; 3], Vec::new());
+        for ms in 0..30_000u32 {
+            let t = ms as f32 / 1000.0;
+            let turn = (t * 1.3).sin() * 1.4;
+            let vel = [speed(t) * turn.cos(), speed(t) * turn.sin(), 0.0];
+            at = std::array::from_fn(|i| at[i] + vel[i] / 1000.0);
+            way.push((at, vel));
+        }
+        let mut coming: Vec<(f64, u32)> = (0..1800u32).map(|i| i * 16).filter_map(|t| {
+            let (lost, late) = (chance() < 0.08, chance());
+            (!lost).then(|| (f64::from(t) + 40.0 + f64::from(late * late * 45.0), t))
+        }).collect();
+        coming.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut t, mut next, mut last, mut all) = (Track { trip: 40.0, ..Track::default() }, 0, None::<([f32; 3], [f32; 3])>, Vec::new());
+        let mut off = 0.0;
+        for frame in 0..1700u32 {
+            let now = f64::from(frame) * 16.667;
+            while next < coming.len() && coming[next].0 <= now {
+                let (pos, vel) = way[coming[next].1 as usize];
+                t.add(State { time: coming[next].1, pos, vel, ..State::default() }, coming[next].0);
+                if hops { t.carry.0 = [0.0; 3] }
+                next += 1;
+            }
+            let Some(s) = t.now(now).filter(|_| frame > 200) else { continue };
+            off += distance(s.pos, way[(now as usize).min(way.len() - 1)].0);
+            let v = last.map_or([0.0; 3], |(p, _)| std::array::from_fn(|i| (s.pos[i] - p[i]) / 0.016_667));
+            if let Some((_, was)) = last { all.push(distance(v, was)) }
+            last = Some((s.pos, v));
+        }
+        all.remove(0);
+        (all.iter().copied().fold(0.0, f32::max), all.iter().sum::<f32>() / all.len() as f32, off / all.len() as f32)
+    }
+
+    #[test]
+    fn someone_on_foot_does_not_hop_with_each_message() {
+        let (before, after) = (walked(true), walked(false));
+        println!("changes of speed at worst, on average, and off by: {before:?}, then {after:?}");
+        assert!(after.0 < before.0 * 0.6 && after.1 < before.1 * 0.6, "{before:?}, then {after:?}");
+        assert!(after.2 < before.2 + 0.06, "{before:?}, then {after:?}");
+    }
+
+    /// How far off a runner is shown on average, in the place and in the height, over a line that takes 45 ms and shakes:
+    /// going straight on, turning, stopping, jumping.
+    fn runner(kind: u8) -> (f32, f32) {
+        let mut seed = 99u32;
+        let mut chance = move || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f64 / f64::from(1u32 << 24) };
+        let (mut at, mut vel, mut way) = ([0.0f32; 3], [0.0f32; 3], Vec::new());
+        for ms in 0..20_000u32 {
+            let t = ms as f32 / 1000.0;
+            let (speed, dir) = match kind { 1 => (6.0, [0.0f32, 1.57, 0.0, -1.57][(t / 1.2) as usize % 4]), 2 if t % 2.0 > 1.2 => (0.0, 0.0), _ => (6.5, 0.0) };
+            for (v, want) in vel.iter_mut().zip([speed * dir.cos(), speed * dir.sin()]) { *v += (want - *v).clamp(-0.045, 0.045) }
+            if kind == 3 {
+                if ms % 2000 == 0 { vel[2] = 3.2 } else if at[2] > 0.0 { vel[2] -= 0.0098 } else { (vel[2], at[2]) = (0.0, 0.0) }
+            }
+            at = std::array::from_fn(|i| at[i] + vel[i] / 1000.0);
+            way.push((at, vel));
+        }
+        let mut coming: Vec<(f64, u32)> = (0..1240u32).map(|i| i * 16).filter_map(|t| { let (l, j) = (chance(), chance()); (l > 0.02).then(|| (f64::from(t) + 45.0 + j * j * 25.0, t)) }).collect();
+        coming.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut t, mut next, mut off, mut n) = (Track { trip: 45.0, ..Track::default() }, 0, (0.0, 0.0), 0.0);
+        for frame in 0..1180u32 {
+            let now = f64::from(frame) * 16.667;
+            while next < coming.len() && coming[next].0 <= now {
+                let (pos, vel) = way[coming[next].1 as usize];
+                t.add(State { time: coming[next].1, pos, vel, flags: if pos[2] > 0.0 { crate::state::JUMPING } else { 0 }, ..State::default() }, coming[next].0);
+                next += 1;
+            }
+            let Some(s) = t.now(now).filter(|_| frame > 200) else { continue };
+            let is = way[now as usize].0;
+            off = (off.0 + (s.pos[0] - is[0]).hypot(s.pos[1] - is[1]), off.1 + (s.pos[2] - is[2]).abs());
+            n += 1.0;
+        }
+        (off.0 / n, off.1 / n)
+    }
+
+    #[test]
+    fn what_brakes_stands_and_what_turns_goes_round() {
+        let mut c = Change::default();
+        (0..8).for_each(|i| { let v = |i: i32| 14.0 - 0.4 * i as f32; c.told(([v(i), 0.0, 0.0], 0.0), ([v(i + 1), 0.0, 0.0], 0.0), 0.066); });
+        let (moved, speed, turned) = c.after([4.0, 0.0, 0.0], 10.0);
+        assert!((1.0..1.4).contains(&moved[0]) && speed[0].abs() < 0.05 && turned == 0.0, "{moved:?} {speed:?}");
+        let v = |a: f32| [-a.sin() * 8.0, a.cos() * 8.0, 0.0];
+        let mut c = Change::default();
+        (0..12).for_each(|i| { let a = i as f32 * 0.04; c.told((v(a), a), (v(a + 0.04), a + 0.04), 0.066); });
+        let a = 12.0 * 0.04;
+        let (moved, _, turned) = c.after(v(a), 0.2);
+        let goes = c.after(v(a), 0.0).1;
+        assert!((turned - 0.121).abs() < 0.005 && moved[0] < goes[0] * 0.2 && goes[0] < v(a)[0], "{turned} {moved:?} {goes:?}");
+        // One that stood has nothing to go on with, nor has one not heard of for long.
+        c.told(([0.0; 3], 0.0), (v(0.0), 1.0), 0.066);
+        assert_eq!(c, Change::default());
+        c.told((v(0.0), 0.0), (v(0.1), 0.1), 0.5);
+        assert_eq!(c, Change::default());
+    }
+
+    #[test]
+    fn a_shaky_line_does_not_shake_the_street() {
+        let (mut b, mut most) = (Beat::default(), 0.0f64);
+        for i in 0..300u32 {
+            let late = f64::from(i * 7919 % 40);
+            let came = b.came(i * 66, f64::from(i * 66) + 500.0 + late);
+            if i > 40 { most = most.max((came - f64::from(i * 66) - 520.0).abs()) }
+        }
+        assert!(most < 6.0, "{most} ms");
+        // Their game was started again.
+        assert!((b.came(5, 30_000.0) - 30_000.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_runner_is_shown_where_they_are() {
+        // Before, it was 18, 18, 13, 18 cm.
+        let off = [0, 1, 2, 3].map(runner);
+        println!("straight on, turning, stopping, jumping: off by {off:?} m");
+        assert!(off[0].0 < 0.05 && off[1].0 < 0.12 && off[2].0 < 0.09 && off[3].0 < 0.06 && off[3].1 < 0.04, "{off:?}");
     }
 
     #[test]
@@ -933,11 +1257,14 @@ mod tests {
         t.add(State { time: 220, pos: [0.0, 1.1, 0.0], vel: [0.0, -6.0, 0.0],
             heading: PI, ..State::default() }, 220.0);
         let reverse = t.now(230.0).unwrap();
-        assert!((reverse.pos[1] - 1.04).abs() < 0.001);
+        // Within a hand's width at once, and there a moment later.
+        assert!((reverse.pos[1] - 1.04).abs() < 0.21, "{:?}", reverse.pos);
         assert_eq!((reverse.vel[1], reverse.heading), (-6.0, PI));
         t.add(State { time: 240, pos: [0.0, 1.0, 0.0], ..State::default() }, 240.0);
         let stop = t.now(250.0).unwrap();
-        assert_eq!((stop.pos[1], stop.vel[1]), (1.0, 0.0));
+        assert!((stop.pos[1] - 1.0).abs() < 0.16 && stop.vel[1] == 0.0, "{:?}", stop.pos);
+        let later = t.now(650.0).unwrap();
+        assert!((later.pos[1] - 1.0).abs() < 0.005, "{:?}", later.pos);
     }
 
     #[test]
@@ -1096,6 +1423,39 @@ mod tests {
             if let Some(last) = last { assert!((0.02..0.045).contains(&(x - last)), "frame {frame}: {}", x - last); }
             last = Some(x);
         }
+    }
+
+    /// Someone runs at 5 m/s, and their messages come over a good line. This game manages 30 pictures a second, and every
+    /// tenth takes longer. How long they are kept back, and how far behind they are shown on average.
+    fn seen_in_pictures(by_arrival: bool) -> (f64, f32) {
+        let (mut t, mut now, mut next) = (Track::default(), 0.0, 0u32);
+        let (mut kept, mut behind, mut n) = (0.0, 0.0, 0);
+        let way = |i: u32| 100.0 + f64::from(i * 7 % 5);
+        for frame in 0..900 {
+            now += if frame % 10 == 0 { 80.0 } else { 33.3 };
+            while f64::from(next) * 16.0 + way(next) <= now {
+                let time = next * 16;
+                came_ago(if by_arrival { now - f64::from(time) - way(next) } else { 0.0 });
+                let pos = [time as f32 * 0.005, 0.0, 0.0];
+                assert!(t.add(State { time: time + 7000, pos, vel: [5.0, 0.0, 0.0], ..State::default() }, now));
+                next += 1;
+            }
+            came_ago(0.0);
+            if frame > 300 {
+                (kept, n) = (kept + t.delay(), n + 1);
+                behind += now as f32 * 0.005 - t.at(now).unwrap().pos[0];
+            }
+        }
+        (kept / f64::from(n), behind / n as f32)
+    }
+
+    #[test]
+    fn messages_count_from_when_they_came_in_and_not_from_the_picture_that_read_them() {
+        let ((was, far), (is, near)) = (seen_in_pictures(false), seen_in_pictures(true));
+        println!("kept back {was:.0} ms before and {is:.0} now, {:.0} cm behind and {:.0}", far * 100.0, near * 100.0);
+        assert!(is < LEAST_DELAY_MS + 5.0 && was > is + 25.0, "{was:.0} and {is:.0}");
+        // The way itself is 100 ms, half a metre.
+        assert!(near < 0.8 && far > near + 0.15, "{far:.2} and {near:.2}");
     }
 
     #[test]

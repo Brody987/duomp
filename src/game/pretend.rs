@@ -69,6 +69,16 @@ pub struct Thing {
     pub hollow: bool,
     pub held: bool,
     pub born: Option<f64>,
+    /// One of the story's, how they stand to the player, and whether the player harmed them.
+    pub story: bool,
+    pub stands: u64,
+    pub harmed: bool,
+    /// What they hold and have with them, whom they fight, and whether a shot of theirs is seen now.
+    pub weapon: u32,
+    pub has: Vec<u32>,
+    pub foe: Entity,
+    pub fires: bool,
+    pub arm: Entity,
 }
 
 #[derive(Default)]
@@ -86,18 +96,33 @@ pub struct World {
     pub left: Vec<(Entity, u64)>,
     pub fists: f32,
     pub sees: bool,
+    /// The player holds the horn.
+    pub honks: bool,
     pub humans: bool,
+    /// Where each shot that does no harm went, and the harm it was given.
+    pub bullets: Vec<([f32; 3], u64)>,
+    /// The game's own scripts that run, by the hashes of their names.
+    pub scripts: Vec<u32>,
 }
 
 impl World {
     fn check(&mut self, name: &'static str, e: Entity, args: &[u64]) {
-        let mut odd = |what: &str| *self.odd.entry(format!("{name}: {what}")).or_default() += 1;
+        let ms = self.ms;
+        let mut odd = |what: &str| {
+            // ODD=1 says where it was asked for.
+            if std::env::var_os("ODD").is_some() {
+                println!("{ms:.0} {name}: {what} {e:?}\n{}", std::backtrace::Backtrace::force_capture());
+            }
+            *self.odd.entry(format!("{name}: {what}")).or_default() += 1;
+        };
         let to = |a: &[u64]| [unf(a[2]), unf(a[2] >> 32), unf(a[3])];
         let moves = matches!(name, "SET_ENTITY_COORDS_NO_OFFSET" | "SET_ENTITY_ROTATION");
         if (moves || matches!(name, "SET_ENTITY_VELOCITY" | "SET_ENTITY_ANGULAR_VELOCITY")) && !to(args).iter().all(|v| v.is_finite()) {
             odd("not a number");
         }
-        let order = name != "CLEAR_AREA" && ["SET_", "TASK_", "CLEAR_", "ACTIVATE_", "DELETE_"].iter().any(|s| name.starts_with(s));
+        // These are for the world, not for somebody in it.
+        let world = ["CLEAR_AREA", "SET_TIME_SCALE", "SET_VEHICLE_MODEL_IS_SUPPRESSED"].contains(&name) || name.contains("_DENSITY_MULTIPLIER");
+        let order = !world && ["SET_", "TASK_", "CLEAR_", "ACTIVATE_", "DELETE_"].iter().any(|s| name.starts_with(s));
         let Some(t) = self.all.get(&e) else {
             if order { odd("nobody there") }
             return;
@@ -250,6 +275,10 @@ pub fn time() -> Option<(u32, f64)> {
     maybe(|w| (w.frame, w.ms))
 }
 
+pub fn scripts() -> Option<Vec<u32>> {
+    maybe(|w| w.scripts.clone())
+}
+
 pub fn exists() -> Option<bool> {
     maybe(|_| true)
 }
@@ -285,7 +314,9 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
         }
         match name {
             "HAS_MODEL_LOADED" | "IS_MODEL_IN_CDIMAGE" | "VI_COOP_REQUEST_PED_REMOVAL_CONTEXT" => return [1, 0],
-            "IS_MODEL_A_VEHICLE" => return [(args[0] < 100).into(), 0],
+            "IS_MODEL_A_VEHICLE" => return [(args[0] < 100 || crate::race::CARS.iter().any(|c| c.1 == args[0])).into(), 0],
+            "IS_CONTROL_PRESSED" if args[1] == crate::signals::INPUT_VEH_HORN => return [w.honks.into(), 0],
+            "HAS_COLLISION_LOADED_AROUND_ENTITY" => return [1, 0],
             "_0x6241EB3F464A92E9" => return [(args[0] == HELI).into(), 0],
             "_0x535078529427C5E3" => return [(args[0] == PLANE).into(), 0],
             "TASK_LEAVE_VEHICLE" => {
@@ -320,6 +351,12 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
                 w.all.get_mut(&Entity { lo: b[0], hi: b[1] }).into_iter().for_each(|t| (t.melee, t.target) = (ms + 700.0, Entity { lo: b[2], hi: b[3] }));
                 return [0; 2];
             }
+            "SHOOT_SINGLE_BULLET_BETWEEN_COORDS_IGNORE_ENTITY" => {
+                w.bullets.push(([unf(args[2]), unf(args[2] >> 32), unf(args[3])], args[4]));
+                return [0; 2];
+            }
+            "IS_WEAPON_VALID" => return [1, 0],
+            "GET_WEAPONTYPE_GROUP" => return [crate::moves::name("group_rifle").into(), 0],
             _ => {}
         }
         let of = Entity { lo: args.first().copied().unwrap_or(0), hi: args.get(1).copied().unwrap_or(0) };
@@ -336,7 +373,7 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
                 w.all.entry(of).and_modify(|t| t.air = air);
                 return [0; 2];
             }
-            "SET_PED_INTO_VEHICLE" => {
+            "SET_PED_INTO_VEHICLE" | "TASK_WARP_PED_INTO_VEHICLE" => {
                 let car = Entity { lo: args[2], hi: args[3] };
                 w.all.values_mut().for_each(|t| t.seats.iter_mut().filter(|s| **s == of).for_each(|s| *s = Entity::default()));
                 if let Some(t) = w.all.get_mut(&car) { t.seats[(args[4] as i64 + 1) as usize] = of }
@@ -358,6 +395,7 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
             "GET_ENTITY_MODEL" => [t.model, 0],
             "GET_ENTITY_SPEED" => [f(t.vel.iter().map(|v| v * v).sum::<f32>().sqrt()), 0],
             "GET_PED_IN_VEHICLE_SEAT" => cells(t.seats[(args[2] as i64 + 1) as usize]),
+            "IS_VEHICLE_SEAT_FREE" => [(t.car && t.seats[(args[2] as i64 + 1) as usize] == Entity::default()).into(), 0],
             "GET_VEHICLE_MAX_NUMBER_OF_PASSENGERS" => [match t.model { BUS => 14, TRAILER => -1, _ => 3 } as i32 as u32 as u64, 0],
             "IS_ENTITY_IN_AIR" => [(t.air || flies(t.model) && t.pos[2] > 0.05).into(), 0],
             "IS_PED_FALLING" => [(t.air && !t.car && sits.is_none()).into(), 0],
@@ -408,6 +446,24 @@ pub fn call(name: &'static str, args: &[u64]) -> Option<[u64; 2]> {
             "FREEZE_ENTITY_POSITION" => { t.held = args[2] != 0; if t.held { t.vel = [0.0; 3] } [0; 2] }
             "SET_ENTITY_VISIBLE" => { t.unseen = args[2] == 0; [0; 2] }
             "GET_ENTITY_HEALTH" => [t.hp.into(), 0],
+            "IS_ENTITY_A_MISSION_ENTITY" => [t.story.into(), 0],
+            "GET_CURRENT_PED_WEAPON" => {
+                // SAFETY: the mod's own word.
+                unsafe { *(args[2] as *mut u64) = t.weapon.into() };
+                [1, 0]
+            }
+            "GET_CURRENT_PED_WEAPON_ENTITY_INDEX" => cells(if t.weapon == 0 { Entity::default() } else { t.arm }),
+            "HAS_PED_GOT_WEAPON" => [t.has.contains(&(args[2] as u32)).into(), 0],
+            "SET_CURRENT_PED_WEAPON" => {
+                let w = args[2] as u32;
+                if w == crate::moves::UNARMED { t.weapon = 0 } else if t.has.contains(&w) { t.weapon = w }
+                [0; 2]
+            }
+            "IS_PED_IN_COMBAT" => [(t.foe != Entity::default() && t.foe == Entity { lo: args[2], hi: args[3] }).into(), 0],
+            "IS_PED_SHOOTING" => [t.fires.into(), 0],
+            "GET_RELATIONSHIP_BETWEEN_PEDS" => [if t.stands == 0 { 255 } else { t.stands }, 0],
+            "HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY" => [t.harmed.into(), 0],
+            "CLEAR_ENTITY_LAST_DAMAGE_ENTITY" => { t.harmed = false; [0; 2] }
             "GET_ENTITY_MAX_HEALTH" => [t.most.into(), 0],
             "APPLY_DAMAGE_TO_PED" => {
                 let by = args[2] as u16;

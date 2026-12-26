@@ -34,9 +34,9 @@ const COMES_MS: f64 = 10_000.0;
 const TAKES_MS: f64 = 1000.0;
 const TRIES: u8 = 3;
 const GOES_MS: f64 = 120_000.0;
-const ID_BOX: u64 = 0x8000_0004;
 
 const MAKE: &str = "VI_CREATE_OBJECT_ASYNC";
+#[cfg(feature = "dev")]
 const FIND: &str = "GET_CLOSEST_OBJECT_OF_TYPE";
 const DELETE: &str = "DELETE_OBJECT";
 const HANG: &str = "ATTACH_ENTITY_TO_ENTITY";
@@ -174,6 +174,11 @@ fn hung_on(on: Entity) -> Option<Vec<Thing>> {
     Some(all)
 }
 
+/// The models of all that.
+pub fn models_on(on: Entity) -> Vec<u64> {
+    hung_on(on).unwrap_or_default().iter().map(|t| t.model).collect()
+}
+
 fn angles([x, y, z, w]: [f32; 4]) -> [f32; 3] {
     [
         (2.0 * (y * z + w * x)).clamp(-1.0, 1.0).asin(),
@@ -203,7 +208,9 @@ struct Mine {
 impl Mine {
     fn look(&mut self, now: f64, me: Entity) -> Option<Vec<u8>> {
         if self.pace.may(now, LOOK_MS) {
-            let is = if game::dead(me) || game::in_vehicle(me) { Some(Vec::new()) } else { hung_on(me) };
+            let mut is = if game::dead(me) || game::in_vehicle(me) { Some(Vec::new()) } else { hung_on(me) };
+            // The phone goes its own way (phone.rs): the game gives the friend's character one.
+            is.iter_mut().for_each(|all| all.retain(|t| !crate::phone::MODELS.contains(&t.model)));
             if let Some(is) = is {
                 self.note(&is);
                 let twice = alike(&self.seen, &is);
@@ -247,7 +254,7 @@ impl Mine {
 struct Shown {
     is: Thing,
     slot: usize,
-    asked: Option<([f32; 3], f64)>,
+    asked: Option<(arms::Order, f64)>,
     e: Option<Entity>,
     on: Option<Entity>,
     at: f64,
@@ -281,22 +288,18 @@ impl Shown {
                 (None, None) => true,
             };
         }
-        let Some((spot, since)) = self.asked else {
+        let Some((order, since)) = &mut self.asked else {
             if let (None, Some(b), true, true) = (self.over, body, owns, self.tries < TRIES) {
                 self.make(now, b);
             }
             return self.over.is_none();
         };
-        if owns {
-            let r = call(FIND, &[xy(spot), f(spot[2]), f(2.0), self.is.model, 0, 0, 0]);
-            let e = Entity { lo: r[0], hi: r[1] }.some();
-            self.e = e.filter(|e| game::alive(*e) && game::model(*e) == self.is.model && game::belongs_here(*e) && !game::hangs(*e) && arms::claim(*e));
-            if let Some(e) = self.e {
-                call("SET_ENTITY_COLLISION", &[e.lo, e.hi, 0, 0, 0]);
-                return true;
-            }
+        if owns && let Some(e) = order.made() {
+            (self.e, self.asked) = (Some(e), None);
+            call("SET_ENTITY_COLLISION", &[e.lo, e.hi, 0, 0, 0]);
+            return true;
         }
-        if now - since > COMES_MS {
+        if now - *since > COMES_MS {
             self.asked = None;
             self.give_up("it never came");
         }
@@ -315,8 +318,7 @@ impl Shown {
         }
         let p = game::position(body);
         let spot = [p[0] + self.slot as f32 * APART, p[1], p[2] + ABOVE];
-        call(MAKE, &[self.is.model, xy(spot), f(spot[2]), 0, 0, 0, 0, 0, 0, 0, ID_BOX]);
-        self.asked = Some((spot, now));
+        self.asked = arms::Order::new(self.is.model, spot).map(|o| (o, now));
     }
 
     fn hang(&mut self, now: f64, e: Entity, body: Entity) {
@@ -368,7 +370,7 @@ fn has_bone(e: Entity, bone: i16) -> bool {
 }
 
 fn works() -> bool {
-    [MAKE, FIND, DELETE, HANG, LET_GO, BONE_AT, "SET_ENTITY_COLLISION", "GET_ENTITY_ATTACHED_TO"].iter().all(|n| exists(n) && !game::is_broken(n))
+    [MAKE, DELETE, HANG, LET_GO, BONE_AT, "SET_ENTITY_COLLISION", "GET_ENTITY_ATTACHED_TO"].iter().all(|n| exists(n) && !game::is_broken(n))
 }
 
 #[derive(Default)]

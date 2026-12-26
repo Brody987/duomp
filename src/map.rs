@@ -1,4 +1,4 @@
-use crate::game::{self, hash};
+use crate::game;
 use crate::link::Id;
 
 pub const TAG: u8 = 9;
@@ -13,7 +13,6 @@ pub const TAG: u8 = 9;
 /// any more once the game didn't take [`GIVE_UP`] of them.
 const SET_WAYPOINT: &str = "_0x43D5F41AED047FF0";
 const SEND_MS: f64 = 400.0;
-const BLIP_MS: f64 = 100.0;
 const SETTLE_MS: f64 = 700.0;
 const LATER_MS: f64 = 5000.0;
 const APART_MS: f64 = 2000.0;
@@ -160,13 +159,12 @@ impl Own {
 
 #[derive(Default)]
 pub struct Map {
-    blip: Option<i32>,
-    blip_at: f64,
-    refused: bool,
     agreed: Option<Agreed>,
     heard: Option<(Id, Agreed)>,
     sent_at: f64,
     own: Own,
+    /// The four functions are there: once they are, they stay, so they aren't asked for each frame.
+    able: bool,
 }
 
 impl Map {
@@ -182,7 +180,8 @@ impl Map {
     }
 
     pub fn waypoint(&mut self, now: f64, together: bool, me: Id) -> (Option<Vec<u8>>, bool) {
-        if !together || !["IS_WAYPOINT_ACTIVE", "_GET_WAYPOINT_COORDS", "SET_WAYPOINT_OFF", SET_WAYPOINT].iter().all(|n| game::exists(n)) {
+        self.able = self.able || together && ["IS_WAYPOINT_ACTIVE", "_GET_WAYPOINT_COORDS", "SET_WAYPOINT_OFF", SET_WAYPOINT].iter().all(|n| game::exists(n));
+        if !together || !self.able {
             (self.agreed, self.heard) = (None, None);
             return (None, false);
         }
@@ -209,45 +208,13 @@ impl Map {
         (send.then(|| a.encode()), news)
     }
 
-    pub fn blip(&mut self, now: f64, friend: Option<[f32; 3]>, ready: bool) {
-        let Some(p) = friend else {
-            if let Some(b) = self.blip {
-                if game::remove_blip(b) {
-                    self.blip = None;
-                }
-            }
-            return;
-        };
-        if self.refused || now < self.blip_at || !["BLIP_ADD_FOR_COORDS", "SET_BLIP_COORDS", "REMOVE_BLIP", "DOES_BLIP_EXIST"].iter().all(|n| game::exists(n)) {
-            return;
-        }
-        self.blip = self.blip.filter(|b| game::yes(game::call("DOES_BLIP_EXIST", &[*b as u64])));
-        if let Some(b) = self.blip {
-            self.blip_at = now + BLIP_MS;
-            game::call("SET_BLIP_COORDS", &[b as u64, game::xy(p), game::f(p[2])]);
-        } else if ready && game::owns_things() {
-            self.blip_at = now + 1000.0;
-            let b = game::call("BLIP_ADD_FOR_COORDS", &[low("BLIP_STYLE_OBJECTIVE"), game::xy(p), game::f(p[2])])[0];
-            self.blip = handle(b);
-            self.refused = self.blip.is_none();
-        }
-    }
-
     pub fn status(&self) -> String {
         let way = match self.agreed {
             None => "not shared".into(),
             Some(a) => format!("{} change {}", a.mark.map_or("none".into(), |m| format!("{:.0} {:.0}", m[0], m[1])), a.count),
         };
-        format!("blip {}  waypoint {way}{}", if self.refused { "refused".into() } else { self.blip.unwrap_or(0).to_string() }, if self.own.failed > 0 { format!(" not taken {}", self.own.failed) } else { String::new() })
+        format!("waypoint {way}{}", if self.own.failed > 0 { format!(" not taken {}", self.own.failed) } else { String::new() })
     }
-}
-
-fn handle(answer: u64) -> Option<i32> {
-    Some(answer as i32).filter(|b| !matches!(b, 0 | -1))
-}
-
-fn low(name: &str) -> u64 {
-    hash(name) & 0xFFFF_FFFF
 }
 
 pub fn read() -> Mark {
@@ -399,17 +366,20 @@ mod tests {
     }
 
     #[test]
-    fn the_blips_style_is_the_one_scripts_pass_and_no_answer_is_no_blip() {
-        assert_eq!(low("BLIP_STYLE_OBJECTIVE"), 0x1857_A152);
-        assert_eq!([0, 0xFFFF_FFFF, u64::MAX, 0x2_0000_0007].map(handle), [None, None, None, Some(7)]);
-    }
-
-    #[test]
     fn bad_packets_are_refused() {
         let good = Agreed { count: 3, mark: A }.encode();
         assert_eq!(Agreed::decode(&good), Some(Agreed { count: 3, mark: A }));
         assert!((0..good.len()).filter(|n| *n != 5).all(|n| Agreed::decode(&good[..n]).is_none()));
         assert!(Agreed::decode(&Agreed { count: 1, mark: Some([f32::NAN, 0.0, 0.0]) }.encode()).is_none());
         assert!(Agreed::decode(&Agreed { count: u32::MAX, mark: None }.encode()).is_none());
+    }
+
+    #[test]
+    fn nothing_sent_ends_the_game() {
+        let mut m = Map::default();
+        crate::state::shaken(&[Agreed { count: 3, mark: A }.encode(), Agreed { count: 4, mark: None }.encode()], |b| {
+            m.hear(1, b, true);
+            assert!(Agreed::decode(b).is_none_or(|a| a.count < 1_000_000 && a.mark.is_none_or(|v| v.iter().all(|x| x.abs() <= 50_000.0))));
+        });
     }
 }
