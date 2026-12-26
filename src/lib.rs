@@ -2,6 +2,7 @@ pub mod handover;
 pub mod joinsave;
 pub mod lag;
 pub mod link;
+mod pace;
 pub mod motion;
 pub mod saves;
 pub mod state;
@@ -23,6 +24,10 @@ mod carry;
 mod radio;
 #[cfg(windows)]
 pub mod referee;
+#[cfg(windows)]
+mod lobby;
+#[cfg(windows)]
+mod rivals;
 #[cfg(windows)]
 #[cfg(windows)]
 mod cars;
@@ -71,6 +76,8 @@ mod others;
 #[cfg(windows)]
 mod pause;
 #[cfg(windows)]
+mod tracks;
+#[cfg(windows)]
 mod travel;
 #[cfg(windows)]
 mod plugin;
@@ -95,11 +102,29 @@ mod wine;
 #[cfg(windows)]
 mod world;
 #[cfg(windows)]
+mod guns;
+#[cfg(windows)]
+mod drivers;
+#[cfg(windows)]
+mod orders;
+#[cfg(windows)]
+mod room;
+#[cfg(windows)]
 mod seats;
 #[cfg(windows)]
 mod signals;
 #[cfg(windows)]
 mod swing;
+#[cfg(windows)]
+mod tags;
+#[cfg(windows)]
+mod voice;
+#[cfg(windows)]
+mod pose;
+#[cfg(windows)]
+mod phone;
+#[cfg(windows)]
+mod icons;
 #[cfg(windows)]
 mod spent;
 #[cfg(windows)]

@@ -68,9 +68,13 @@ Only keep one copy of the mod in there. If you've got an older one with a differ
 - **New join code** makes a new one while you play, and the old one stops working. Everyone who's in stays in.
 - **Kick** (when you're hosting) throws someone out and changes the code too, so they can't come back with the old one. Both need Enter twice.
 - Joining: copy the whole code, then **Join with copied code**.
-- **Enter** opens the chat.
+- **Auto join last** (below Autohost, off at first) joins the game you were in last by itself. Only one of the two can be on.
+- **Autohost** (at the top of F6, off at first) creates your game a few seconds after you're in your story. The join code stays the same.
+- Next to a friend's car **tapping** F (Y or Triangle on a controller) takes your own car if it's close by, and **holding** it takes your friend's.
+- **T** opens the chat, unless your phone is out. Enter sends, Esc cancels.
 - **F2** marks a spot you both can see.
 - **F3** twice takes you to your friend. It loads the place first, then puts you there. If they're driving it puts you in their car.
+- Hold **N** to talk. Whoever is near you hears it from where you stand, and everyone in your car always does. **Experimental** in F6 has it as **Voice chat**: hold the key, open, or off. The microphone is only open while you talk and about 20 seconds after
 - **Start a race** in the menu does three laps for everyone in the game. You each get your own car, all the same model.
 
 When you join, you go into the host's story. Their save gets sent over, you restart the game and load it. Your own saves get
@@ -93,20 +97,32 @@ backed up first, and **Put my own saves back** in F6 brings them back.
 - New in 0.4.1, not tried much yet: you see each other's punches and kicks when they're aimed at you or street people
 - New in 0.4.0, not tried much yet: helicopters and planes follow the pilot, trailers come along behind a friend's lorry, and motorbikes and bicycles stay upright. Trains and street helicopters are separate in each game
 - New, only tried with pretend players so far: the time messages take between you is made up for, so friends and their cars are shown where they are now and not where they were. `make_up_ping=0` in `mods\duomp\online.ini` turns it off for you
+- New too. The body movements were played live in the real game by two people, Windows and Linux, and worked really well: each saw what the other did on their own screen. The rest has only passed the mod's own tests so far:
+  - A friend's body moves the way it does on their screen, not only the closest animation here. **Friends move their whole body** under **Experimental** in F6 turns it off. If the game ends twice soon after it was first used, it turns itself off
+  - Friends have an icon with their name on the minimap and the map, however far off they are. **Friends on the map** under **Experimental** turns it off
+  - What a friend holds is in their hand here too: the phone, bags, food and drinks
+  - **Experimental** in F6 is a new page with a switch for all of this, and for what only `online.ini` could change before
+  - Their car gets the real steering, gas and brake
+  - Walking and name tags are smoother on an uneven connection, and names of friends within 60 m are hidden behind walls
+  - Voice chat. `voice_key=N`, `voice_volume=100` and `voice_far=1` (heard everywhere) in `online.ini`
+  - The chat says who killed you
+  - More crash guards: for a crash with many mission people around, and for one as a friend got out of one car and into yours
+  - People who fight die in both games, those of a mission as well, whoever of you shot them. You see what they hold, whom they aim at and when they shoot, and drivers can be hurt too
+  - When a mission takes a friend somewhere else in a car you both sit in, you get out, go there and get in again, instead of being pushed across the map
+  - Both of you need this version for the body, the pedals and the voices. With an older one the rest works as before
 - Since 0.3.7: street people wear the same clothes for both of you, and police cars and taxis look like police cars and taxis for both of you
 
 Someone on 0.4.6 or older still works like before when there are more than two of you: only the host and the first friend share everything, the others are a name tag when they're in a car.
 
 **In there but off, because I haven't tried them enough**
 
-You can turn these on in `mods\duomp\online.ini` while the game is closed. Change the 0 to a 1, or add the line if it's not there. Only the host needs them, except the last one: that has to be on for each of you before you start the game.
+You can turn these on in F6 under **Experimental**. Only the host needs them, except the last one: that has to be on for each of you before you start the game. They are in `mods\duomp\online.ini` too.
 
 **Same car paint and tuning** is off too, but it has its own line in F6. The host turns it on and it counts for everyone.
 
 | Line | What it does |
 | --- | --- |
 | `share_load=1` | A body one of you carries hangs on their shoulder for both of you |
-| `share_things=1` | A bag, a snack or a drink one of you holds is in their hand for both of you |
 | `share_songs=1` | The same song on the car radio, not only the same station |
 | `share_scenes=1` | You see friends sit on the ground, smoke, dance and use the phone |
 | `run_in_menus=1` | The map and pause menu don't stop the game while a friend is in it. Not in missions |

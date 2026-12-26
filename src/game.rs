@@ -114,13 +114,80 @@ pub const fn hash(name: &str) -> u64 {
 #[repr(C, align(16))]
 pub struct Aligned(pub [u64; 2]);
 
-pub fn exists(name: &str) -> bool {
+pub fn exists(name: &'static str) -> bool {
     #[cfg(test)]
     if let Some(yes) = pretend::exists() {
         return yes;
     }
+    let fact = Fact::of(name);
+    // One that is there stays there; one that isn't may come once the game is further.
+    if fact.is & Fact::THERE != 0 {
+        return true;
+    }
     // SAFETY: a query the hook answers for any hash.
-    unsafe { (api().native_exists)(hash(name)) != 0 }
+    let there = unsafe { (api().native_exists)(fact.hash) != 0 };
+    if let Some(s) = fact.slot.filter(|_| there) {
+        s.is.fetch_or(Fact::THERE, std::sync::atomic::Ordering::Relaxed);
+    }
+    there
+}
+
+/// What each function of the game is, by its name. Worked out once: this is asked for some thousand times a frame.
+#[derive(Clone, Copy)]
+struct Fact {
+    hash: u64,
+    is: u8,
+    slot: Option<&'static Slot>,
+}
+struct Slot {
+    /// Where the name lies and how long it is; 0: free, 1: being written. Written once and never changed.
+    key: std::sync::atomic::AtomicUsize,
+    hash: std::sync::atomic::AtomicU64,
+    is: std::sync::atomic::AtomicU8,
+}
+const SLOTS: usize = 2048;
+static FACTS: [Slot; SLOTS] = [const {
+    Slot { key: std::sync::atomic::AtomicUsize::new(0), hash: std::sync::atomic::AtomicU64::new(0), is: std::sync::atomic::AtomicU8::new(0) }
+}; SLOTS];
+
+impl Fact {
+    const TASK: u8 = 1;
+    const CHANGES: u8 = 2;
+    const DELETES: u8 = 4;
+    const THERE: u8 = 8;
+    const CALLED: u8 = 16;
+
+    fn work_out(name: &str) -> (u64, u8) {
+        let is = |yes: bool, bit: u8| if yes { bit } else { 0 };
+        (hash(name), is(gives_a_task(name), Fact::TASK) | is(crate::patch::step::changes(name), Fact::CHANGES) | is(crate::patch::events::deletes(name), Fact::DELETES))
+    }
+
+    fn of(name: &'static str) -> Fact {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        let key = name.as_ptr() as usize ^ name.len() << 48;
+        // 1 stands for a slot that is being written, and is where an empty name is.
+        if key <= 1 {
+            let (hash, is) = Fact::work_out(name);
+            return Fact { hash, is, slot: None };
+        }
+        let first = (key ^ key >> 11 ^ name.len() * 37) % SLOTS;
+        for i in 0..8 {
+            let s = &FACTS[(first + i) % SLOTS];
+            let k = s.key.load(Acquire);
+            if k == key {
+                return Fact { hash: s.hash.load(Relaxed), is: s.is.load(Relaxed), slot: Some(s) };
+            }
+            if k == 0 && s.key.compare_exchange(0, 1, Acquire, Relaxed).is_ok() {
+                let (hash, is) = Fact::work_out(name);
+                s.hash.store(hash, Relaxed);
+                s.is.store(is, Relaxed);
+                s.key.store(key, Release);
+                return Fact { hash, is, slot: Some(s) };
+            }
+        }
+        let (hash, is) = Fact::work_out(name);
+        Fact { hash, is, slot: None }
+    }
 }
 
 pub fn call(name: &'static str, args: &[u64]) -> [u64; 2] {
@@ -195,19 +262,19 @@ const TELEPORT: &str = "SET_ENTITY_COORDS_NO_OFFSET";
 const BOARD: &str = "TASK_WARP_PED_INTO_VEHICLE";
 const SEAT: &str = "SET_PED_INTO_VEHICLE";
 const MAKE: &str = "the script that makes things";
-pub const TELEPORT_OFF: &str = "Teleporting is off until you restart the game: the game failed in it";
-pub const BOARD_OFF: &str = "Getting into a friend's car this way is off until you restart the game: the game failed in it";
+pub const TELEPORT_OFF: &str = "Teleporting is off until a restart: the game failed in it";
+pub const BOARD_OFF: &str = "Getting into a friend's car is off until a restart: the game failed in it";
 
 fn missed(name: &str) -> Option<&'static str> {
     match name {
         TELEPORT => Some(TELEPORT_OFF),
         BOARD => Some(BOARD_OFF),
-        SEAT => Some("Friends are no longer seated in cars until you restart the game: the game failed in it"),
-        MAKE => Some("New friends and cars can't be shown until you restart the game: the game failed in it"),
-        "car part" | "a car's parts" => Some("Friends' cars keep the look they have until you restart the game: the game failed in it"),
-        _ if MUST_KNOW.contains(&name) || crate::world::must_know(name) => Some("Friends and cars are left alone until you restart the game: the game failed in something needed for them"),
+        SEAT => Some("Seating friends in cars is off until a restart: the game failed in it"),
+        MAKE => Some("New friends and cars aren't shown until a restart: the game failed"),
+        "car part" | "a car's parts" => Some("Friends' cars keep their look until a restart: the game failed in it"),
+        _ if MUST_KNOW.contains(&name) || crate::world::must_know(name) => Some("Friends and cars are left alone until a restart: the game failed in it"),
         _ if TRIP.contains(&name) => Some(TELEPORT_OFF),
-        _ if CALM.contains(&name) => Some("Teleporting and getting in are off until you restart the game: the game failed in something needed for them"),
+        _ if CALM.contains(&name) => Some("Teleporting and getting in are off until a restart: the game failed"),
         _ => None,
     }
 }
@@ -328,17 +395,23 @@ fn call_it(name: &'static str, args: &[u64]) -> [u64; 2] {
     if is_broken(name) {
         return [0; 2];
     }
-    let new = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(name);
-    if new && let Some(log) = LOG.get() {
-        log(&format!("first {name}"));
+    let fact = Fact::of(name);
+    if fact.is & Fact::CALLED == 0 {
+        let new = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).insert(name);
+        if let Some(s) = fact.slot {
+            s.is.fetch_or(Fact::CALLED, std::sync::atomic::Ordering::Relaxed);
+        }
+        if new && let Some(log) = LOG.get() {
+            log(&format!("first {name}"));
+        }
     }
-    let _giving = gives_a_task(name).then(crate::patch::tasks::giving).flatten();
-    let _turn = if crate::patch::step::changes(name) {
+    let _giving = (fact.is & Fact::TASK != 0).then(crate::patch::tasks::giving).flatten();
+    let _turn = if fact.is & Fact::CHANGES != 0 {
         Some(crate::patch::step::turn())
     } else {
-        crate::patch::events::deletes(name).then(crate::patch::step::turn_events)
+        (fact.is & Fact::DELETES != 0).then(crate::patch::step::turn_events)
     };
-    watched(name, || run(name, args), |r| *r != [0; 2]).unwrap_or_default()
+    watched(name, || run(fact.hash, args), |r| *r != [0; 2]).unwrap_or_default()
 }
 
 fn gives_a_task(name: &str) -> bool {
@@ -354,10 +427,10 @@ pub fn last() -> (&'static str, bool) {
     (LAST.try_lock().map_or("unknown", |l| *l), INSIDE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-fn run(name: &str, args: &[u64]) -> [u64; 2] {
+fn run(hash: u64, args: &[u64]) -> [u64; 2] {
     // SAFETY: the hook checks the name; the argument layouts follow this build's native table.
     unsafe {
-        (api().native_init)(hash(name));
+        (api().native_init)(hash);
         for a in args {
             (api().native_push64)(*a);
         }
@@ -537,6 +610,11 @@ pub fn face(e: Entity, heading: f32) {
     }
     call("SET_ENTITY_HEADING", &[e.lo, e.hi, f(heading)]);
 }
+/// Once per picture, for somebody whose legs aren't moved by the game here, so nothing begins anew (FasterMP turns
+/// everybody that often).
+pub fn face_at_once(e: Entity, heading: f32) {
+    call("SET_ENTITY_HEADING", &[e.lo, e.hi, f(heading)]);
+}
 pub fn load_ground(p: [f32; 3]) {
     call("REQUEST_COLLISION_AT_COORD", &[xy(p), f(p[2])]);
 }
@@ -594,9 +672,20 @@ fn straight(e: Entity, to: [f32; 3], gait: f32) {
     let pair = |lo: f32, hi: u32| u64::from(lo.to_bits()) | u64::from(hi) << 32;
     call(STRAIGHT, &[e.lo, e.hi, xy(to), f(to[2]), pair(gait.clamp(1.0, 3.0), u32::MAX), u64::from(0.25f32.to_bits()) << 32, f(40000.0), 0, 0, 0, 0, 0]);
 }
+/// A blip of the game's own kind for a place to go to next, where one can be made now.
+pub fn objective_blip(at: [f32; 3]) -> Option<i32> {
+    if !owns_things() || !exists("BLIP_ADD_FOR_COORDS") {
+        return None;
+    }
+    let b = call("BLIP_ADD_FOR_COORDS", &[hash("BLIP_STYLE_OBJECTIVE") & 0xFFFF_FFFF, xy(at), f(at[2])])[0] as i32;
+    (!matches!(b, 0 | -1)).then_some(b)
+}
 /// Takes a map blip away; whether it is gone. Only in a round on a script thread that may own things,
 /// as blips are made, and only one that still exists: removed from anywhere else the game faulted
 /// (game+5e5331d, twice in the 0.2.47 race test). FasterMP checks it exists first too.
+///
+/// The game says it exists only to the script that made it, and the rounds come inside many scripts. So one that is
+/// there but another's stays for now: it goes in a round of its own script.
 pub fn remove_blip(b: i32) -> bool {
     #[repr(C, align(16))]
     struct Held([u64; 2]);
@@ -604,11 +693,20 @@ pub fn remove_blip(b: i32) -> bool {
         return false;
     }
     if !yes(call("DOES_BLIP_EXIST", &[b as u32 as u64])) {
-        return true;
+        return blip_at(b).is_none();
     }
     let mut h = Held([b as u32 as u64, 0]);
     call("REMOVE_BLIP", &[h.0.as_mut_ptr() as u64]);
     true
+}
+/// Where a map blip is, whichever script made it. None for one that isn't there: the game says the middle of the world
+/// then.
+pub fn blip_at(b: i32) -> Option<[f32; 3]> {
+    if !exists("GET_BLIP_COORDS") {
+        return None;
+    }
+    let r = call("GET_BLIP_COORDS", &[b as u32 as u64]);
+    Some([unf(r[0]), unf(r[0] >> 32), unf(r[1])]).filter(|p| *p != [0.0; 3])
 }
 /// What the game's own `_CREATE_MARKER` is handed, 8 bytes past a 16-byte boundary as it reads it: a
 /// pointer to the kind's table, then its fields from +8 on. This is the race checkpoint: the place, the
@@ -1017,9 +1115,13 @@ pub fn normal_speed() {
     call("SET_TIME_SCALE", &[f(1.0)]);
 }
 pub fn no_own_traffic() {
+    traffic(0.0);
+}
+/// How much traffic of its own the game makes in this frame, of what it would.
+pub fn traffic(share: f32) {
     for n in ["SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME", "SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME",
         "SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME"] {
-        call(n, &[f(0.0)]);
+        call(n, &[f(share)]);
     }
 }
 /// The game's own lasting limits on its traffic and its people in the street, 0 to 1.
@@ -1051,6 +1153,29 @@ pub fn limits(now: f64, cars: bool, people: bool) {
         }
     }
 }
+/// The lorries that pull something, and what they pull, by the game's name for each model: the low half of
+/// MurmurHash3 x64 of hauler, packer, phantom3, trailerbox, trailercar, trailerfuel, trailergooseneck,
+/// trailerjetfuel, trailerlivestock, trailers, trailertip, trailerwyman and freighttrailer.
+const LORRIES: [u64; 13] = [
+    0xA2D9_8D0B_FF75_BABB, 0xD9DF_B2A3_3DCC_6CD0, 0xEFA1_6C1F_C306_C197, 0x8AB3_B730_A31F_A764, 0x1AE7_FB94_02B1_9C09,
+    0x4B07_DB89_65F3_9AB4, 0x524E_E43F_2896_3650, 0xDB8C_B92A_4CBA_3353, 0x590D_9A86_2B15_0F3B, 0xFE29_572E_616C_25AD,
+    0x8FFF_5E42_7EB5_B1CE, 0x7B4E_1D9F_1CB8_5552, 0x1D8B_67FC_5923_E749,
+];
+
+/// Keeps lorries and their trailers out of the game's own traffic, or lets them come again. It is one mark on
+/// each model (4A93E50, 435AF0): said twice it is the same, and a model that isn't there is passed over. What a
+/// mission or another mod makes still comes. Said again now and then, as the game's scripts may take it back.
+pub fn no_lorries(now: f64, on: bool) {
+    static WAS: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+    let mut was = WAS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = was.is_some();
+    if limit(&mut was, on, now).is_some() {
+        LORRIES.iter().for_each(|m| tell("SET_VEHICLE_MODEL_IS_SUPPRESSED", &[*m, on.into()]));
+        if on != before {
+            note(if on { "lorries kept out of the traffic" } else { "lorries as usual" });
+        }
+    }
+}
 /// Hands a car this mod held, with whoever drives it, to the game's own traffic: it drives on by itself
 /// as one of this game's (the way ReVIved-MP hands cars between the games, 2026-12-20).
 pub fn let_go(car: Entity, driver: Option<Entity>, speed: f32) {
@@ -1058,6 +1183,7 @@ pub fn let_go(car: Entity, driver: Option<Entity>, speed: f32) {
     struct Held([u64; 2]);
     if let Some(d) = driver.filter(|d| alive(*d)) {
         call("SET_ENTITY_INVINCIBLE", &[d.lo, d.hi, 0]);
+        only_mine_to_hurt(d, false);
         call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &[d.lo, d.hi, 0]);
         visible(d, true);
         if !floats(car) && !crate::cars::air::flies(car) {
@@ -1071,9 +1197,23 @@ pub fn let_go(car: Entity, driver: Option<Entity>, speed: f32) {
         call("SET_ENTITY_AS_NO_LONGER_NEEDED", &[h.0.as_ptr() as u64]);
     }
 }
+/// Whoever sits in a car that is this game's own again, and doesn't drive it.
+pub fn let_rider_go(e: Entity) {
+    if !alive(e) {
+        return;
+    }
+    call("SET_ENTITY_INVINCIBLE", &[e.lo, e.hi, 0]);
+    only_mine_to_hurt(e, false);
+    call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &[e.lo, e.hi, 0]);
+    visible(e, true);
+    #[repr(C, align(16))]
+    struct Held([u64; 2]);
+    let h = Held([e.lo, e.hi]);
+    call("SET_ENTITY_AS_NO_LONGER_NEEDED", &[h.0.as_ptr() as u64]);
+}
 pub fn hold(car: Entity, driver: Option<Entity>) {
     whole(car);
-    if let Some(d) = driver {
+    if let Some(d) = driver.filter(|d| alive(*d)) {
         finish(d);
         call("SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", &[d.lo, d.hi, 1]);
         call("SET_PED_KEEP_TASK", &[d.lo, d.hi, 1]);
@@ -1336,7 +1476,6 @@ fn release_models() {
 pub struct Creating(std::sync::Arc<std::sync::Mutex<Asked>>, u64);
 
 impl Creating {
-    #[cfg(test)]
     pub fn model(&self) -> u64 {
         self.1
     }
@@ -1356,33 +1495,76 @@ impl Drop for Creating {
 
 enum Asked {
     Waiting { wrapper: u32, with: [u64; 13] },
-    Running { task: u64, pin: u64 },
+    /// `gone`: how often what it made wasn't there although it is over.
+    Running { task: u64, pin: u64, gone: u8 },
     Refused,
 }
 
 static ASKED: std::sync::Mutex<Vec<std::sync::Weak<std::sync::Mutex<Asked>>>> = std::sync::Mutex::new(Vec::new());
 
+/// Weapons and things for hands are asked for only once the player's settings and what happened last time are known.
+static HANDS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static HANDS_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether something was to be put into a hand in this start of the game.
+pub fn hands_wait() -> bool {
+    HANDS_WAIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Once a frame, right after it was noted that the first one comes now.
+pub fn fill_hands(on: bool) {
+    HANDS.store(if !on { 2 } else { hands_wait().into() }, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn make_asked() {
     release_models();
+    let_go_of(&mut UNDONE.lock().unwrap_or_else(|e| e.into_inner()), |task| look(task).is_none_or(|t| t.0), |pin| {
+        // SAFETY: the pin came from the hook and is released once.
+        unsafe { (api().script_object_unpin)(pin) };
+    });
     let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     asked.retain(|a| a.strong_count() > 0);
     if asked.is_empty() || !owns_things() {
         return;
     }
-    for a in asked.drain(..).filter_map(|a| a.upgrade()) {
-        let mut a = a.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut later, mut not) = (Vec::new(), None);
+    for one in asked.drain(..).filter_map(|a| a.upgrade()) {
+        let mut a = one.lock().unwrap_or_else(|e| e.into_inner());
         if let Asked::Waiting { wrapper, with } = &*a {
-            *a = request(*wrapper, with).map_or(Asked::Refused, |(task, pin)| Asked::Running { task, pin });
+            let hand = matches!(*wrapper, GIVES | MAKES_OBJECTS).then(|| HANDS.load(std::sync::atomic::Ordering::Relaxed));
+            if hand == Some(2) {
+                *a = Asked::Refused;
+                continue;
+            }
+            if hand == Some(0) {
+                HANDS_WAIT.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if hand == Some(0) || *wrapper == GIVES && *not.get_or_insert_with(not_now) {
+                later.push(std::sync::Arc::downgrade(&one));
+                continue;
+            }
+            let gone = *wrapper == GIVES && !alive(Entity { lo: with[0], hi: with[1] });
+            *a = if gone { None } else { request(*wrapper, with) }.map_or(Asked::Refused, |(task, pin)| Asked::Running { task, pin, gone: 0 });
         }
     }
+    asked.append(&mut later);
+}
+
+/// Whether the script at work in this round can't give weapons, but another one may.
+fn not_now() -> bool {
+    crate::orders::not_now()
 }
 
 fn ask_for(wrapper: u32, model: u64, with: [u64; 13]) -> Option<Creating> {
     let one = std::sync::Arc::new(std::sync::Mutex::new(Asked::Waiting { wrapper, with }));
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&one));
+    if wrapper == GIVES {
+        return Some(Creating(one, 0));
+    }
     MODELS.lock().unwrap_or_else(|e| e.into_inner()).entry(model).or_insert((0, std::time::Instant::now())).0 += 1;
     Some(Creating(one, model))
 }
+
+/// So many looks after an order is over, what it made isn't there to stay: a second or two.
+const GONE_LOOKS: u8 = 60;
 
 pub enum Created {
     Waiting,
@@ -1493,14 +1675,56 @@ pub fn create_vehicle(model: u64, at: [f32; 3], heading: f32, preset: Option<u32
     if room_to_make(std::panic::Location::caller(), Need::Street).is_err() || crate::world::drawables_left().is_some_and(|n| n <= 20) {
         return None;
     }
-    ask_for(0xFFFF_FF01, model, vehicle_cells(model, at, heading, preset))
+    ask_for(MAKES_CARS, model, vehicle_cells(model, at, heading, preset))
 }
 
+/// An object with nothing special about it, asked for as the game's scripts do; ScriptHook VI's trainer does it so too.
+pub fn create_object(model: u64, at: [f32; 3]) -> Option<Creating> {
+    if blind() || crate::world::unfinished().is_some_and(|l| l[0].0 >= MOST_UNFINISHED) {
+        return None;
+    }
+    let mut a = [0u64; 13];
+    (a[0], a[1], a[2]) = (model, xy(at), f(at[2]));
+    ask_for(MAKES_OBJECTS, model, a)
+}
+
+/// A weapon for somebody, without rounds. It is theirs a little later.
+pub fn give_weapon(e: Entity, weapon: u32) -> Option<Creating> {
+    let mut a = [0u64; 13];
+    (a[0], a[1], a[4]) = (e.lo, e.hi, weapon.into());
+    ask_for(GIVES, 0, a)
+}
+
+/// The script hook's own wrapper for vehicles, and ours for weapons ([`crate::orders`]).
+const MAKES_CARS: u32 = 0xFFFF_FF01;
+pub(crate) const GIVES: u32 = 0xFFFF_FF02;
+/// The function for objects that the game's scripts have.
+pub(crate) const MAKES_OBJECTS: u32 = 0x1_BE38;
+
 fn request(wrapper: u32, a: &[u64; 13]) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    if wrapper == GIVES {
+        // Its last cell says what kind of order that is; the function puts its own behind the cells it knows of.
+        let mut a = *a;
+        a[9] = crate::orders::KIND.into();
+        return request_now(crate::orders::gives().ok()??, &a);
+    }
+    #[cfg(windows)]
+    if wrapper == MAKES_CARS {
+        let before = crate::room::before(api().script_function_call as *const () as usize);
+        let made = request_now(wrapper, a);
+        crate::room::after(before, made.is_some());
+        return made;
+    }
+    request_now(wrapper, a)
+}
+
+fn request_now(wrapper: u32, a: &[u64; 13]) -> Option<(u64, u64)> {
     let (mut task, mut pin) = (0, 0);
-    // SAFETY: both wrappers take 13 cells in this build; the pin keeps the returned task alive.
+    let cells = if wrapper == MAKES_OBJECTS { 10 } else { 13 };
+    // SAFETY: that is how many cells each wrapper takes in this build; the pin keeps the returned task alive.
     unsafe {
-        let with = [0x4839_1B87, wrapper.into(), a.as_ptr() as u64, 13, &raw mut task as u64, 1];
+        let with = [crate::orders::SCRIPT.into(), wrapper.into(), a.as_ptr() as u64, cells, &raw mut task as u64, 1];
         if crate::safely::call(MAKE, api().script_function_call as usize, with)? as i32 != 0 || task == 0 {
             return None;
         }
@@ -1524,32 +1748,59 @@ fn look(task: u64) -> Option<(bool, Option<Entity>)> {
 }
 
 impl Creating {
+    /// Whether that order came to an end, whatever the outcome.
+    pub fn over(&self) -> bool {
+        match *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            #[cfg(test)]
+            Asked::Waiting { .. } if pretend::exists().is_some() => true,
+            Asked::Waiting { .. } => false,
+            Asked::Refused => true,
+            Asked::Running { task, .. } => look(task).is_none_or(|t| t.0),
+        }
+    }
+
     pub fn poll(&self) -> Created {
-        let task = match *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+        match *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
             #[cfg(test)]
             Asked::Waiting { wrapper, with } if pretend::exists().is_some() => {
-                let car = wrapper != 0x18247;
+                let car = !matches!(wrapper, 0x18247 | MAKES_OBJECTS);
                 let (at, z, heading) = if car { (with[4], with[5], with[6]) } else { (with[1], with[2], with[3]) };
                 let made = pretend::make(std::sync::Arc::as_ptr(&self.0) as usize, car, self.1, [unf(at), unf(at >> 32), unf(z)], unf(heading));
-                return made.map_or(Created::Waiting, Created::Done);
+                made.map_or(Created::Waiting, Created::Done)
             }
-            Asked::Waiting { .. } => return Created::Waiting,
-            Asked::Refused => return Created::Failed,
-            Asked::Running { task, .. } => task,
-        };
-        match look(task) {
-            Some((_, Some(e))) if alive(e) => Created::Done(e),
-            Some((true, None)) => Created::Failed,
-            _ => Created::Waiting,
+            Asked::Waiting { .. } => Created::Waiting,
+            Asked::Refused => Created::Failed,
+            Asked::Running { task, ref mut gone, .. } => match look(task) {
+                Some((_, Some(e))) if alive(e) => Created::Done(e),
+                Some((true, None)) => Created::Failed,
+                // The game took it away before anybody looked. Whoever gets that number next isn't what was asked for.
+                Some((true, Some(_))) => {
+                    *gone = gone.saturating_add(1);
+                    if *gone > GONE_LOOKS { Created::Failed } else { Created::Waiting }
+                }
+                _ => Created::Waiting,
+            },
         }
     }
 }
 
+/// Orders nobody waits for any more that the game isn't done with. It writes the outcome into them whenever that is,
+/// also after a minute in a menu, so each stays held until then. That it wasn't is how games ended before version 12.
+static UNDONE: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn let_go_of(undone: &mut Vec<(u64, u64)>, over: impl Fn(u64) -> bool, mut unpin: impl FnMut(u64)) {
+    undone.retain(|(task, pin)| {
+        let done = over(*task);
+        if done { unpin(*pin) }
+        !done
+    });
+}
+
 impl Drop for Asked {
     fn drop(&mut self) {
-        if let Asked::Running { pin, .. } = self {
-            // SAFETY: the pin came from the hook and is released once.
-            unsafe { (api().script_object_unpin)(*pin) };
+        if let Asked::Running { task, pin, .. } = *self {
+            let mut undone = UNDONE.lock().unwrap_or_else(|e| e.into_inner());
+            undone.push((task, pin));
         }
     }
 }
@@ -1568,11 +1819,15 @@ pub fn peds() -> Vec<Entity> {
     all
 }
 pub fn no_own_people() {
+    people(0.0);
+}
+/// The same of the people in the street.
+pub fn people(share: f32) {
     static HAVE: OnceLock<Vec<&str>> = OnceLock::new();
     let all = ["SET_PED_DENSITY_MULTIPLIER_THIS_FRAME", "SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME",
         "_SET_AMBIENT_PED_DENSITY_MULTIPLIER_THIS_FRAME"];
     for n in HAVE.get_or_init(|| all.into_iter().filter(|n| exists(n)).collect()) {
-        call(n, &[f(0.0)]);
+        call(n, &[f(share)]);
     }
 }
 fn ask(name: &'static str, e: Entity, missing: bool) -> bool {
@@ -1581,7 +1836,7 @@ fn ask(name: &'static str, e: Entity, missing: bool) -> bool {
 fn maybe(name: &'static str, e: Entity) -> bool {
     ask(name, e, false) || is_broken(name)
 }
-fn tell(name: &'static str, args: &[u64]) {
+pub fn tell(name: &'static str, args: &[u64]) {
     if exists(name) {
         call(name, args);
     }
@@ -1596,10 +1851,29 @@ pub fn human(e: Entity) -> bool {
     ask("IS_PED_HUMAN", e, true)
 }
 pub fn in_story(e: Entity) -> bool {
-    ask("IS_ENTITY_A_MISSION_ENTITY", e, true) || is_broken("IS_ENTITY_A_MISSION_ENTITY") || exists("VI_GET_SECONDARY_PLAYER_PED") && {
+    ask("IS_ENTITY_A_MISSION_ENTITY", e, true) || is_broken("IS_ENTITY_A_MISSION_ENTITY") || partner(e)
+}
+/// The other one of the two the story is played with.
+fn partner(e: Entity) -> bool {
+    exists("VI_GET_SECONDARY_PLAYER_PED") && {
         let r = call("VI_GET_SECONDARY_PLAYER_PED", &[]);
         Entity { lo: r[0], hi: r[1] } == e
     }
+}
+/// Whether a friend's shots count for this one of the story's people: not for those on the player's own side.
+pub fn no_friend(e: Entity, player: Entity) -> bool {
+    const HOW: &str = "GET_RELATIONSHIP_BETWEEN_PEDS";
+    // A companion, respected, or liked.
+    !partner(e) && !is_player(e) && (!exists(HOW) || call(HOW, &[e.lo, e.hi, player.lo, player.hi])[0] as u32 > 2)
+}
+/// Whether `by` did them harm since this was asked last.
+pub fn harmed(e: Entity, by: Entity) -> bool {
+    const HARMED: &str = "HAS_ENTITY_BEEN_DAMAGED_BY_ENTITY";
+    let yes = exists(HARMED) && yes(call(HARMED, &[e.lo, e.hi, by.lo, by.hi, 1, 1]));
+    if yes {
+        tell("CLEAR_ENTITY_LAST_DAMAGE_ENTITY", &[e.lo, e.hi]);
+    }
+    yes
 }
 pub fn limp(e: Entity) -> bool {
     ask("IS_PED_RAGDOLL", e, false)
@@ -1666,6 +1940,12 @@ pub fn surrendering(e: Entity) -> bool {
 }
 pub fn fleeing(e: Entity) -> bool {
     ask("IS_PED_FLEEING", e, false)
+}
+pub fn fights(e: Entity, with: Entity) -> bool {
+    ask2("IS_PED_IN_COMBAT", e, with)
+}
+pub fn shooting(e: Entity) -> bool {
+    ask("IS_PED_SHOOTING", e, false)
 }
 pub fn brawling(e: Entity, with: Entity) -> bool {
     ask("IS_PED_IN_MELEE_COMBAT", e, false)
@@ -1735,6 +2015,57 @@ pub fn visible(e: Entity, on: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_order_nobody_waits_for_is_held_until_the_game_is_done_with_it() {
+        let mut undone = vec![(1, 11), (2, 22), (3, 33)];
+        let mut let_go = Vec::new();
+        let_go_of(&mut undone, |task| task == 2, |pin| let_go.push(pin));
+        assert_eq!((&undone[..], &let_go[..]), (&[(1, 11), (3, 33)][..], &[22][..]));
+        let_go_of(&mut undone, |_| false, |pin| let_go.push(pin));
+        assert_eq!(let_go.len(), 1);
+        let_go_of(&mut undone, |_| true, |pin| let_go.push(pin));
+        assert!(undone.is_empty() && let_go == [22, 11, 33]);
+    }
+
+    #[test]
+    fn what_a_function_is_is_the_same_the_first_time_and_ever_after() {
+        const NAMES: [&str; 8] = ["TASK_LEAVE_VEHICLE", "_TASK_INTIMIDATED_2", "DELETE_PED", "SET_ENTITY_HEALTH", "GET_ENTITY_COORDS", "SET_PED_TO_LOAD_COVER", "CLEAR_AREA", "PLAYER_PED_ID"];
+        let many: Vec<&'static str> = (0..3000).map(|i| &*Box::leak(format!("{}_{i}", NAMES[i % 8]).into_boxed_str())).collect();
+        std::thread::scope(|s| (0..4).for_each(|t| {
+            let many = &many;
+            s.spawn(move || for round in 0..3 {
+                for i in 0..many.len() {
+                    let n = many[(i * (t * 2 + 1) + round) % many.len()];
+                    let f = Fact::of(n);
+                    assert_eq!((f.hash, f.is & 7), (hash(n), Fact::work_out(n).1), "{n}");
+                }
+                NAMES.iter().for_each(|n| assert_eq!((Fact::of(n).hash, Fact::of(n).is & 7), Fact::work_out(n)));
+            });
+        }));
+        // The beginning of a longer one is another one.
+        let long: &'static str = "GET_ENTITY_COORDS_AND_MORE";
+        assert_eq!((Fact::of(long).hash, Fact::of(&long[..17]).hash), (hash(long), hash("GET_ENTITY_COORDS")));
+        assert_eq!(Fact::work_out("TASK_LEAVE_VEHICLE").1, Fact::TASK | Fact::CHANGES | Fact::DELETES);
+        assert_eq!([Fact::work_out("GET_ENTITY_COORDS").1, Fact::work_out("SET_PED_TO_LOAD_COVER").1], [0, Fact::DELETES]);
+    }
+
+    #[test]
+    #[ignore]
+    fn what_knowing_them_saves() {
+        const NAMES: [&str; 6] = ["GET_ENTITY_COORDS", "IS_ENTITY_DEAD", "DOES_ENTITY_EXIST", "GET_PED_IN_VEHICLE_SEAT", "IS_PED_RAGDOLL", "SET_ENTITY_VELOCITY"];
+        let time = |what: &str, f: &dyn Fn(&'static str) -> u64| {
+            let t = std::time::Instant::now();
+            let sum = (0..3_000_000).fold(0u64, |s, i| s.wrapping_add(f(std::hint::black_box(NAMES[i % 6]))));
+            println!("{what}: {:.1} ns ({sum:x})", t.elapsed().as_nanos() as f64 / 3e6);
+        };
+        let set = std::sync::Mutex::new(std::collections::BTreeSet::from_iter((0..300).map(|i| &*Box::leak(format!("GET_{i}_ENTITY").into_boxed_str()))));
+        time("each time", &|n| {
+            let new = set.lock().unwrap().insert(n);
+            Fact::work_out(n).0 + u64::from(new)
+        });
+        time("kept", &|n| Fact::of(n).hash);
+    }
 
     #[test]
     fn a_look_goes_into_two_cells_and_changes_no_other() {
@@ -1913,6 +2244,26 @@ mod tests {
         assert_eq!([0.0, 500.0, 2500.0].map(|t| limit(&mut was, true, t)), [Some(0.0), None, Some(0.0)]);
         assert_eq!([2600.0, 2700.0].map(|t| limit(&mut was, false, t)), [Some(1.0), None]);
         assert_eq!(limit(&mut was, true, 2800.0), Some(0.0));
+    }
+
+    #[test]
+    fn lorries_are_kept_out_and_let_in_again_once() {
+        const NAME: &str = "SET_VEHICLE_MODEL_IS_SUPPRESSED";
+        let _world = pretend::start();
+        no_lorries(0.0, false); // whatever another test left
+        let (n, before) = (LORRIES.len(), pretend::often(NAME) as usize);
+        let told = || pretend::often(NAME) as usize - before;
+        no_lorries(0.0, false);
+        assert_eq!(told(), 0, "never kept out, so nothing to take back");
+        no_lorries(0.0, true);
+        no_lorries(500.0, true);
+        assert_eq!(told(), n);
+        no_lorries(2500.0, true);
+        assert_eq!(told(), n * 2);
+        no_lorries(2600.0, false);
+        no_lorries(2700.0, false);
+        assert_eq!(told(), n * 3);
+        assert_eq!(LORRIES.iter().collect::<std::collections::HashSet<_>>().len(), n);
     }
 
     #[test]

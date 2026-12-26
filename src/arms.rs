@@ -24,7 +24,6 @@ const LOAD_PART: &str = "_0x813BB26FB97959B2"; // PRELOAD_MOD_ITEM_ASSET
 const GIVE: &str = "VI_GIVE_ITEM_TO_PED_ASYNC";
 const LAUNCHED: &str = "_0x45C31B9F8782A497"; // GET_PROJECTILE_LAUNCHED_BY_PED
 
-const ID_BOX: u64 = 0x8000_0004;
 /// The places a weapon is carried at: 0 is the hand, a rifle on the back was seen at 9 (FasterMP).
 const PLACES: u64 = 25;
 const MOST: usize = 16;
@@ -228,13 +227,20 @@ struct Theirs {
     is: Flying,
     heard: f64,
     since: f64,
-    asked: Option<([f32; 3], f64)>,
+    asked: Option<(Order, f64)>,
     e: Option<Entity>,
     at: [f32; 3],
+    vel: [f32; 3],
+    moved: f64,
+    /// Since when it isn't told of any more. Messages may overtake each other, so it goes a little later.
+    missing: Option<f64>,
     over: bool,
 }
 
 const LIES_MS: f64 = 60_000.0;
+/// Not told of for this long, it is gone, and what still comes of it within the other was sent before that.
+const GONE_MS: f64 = 120.0;
+const LATE_MS: f64 = 3000.0;
 
 #[derive(Default)]
 pub struct Arms {
@@ -260,6 +266,8 @@ pub struct Arms {
     ending: u8,
     thrown_at: f64,
     thrown: Vec<Theirs>,
+    /// What is gone since a moment, by its number.
+    landed: Vec<(u8, f64)>,
     switched: u32,
 }
 
@@ -302,14 +310,20 @@ impl Arms {
     fn hear_throws(&mut self, now: f64, all: Vec<Flying>) {
         let same = |a: &Flying, b: &Flying| a.id == b.id && a.model == b.model;
         for t in self.thrown.iter_mut().filter(|t| !all.iter().any(|f| same(f, &t.is))) {
-            t.over = true;
+            t.missing.get_or_insert(now);
         }
+        self.landed.retain(|l| now - l.1 < LATE_MS);
+        let landed = |f: &Flying| self.landed.iter().any(|l| l.0 == f.id);
+        let all: Vec<Flying> = all.into_iter().filter(|f| !landed(f)).collect();
         let room = self.thrown.len();
         for (n, is) in all.into_iter().enumerate() {
             match self.thrown.iter_mut().find(|t| !t.over && same(&t.is, &is)) {
-                Some(t) => (t.is, t.heard) = (is, now),
+                Some(t) => {
+                    t.vel = flight(t.vel, t.is.pos, is.pos, now - t.heard);
+                    (t.is, t.heard, t.missing) = (is, now, None);
+                }
                 None if room + n < 2 * MOST_FLYING => {
-                    self.thrown.push(Theirs { is, heard: now, since: now, asked: None, e: None, at: is.pos, over: false });
+                    self.thrown.push(Theirs { is, heard: now, since: now, asked: None, e: None, at: is.pos, vel: [0.0; 3], moved: now, missing: None, over: false });
                 }
                 None => {}
             }
@@ -410,7 +424,9 @@ impl Arms {
             self.launched = Some(e);
             let model = game::model(e);
             told("thrown by me", &format!("{:08X}, model {model:016X}", moves::held(me)));
-            if model != 0 && self.mine.len() < MOST_FLYING {
+            if model != 0 {
+                // A new one is more to be seen than one that lies there since long.
+                if self.mine.len() >= MOST_FLYING { self.mine.remove(0); }
                 self.next = self.next.wrapping_add(1);
                 self.mine.push(Mine { id: self.next, model, e, since: now });
                 (self.ending, self.thrown_at) = (3, f64::MIN);
@@ -432,10 +448,13 @@ impl Arms {
         if self.thrown.is_empty() {
             return;
         }
-        let (owns, me) = (game::owns_things(), game::player());
+        let (owns, me, who) = (game::owns_things(), game::player(), self.who);
+        let landed = &mut self.landed;
         self.thrown.retain_mut(|t| {
-            t.over |= !extras || now - t.heard > 1000.0 || now - t.since > LIES_MS;
-            t.round(now, owns, me)
+            let was = t.over;
+            t.over |= !extras || now - t.heard > 1000.0 || now - t.since > LIES_MS || t.missing.is_some_and(|m| now - m > GONE_MS);
+            if t.over && !was { landed.push((t.is.id, now)) }
+            t.round(now, owns, me, who)
         });
     }
 
@@ -461,36 +480,52 @@ impl Arms {
     }
 }
 
+/// How fast it flies, from two places told of `ms` apart. It bounces and lands, so the newest counts most.
+fn flight(was: [f32; 3], from: [f32; 3], to: [f32; 3], ms: f64) -> [f32; 3] {
+    if !(10.0..=500.0).contains(&ms) {
+        return if ms < 10.0 { was } else { [0.0; 3] };
+    }
+    let is: [f32; 3] = std::array::from_fn(|i| (to[i] - from[i]) / (ms / 1000.0) as f32);
+    if distance(is, [0.0; 3]) > 250.0 { [0.0; 3] } else { std::array::from_fn(|i| was[i] * 0.3 + is[i] * 0.7) }
+}
+
+/// Where it is shown `gone` ms after it was last at `at`, when it was at `told` `age` ms ago.
+fn flown(at: [f32; 3], told: [f32; 3], vel: [f32; 3], age: f64, gone: f64) -> [f32; 3] {
+    let (on, dt) = ((age.clamp(0.0, 200.0) / 1000.0) as f32, (gone.clamp(0.0, 100.0) / 1000.0) as f32);
+    let to: [f32; 3] = std::array::from_fn(|i| told[i] + vel[i] * on);
+    if distance(at, to) > 12.0 {
+        return to;
+    }
+    let share = 1.0 - (-dt * 18.0).exp();
+    std::array::from_fn(|i| {
+        let next = at[i] + vel[i] * dt;
+        next + (to[i] - next) * share
+    })
+}
+
 impl Theirs {
-    fn round(&mut self, now: f64, owns: bool, me: Option<Entity>) -> bool {
+    fn round(&mut self, now: f64, owns: bool, me: Option<Entity>, who: crate::link::Id) -> bool {
         if let Some(e) = self.e {
-            return game::alive(e) && if self.over { self.end(now, e, owns) } else { self.follow(e) };
+            return game::alive(e) && if self.over { self.end(now, e, owns) } else { self.follow(now, e, who) };
         }
-        let Some((spot, since)) = self.asked else {
+        let Some((order, since)) = &mut self.asked else {
             let near = me.is_some_and(|me| distance(game::position(me), self.is.pos) < 150.0);
-            let can = || ["VI_CREATE_OBJECT_ASYNC", "GET_CLOSEST_OBJECT_OF_TYPE", "DELETE_OBJECT"].iter().all(|n| exists(n));
-            if !self.over && near && owns && can() && game::object_model(self.is.model) && game::model_ready(self.is.model) {
-                let p = self.is.pos;
-                call("VI_CREATE_OBJECT_ASYNC", &[self.is.model, xy(p), f(p[2]), 0, 0, 0, 0, 0, 0, 0, ID_BOX]);
-                self.asked = Some((p, now));
+            if !self.over && near && owns && exists("DELETE_OBJECT") && game::object_model(self.is.model) && game::model_ready(self.is.model) {
+                self.asked = Order::new(self.is.model, self.is.pos).map(|o| (o, now));
             }
             return !self.over;
         };
-        if owns {
-            let r = call("GET_CLOSEST_OBJECT_OF_TYPE", &[xy(spot), f(spot[2]), f(2.0), self.is.model, 0, 0, 0]);
-            let e = Entity { lo: r[0], hi: r[1] }.some().filter(|e| game::alive(*e) && game::model(*e) == self.is.model && game::belongs_here(*e) && claim(*e));
-            if let Some(e) = e {
-                call("SET_ENTITY_COLLISION", &[e.lo, e.hi, 0, 0, 0]);
-                call("SET_ENTITY_INVINCIBLE", &[e.lo, e.hi, 1]);
-                if exists("FREEZE_ENTITY_POSITION") {
-                    call("FREEZE_ENTITY_POSITION", &[e.lo, e.hi, 1]);
-                }
-                (self.e, self.at) = (Some(e), self.is.pos);
-                told("thrown by them", &format!("model {:016X} shown after {:.0} ms", self.is.model, now - self.since));
-                return true;
+        if owns && let Some(e) = order.made() {
+            call("SET_ENTITY_COLLISION", &[e.lo, e.hi, 0, 0, 0]);
+            call("SET_ENTITY_INVINCIBLE", &[e.lo, e.hi, 1]);
+            if exists("FREEZE_ENTITY_POSITION") {
+                call("FREEZE_ENTITY_POSITION", &[e.lo, e.hi, 1]);
             }
+            (self.e, self.at, self.asked) = (Some(e), self.is.pos, None);
+            told("thrown by them", &format!("model {:016X} shown after {:.0} ms", self.is.model, now - self.since));
+            return true;
         }
-        if now - since > 10_000.0 {
+        if now - *since > 10_000.0 {
             told("thrown by them", &format!("model {:016X} never came", self.is.model));
             return false;
         }
@@ -500,15 +535,15 @@ impl Theirs {
     fn end(&self, now: f64, e: Entity, owns: bool) -> bool {
         game::visible(e, false);
         if owns && game::belongs_here(e) {
-            let mut handed = game::Aligned([e.lo, e.hi]);
-            call("DELETE_OBJECT", &[&raw mut handed.0 as u64]);
+            delete(e);
             return game::alive(e);
         }
         now - self.heard < 120_000.0
     }
 
-    fn follow(&mut self, e: Entity) -> bool {
-        self.at = if distance(self.at, self.is.pos) > 8.0 { self.is.pos } else { std::array::from_fn(|i| (self.at[i] + self.is.pos[i]) * 0.5) };
+    fn follow(&mut self, now: f64, e: Entity, who: crate::link::Id) -> bool {
+        let gone = now - std::mem::replace(&mut self.moved, now);
+        self.at = flown(self.at, self.is.pos, self.vel, now - self.heard + crate::lag::of(who), gone);
         call("SET_ENTITY_COORDS_NO_OFFSET", &[e.lo, e.hi, xy(self.at), f(self.at[2]), 0, 0, 0, f(-1.0)]);
         true
     }
@@ -633,7 +668,75 @@ pub fn forget_claims() {
     CLAIMED.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// An object that was asked for. When nobody waits for it any more, because the friend left just then or it took too
+/// long, it still comes: [`put_away`] takes it away then, or it would stay in the street, in the air, for good.
+pub struct Order {
+    what: Option<game::Creating>,
+}
+
+/// Objects nobody waits for any more: each is taken away once it comes, however long that takes.
+static UNWANTED: Mutex<Vec<game::Creating>> = Mutex::new(Vec::new());
+const MOST_UNWANTED: usize = 64;
+
+impl Order {
+    pub fn new(model: u64, at: [f32; 3]) -> Option<Order> {
+        game::create_object(model, at).map(|o| Order { what: Some(o) })
+    }
+
+    /// The object, once it is there and this script may change it. It is given once.
+    pub fn made(&mut self) -> Option<Entity> {
+        let e = came(self.what.as_ref()?)?;
+        self.what = None;
+        Some(e)
+    }
+}
+
+impl Drop for Order {
+    fn drop(&mut self) {
+        if let Some(o) = self.what.take() {
+            let mut all = UNWANTED.lock().unwrap_or_else(|e| e.into_inner());
+            if all.len() >= MOST_UNWANTED {
+                all.remove(0);
+            }
+            all.push(o);
+        }
+    }
+}
+
+fn came(order: &game::Creating) -> Option<Entity> {
+    match order.poll() {
+        game::Created::Done(e) if game::belongs_here(e) && claim(e) => Some(e),
+        _ => None,
+    }
+}
+
+/// Once a round: objects that came after all.
+pub fn put_away() {
+    let mut all = UNWANTED.lock().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() || !game::owns_things() {
+        return;
+    }
+    all.retain(|order| {
+        if let Some(e) = came(order) {
+            told("came too late", &format!("model {:016X} is taken away", order.model()));
+            game::visible(e, false);
+            delete(e);
+            return false;
+        }
+        !(order.over() && matches!(order.poll(), game::Created::Failed))
+    });
+}
+
+fn delete(e: Entity) {
+    if exists("DELETE_OBJECT") {
+        let mut handed = game::Aligned([e.lo, e.hi]);
+        call("DELETE_OBJECT", &[&raw mut handed.0 as u64]);
+    }
+}
+
 static WAITING: Mutex<Vec<(Entity, u32)>> = Mutex::new(Vec::new());
+/// The orders for weapons, held on to until each is done: the game writes the outcome into them.
+static GIVEN: Mutex<Vec<(game::Creating, std::time::Instant)>> = Mutex::new(Vec::new());
 static GAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
 pub fn give(e: Entity, weapon: u32) {
@@ -649,9 +752,11 @@ pub fn keep(e: Entity) {
 
 /// One a round, and only in rounds of a script that may own things (larp-coop's finding).
 fn give_waiting() {
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    given.retain(|g| !g.0.over() && g.1.elapsed().as_secs() < 60);
     let mut all = WAITING.lock().unwrap_or_else(|e| e.into_inner());
     all.retain(|g| game::alive(g.0) && !game::scene_has(g.0));
-    if all.is_empty() || !exists(GIVE) || !game::owns_things() {
+    if all.is_empty() || given.len() >= 40 || !exists(GIVE) || !game::owns_things() {
         return;
     }
     use std::sync::atomic::Ordering::Relaxed;
@@ -661,7 +766,7 @@ fn give_waiting() {
     }
     let (e, w) = all.remove(0);
     if !has(e, w) {
-        call(GIVE, &[e.lo, e.hi, 0, 0, w.into(), 0, 0, 0, 0, ID_BOX]);
+        given.extend(game::give_weapon(e, w).map(|o| (o, std::time::Instant::now())));
         told("weapon given", &format!("{w:08X}"));
     }
 }
@@ -702,6 +807,58 @@ pub fn told(what: &'static str, how: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_object_that_comes_after_nobody_wants_it_is_taken_away() {
+        let _game = game::pretend::start();
+        let mine = |list: &[game::Creating]| list.iter().filter(|o| o.model() == 4242).count();
+        let goes_on = |order: &mut Option<Order>| {
+            let mut got = Vec::new();
+            for _ in 0..60 {
+                game::pretend::step(16.0);
+                put_away();
+                got.extend(order.as_mut().and_then(Order::made));
+            }
+            got
+        };
+        let before = game::pretend::often("DELETE_OBJECT");
+        let mut kept = Order::new(4242, [1.0, 2.0, 3.0]);
+        assert_eq!(goes_on(&mut kept).len(), 1, "it is given once");
+        drop(kept);
+        assert_eq!((mine(&UNWANTED.lock().unwrap()), game::pretend::often("DELETE_OBJECT")), (0, before));
+        drop(Order::new(4242, [1.0, 2.0, 3.0]).expect("asked for"));
+        assert_eq!(mine(&UNWANTED.lock().unwrap()), 1);
+        goes_on(&mut None);
+        assert_eq!((mine(&UNWANTED.lock().unwrap()), game::pretend::often("DELETE_OBJECT")), (0, before + 1));
+    }
+
+    #[test]
+    fn something_thrown_flies_evenly_between_the_places_told() {
+        let real = |ms: f64| {
+            let t = (ms / 1000.0) as f32;
+            [18.0 * t, 0.0, (9.0 * t - 4.9 * t * t).max(0.0)]
+        };
+        let (mut at, mut told, mut vel, mut heard) = (real(0.0), real(0.0), [0.0; 3], 0.0f64);
+        let (mut old, mut worst, mut hops) = (at, 0.0f32, (0.0f32, 0.0f32));
+        for frame in 1..110u32 {
+            let now = f64::from(frame) * 16.667;
+            if now - heard >= 50.0 {
+                vel = flight(vel, told, real(now), now - heard);
+                (told, heard) = (real(now), now);
+            }
+            let was = (at, old);
+            at = flown(at, told, vel, now - heard, 16.667);
+            old = std::array::from_fn(|i| (old[i] + told[i]) * 0.5);
+            if frame > 15 {
+                worst = worst.max(distance(at, real(now)));
+                let uneven = |a: [f32; 3], b: [f32; 3]| (distance(a, b) / 0.016_667 - 18.0).abs();
+                hops = (hops.0.max(uneven(at, was.0).min(99.0)), hops.1.max(uneven(old, was.1).min(99.0)));
+            }
+        }
+        assert!(worst < 0.5 && hops.0 < hops.1 * 0.7, "{worst} m off, uneven by {} instead of {} m/s", hops.0, hops.1);
+        assert_eq!(flight([1.0; 3], [0.0; 3], [900.0, 0.0, 0.0], 50.0), [0.0; 3]);
+        assert_eq!(flown([0.0; 3], [50.0, 0.0, 0.0], [0.0; 3], 0.0, 16.0), [50.0, 0.0, 0.0]);
+    }
 
     #[test]
     fn a_thing_made_for_one_player_is_never_taken_for_anothers() {
@@ -843,9 +1000,23 @@ mod tests {
         a.hear(0.0, &encode_flying(&[one(1, 0.0)]));
         a.hear(50.0, &encode_flying(&[one(1, 5.0), one(2, 0.0)]));
         assert_eq!((a.thrown.len(), a.thrown[0].is.pos[0], a.thrown[0].heard), (2, 5.0, 50.0));
-        a.hear(100.0, &encode_flying(&[one(2, 1.0)]));
-        assert_eq!((a.thrown[0].over, a.thrown[1].over), (true, false));
+        // One was sent before the second was thrown and comes after: nothing goes for that.
+        a.hear(60.0, &encode_flying(&[one(1, 4.0)]));
+        a.hear(100.0, &encode_flying(&[one(1, 6.0), one(2, 1.0)]));
+        assert!(a.thrown.iter().all(|t| t.missing.is_none()));
+        a.hear(150.0, &encode_flying(&[one(2, 2.0)]));
+        assert_eq!((a.thrown[0].missing, a.thrown[1].missing), (Some(150.0), None));
+        let _game = game::pretend::start();
+        a.show_throws(200.0, true);
+        assert!(a.thrown.iter().all(|t| !t.over));
+        a.show_throws(300.0, true);
+        assert!(!a.thrown.iter().any(|t| t.is.id == 1 && !t.over));
+        // And a late word of it doesn't bring it back.
+        a.hear(310.0, &encode_flying(&[one(1, 9.0), one(2, 3.0)]));
+        assert_eq!(a.thrown.iter().filter(|t| !t.over).map(|t| t.is.id).collect::<Vec<_>>(), [2]);
+        a.hear(320.0, &encode_flying(&[one(2, 3.0), one(3, 0.0)]));
+        assert_eq!(a.thrown.iter().filter(|t| !t.over).count(), 2);
         a.stop();
-        assert!(a.thrown.len() == 2 && a.thrown.iter().all(|t| t.over));
+        assert!(a.thrown.len() >= 2 && a.thrown.iter().all(|t| t.over));
     }
 }

@@ -22,6 +22,18 @@ const TRIES: usize = 3;
 const SLOW: Duration = Duration::from_secs(30);
 const MOST_LABEL: usize = 64;
 
+// What each side is told as a save goes over, kept on this PC: shown under the menu's list, so each fits there.
+const HAS_STORY: &str = "Your friend has your story save. They restart and join by themselves";
+const HAS_SAVE: &str = "Your friend has your save. They restart, load it and join again";
+const GOT_SAVE: &str = "Got the save. Restart, load the newest story save, then rejoin";
+const ENDED: &str = "The connection ended before the save went over. Nothing changed";
+fn waits(host: &str) -> String {
+    format!("{host}'s story waits for you: Alt+F4, then start again")
+}
+fn got_story(host: &str) -> String {
+    format!("Got {host}'s story. Alt+F4, then start again to play it")
+}
+
 #[derive(Default)]
 struct State {
     parcel: Option<(Vec<u8>, String)>,
@@ -66,7 +78,7 @@ impl Desk {
             let hash = joinsave::hash(&p);
             Arc::new((p, hash, host.to_string()))
         });
-        self.shared.notify_one();
+        self.shared.notify_waiters();
     }
 
     pub fn cancel(&self) {
@@ -108,7 +120,8 @@ impl Desk {
             let found = ready(&mut self.lock());
             match found {
                 Some(t) => return t,
-                None => bell.notified().await,
+                // Several may wait for the same, and one that is just about to would miss it.
+                None => drop(timeout(Duration::from_secs(1), bell.notified()).await),
             }
         }
     }
@@ -123,12 +136,7 @@ impl Desk {
 
     pub async fn serve(self: Arc<Self>, conn: Connection, hosting: bool, log: Log) {
         let _end = End(&self);
-        let joining = async {
-            if hosting {
-                self.share_on_join(&conn, &log).await;
-            }
-        };
-        tokio::join!(joining, self.offers(&conn, hosting, &log));
+        self.offers(&conn, hosting, &log).await;
     }
 
     async fn offers(&self, conn: &Connection, hosting: bool, log: &Log) {
@@ -151,7 +159,8 @@ impl Desk {
         }
     }
 
-    async fn share_on_join(&self, conn: &Connection, log: &Log) {
+    /// The host's story, for one who just joined.
+    pub async fn share_on_join(&self, conn: &Connection, log: &Log) {
         for _ in 0..TRIES {
             let share = self.wait_on(&self.shared, |s| s.share.clone()).await;
             let (text, done) = match self.send_join(conn, &share).await {
@@ -202,7 +211,7 @@ impl Desk {
         to.finish()?;
         timeout(SLOW * 2, from.read_exact(&mut said)).await.context("no answer")??;
         ensure!(said[0] == KEPT, "your friend's game couldn't keep it");
-        Ok(Some("Your friend has your story save. They restart their game and join again by themselves".into()))
+        Ok(Some(HAS_STORY.into()))
     }
 
     async fn send_one(&self, conn: &Connection) -> Result<Option<String>> {
@@ -235,7 +244,7 @@ impl Desk {
         to.finish()?;
         timeout(SLOW * 2, from.read_exact(&mut said)).await.context("no answer")??;
         ensure!(said[0] == KEPT, "your friend's game couldn't keep it");
-        Ok("Your friend has your save. They must restart the game, load it and join again".into())
+        Ok(HAS_SAVE.into())
     }
 
     async fn take_one(&self, conn: &Connection) -> Result<Option<String>> {
@@ -261,7 +270,7 @@ impl Desk {
             yes = self.wait(|s| s.answer.take()) => yes,
             _ = from.read(&mut early) => {
                 ensure!(conn.close_reason().is_none(), "the connection ended");
-                return Ok(Some("Your friend took the offer of their save back".into()));
+                return Ok(Some("Your friend took back the offer of their save".into()));
             }
         };
         to.write_all(&[if yes { YES } else { NO }]).await?;
@@ -284,7 +293,7 @@ impl Desk {
         }
         let folder = self.folder.clone().context("nowhere to keep it")?;
         tokio::task::spawn_blocking(move || saves::plan_friends(&folder, &packed)).await??;
-        Ok("Got the save. Close the game, start it again, load the newest story save, then rejoin".into())
+        Ok(GOT_SAVE.into())
     }
 
     async fn take_join(&self, to: &mut SendStream, from: &mut RecvStream) -> Result<Option<String>> {
@@ -294,15 +303,17 @@ impl Desk {
             let folder = folder.clone();
             tokio::task::spawn_blocking(move || saves::known(&folder)).await?
         };
-        let choice = joinsave::choose(self.join_save.load(Relaxed), &known, &hash);
+        // Someone who has just asked for their own saves back doesn't want this one.
+        let back = { let folder = folder.clone(); tokio::task::spawn_blocking(move || saves::going_back(&folder)).await? };
+        let choice = joinsave::choose(self.join_save.load(Relaxed) && !back, &known, &hash);
         if choice != Choice::Get {
             to.write_all(&[SKIP]).await?;
             let _ = to.finish();
             return Ok(match choice {
-                Choice::Have => Some(format!("You play in {host}'s story already")),
+                Choice::Have => Some(format!("You're in {host}'s story already")),
                 Choice::Waiting => {
                     self.lock().loading = Some(Loading { host: host.clone(), got: size, size, step: Step::Ready });
-                    Some(format!("{host}'s story waits for you: close the game with Alt+F4 and start it again"))
+                    Some(waits(&host))
                 }
                 _ => None,
             });
@@ -329,7 +340,7 @@ impl Desk {
         let _ = to.finish();
         planned?;
         self.step(Step::Ready);
-        Ok(Some(format!("Got {host}'s story. Close the game with Alt+F4 and start it again: you'll load into it")))
+        Ok(Some(got_story(&host)))
     }
 
     async fn fill(&self, asm: &mut Assembly, to: &mut SendStream, from: &mut RecvStream) -> Result<()> {
@@ -366,7 +377,7 @@ impl Drop for End<'_> {
     fn drop(&mut self) {
         let mut s = self.0.lock();
         if s.doing.take().is_some() || s.offer.is_some() {
-            s.news.push("The connection ended before the save went over. Nothing was changed".into());
+            s.news.push(ENDED.into());
         }
         if let Some(l) = s.loading.as_mut().filter(|l| matches!(l.step, Step::Getting | Step::Checking)) {
             l.step = Step::Failed("the connection dropped. It goes on where it stopped once you're back".into());
@@ -393,4 +404,39 @@ async fn read_join_head(from: &mut RecvStream) -> Result<(Hash, usize, String)> 
     let (size, host) = read_head(from).await?;
     let host = if host.trim().is_empty() { "your friend".to_string() } else { host.trim().to_string() };
     Ok((hash, size, host))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Of what goes over for a save, only the heads come in through `read_head`, which needs a live stream. What the
+    /// other game says of the pieces it has, and each piece it sends, are read with these, as `send_join` and `fill` do.
+    #[test]
+    fn nothing_sent_ends_the_game() {
+        let size = PIECE * 3 + 100;
+        let mut asm = Assembly::new([0; 32], size).unwrap();
+        let valid = [asm.bits(), [&3u32.to_le_bytes()[..], &[7; 100]].concat(), [&0u32.to_le_bytes()[..], &[1; 200]].concat()];
+        crate::state::shaken(&valid, |b| {
+            if let Ok(wanted) = joinsave::wanted(size, b) {
+                assert!(wanted.iter().all(|n| *n < 4));
+            }
+            if let Some((n, piece)) = b.split_first_chunk::<4>() {
+                let n = u32::from_le_bytes(*n) as usize;
+                assert_eq!(asm.put(n, piece).is_ok(), asm.len_of(n) == Some(piece.len()));
+            }
+        });
+        assert!(asm.got() <= size && asm.size() == size);
+    }
+
+    #[test]
+    fn what_each_side_is_told_fits_the_menu() {
+        // The longest name a player can have.
+        let host = "Christopher_Johnson1";
+        assert_eq!(crate::state::clean_name(host), host);
+        let told = [HAS_STORY.into(), HAS_SAVE.into(), GOT_SAVE.into(), ENDED.into(), waits(host), got_story(host)];
+        for text in told {
+            assert!(crate::menu::tests::fits_under_the_list(&text, 0.28), "{text}");
+        }
+    }
 }
