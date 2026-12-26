@@ -24,7 +24,7 @@ mod rounds;
 mod gone;
 mod late;
 mod outline;
-mod parts;
+pub mod parts;
 mod swept;
 mod unbox;
 mod scheme;
@@ -61,7 +61,7 @@ fn went_in(n: usize) {
     GUARDS[n / 64].fetch_or(1 << (n % 64), Relaxed);
 }
 
-const NAMES: [&str; 152] = [
+const NAMES: [&str; 153] = [
     "no object to ask", "part update", "part place", "list walk", "menu opens", "menu eases", "scripts", "focus", "camera",
     "aim without a gun", "entering", "health", "part link", "part kind", "part near", "held object", "vehicle piece", "missing list",
     "model part", "linked object", "component pool", "seating", "crash camera", "wheel rim", "gone owner",
@@ -94,7 +94,7 @@ const NAMES: [&str; 152] = [
     "swept thing looked at 1", "swept thing looked at 2", "swept thing looked at 3", "swept thing looked at 4", "swept thing looked at 5", "swept thing looked at 6", "swept thing looked at 7",
     "swept thing marked 1", "swept thing marked 2", "swept thing marked 3", "swept thing marked 4", "swept thing marked 5", "swept thing marked 6", "swept thing marked 7",
     "nobody's part updated", "nobody's part updated, alone", "nobody's part turned", "nobody's part let go", "nobody's part placed",
-    "no part to take off",
+    "no part to take off", "car parts made anew",
 ];
 const SCRIPTS: usize = 6;
 const SHOW_GUNS: usize = 25;
